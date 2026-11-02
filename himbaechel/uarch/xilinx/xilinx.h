@@ -223,6 +223,16 @@ struct XilinxImpl : HimbaechelAPI
     bool checkWireAvail(WireId wire) const override { return prw_reserved_wires.empty() || !prw_reserved_wires.count(wire); }
     void pr_window_constrain_cells();
     void pr_window_report();
+    // is_pip_unavail's name tests, resolved once per tile type in init():
+    // tt_is_clk_bufg_r[type]; tt_wire_bufr_path[type][wire] (the wire is on the
+    // BUFR datapath); tt_pip_through_bufgctrl[type][pip] (I0/I1 -> O of a BUFGCTRL).
+    std::vector<uint8_t> tt_is_clk_bufg_r;
+    // The chipdb has LUT route-through pips into the flip-flop mux (bit 0 of
+    // pip_config), so a main FF can be fed through an idle LUT; older
+    // databases only route through to the slice output pin.
+    bool ff_routethru_pips = false;
+    std::vector<std::vector<uint8_t>> tt_wire_bufr_path, tt_pip_through_bufgctrl;
+    void init_pip_avail_tables();
 
     // Flow management
     void parse_xdc(const std::string &filename);
