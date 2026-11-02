@@ -87,6 +87,10 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("replicate", po::value<std::string>(),
                            "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
                            "group of sinks, where that saves enough wire (replicate.cc; off by default)");
+    specific.add_options()("carry-di-bypass", po::value<std::string>(),
+                           "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
+    specific.add_options()("ff-routethru", po::value<std::string>(),
+                           "off: never feed a main flip-flop through an idle LUT beside a bypass-fed 5FF");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -274,6 +278,10 @@ void XilinxImpl::init(Context *ctx)
                 ff_routethru_pips = true;
         }
     }
+    // -o ff-routethru=off: never feed a main flip-flop through an idle LUT
+    // (the route-through pips stay in the graph for fabric buffering)
+    if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off")
+        ff_routethru_pips = false;
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
