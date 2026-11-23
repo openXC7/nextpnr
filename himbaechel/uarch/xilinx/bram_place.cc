@@ -31,10 +31,11 @@
 //
 // So, after the heap placement: group the block RAMs by the cone their data
 // outputs drive, take each group's consumers' centroid from the placement,
-// regrow all the groups at once from their centroids -- one site per group
-// per round, the cheapest free site by estimated delay to the centroid plus
-// the clock tree's extra insertion delay there -- lock them, and place
-// everything else again around them.  It runs by default on the dies whose
+// and move the block RAMs towards their centroids -- one per group per
+// round, the worst-placed first, each to the cheapest free site by estimated
+// delay to the centroid plus the clock tree's extra insertion delay there,
+// and only if that is cheaper than its own -- lock them, and place
+// everything else again around them (unless none moved).  It runs by default on the dies whose
 // clock delays clock_tree.cc has measured, since its cost is calibrated
 // there; "-o bram-place=force" runs it on any die, "-o bram-place=off" skips
 // it.
@@ -67,7 +68,6 @@ struct BramGroup
     std::vector<CellInfo *> members;
     float tx = 0, ty = 0; // the consumers' centroid
     std::vector<BelId> candidates;
-    size_t next = 0;
     size_t placed = 0;
 };
 
@@ -245,9 +245,6 @@ bool XilinxImpl::place_brams_by_group()
         return route + std::max<delay_t>(0, skew);
     };
 
-    // Lift every movable block RAM, then regrow the groups together
-    for (auto *ci : brams)
-        ctx->unbindBel(ci->bel);
     dict<IdString, std::vector<BelId>> bels_for_type;
     for (auto *ci : brams) {
         const bool type_already_listed = bels_for_type.count(ci->type);
@@ -260,9 +257,9 @@ bool XilinxImpl::place_brams_by_group()
                 v.push_back(bel);
         }
     }
+    // Each group's sites of its first member's type, cheapest first; a
+    // member of another type only keeps its own site
     for (auto &g : groups) {
-        // a group of mixed types takes the sites of its first member's type,
-        // and its other members fall back to the nearest free site of theirs
         g.candidates = bels_for_type.at(g.members.front()->type);
         std::vector<std::pair<delay_t, BelId>> costed;
         for (auto bel : g.candidates)
@@ -275,9 +272,24 @@ bool XilinxImpl::place_brams_by_group()
     std::sort(groups.begin(), groups.end(),
               [](const BramGroup &a, const BramGroup &b) { return a.members.size() > b.members.size(); });
 
+    // The block RAMs start from the heap placement and only move closer to
+    // their group's anchor: a member takes a free site cheaper for its group
+    // than the one it holds, the worst-placed member of each group first and
+    // the groups taking turns, and keeps its site when there is none.  Moving
+    // them all from scratch, regrown around their anchors, crowded every
+    // group of a design whose memories are all read in one corner (the
+    // CDC 6600's 382 block RAMs into the top third of the die, each group
+    // then spread across its width), and its other logic followed them:
+    // clk_sys 58.8 MHz after the heap placement, 49.4 after the second.  A
+    // block RAM can now only end up nearer its readers than the heap put it.
+    for (auto &g : groups) {
+        std::stable_sort(g.members.begin(), g.members.end(), [&](CellInfo *a, CellInfo *b) {
+            return site_cost(g, a->bel) > site_cost(g, b->bel);
+        });
+    }
     auto try_bind = [&](CellInfo *ci, BelId bel) {
-        const bool site_taken_or_wrong_type = !ctx->checkBelAvail(bel) || !ctx->isValidBelForCellType(ci->type, bel);
-        if (site_taken_or_wrong_type)
+        const bool site_taken = !ctx->checkBelAvail(bel);
+        if (site_taken)
             return false;
         ctx->bindBel(bel, ci, STRENGTH_USER);
         const bool location_invalid = !ctx->isBelLocationValid(bel);
@@ -287,29 +299,37 @@ bool XilinxImpl::place_brams_by_group()
         }
         return true;
     };
+    int moved = 0;
     bool growing = true;
     while (growing) {
         growing = false;
         for (auto &g : groups) {
-            const bool group_is_full = g.placed == g.members.size();
-            if (group_is_full)
+            const bool group_is_done = g.placed == g.members.size();
+            if (group_is_done)
                 continue;
             growing = true;
-            CellInfo *ci = g.members.at(g.placed);
+            CellInfo *ci = g.members.at(g.placed++);
+            BelId old_bel = ci->bel;
+            const delay_t old_cost = site_cost(g, old_bel);
+            const bool same_type_as_group = ci->type == g.members.front()->type;
+            ctx->unbindBel(old_bel);
             bool bound = false;
-            while (!bound && g.next < g.candidates.size())
-                bound = try_bind(ci, g.candidates.at(g.next++));
-            if (!bound) { // the group's own type ran out of sites: any free one of this cell's type
-                for (auto bel : bels_for_type.at(ci->type)) {
-                    // the initializer assigns bound from try_bind; the if tests it, one site at a time
-                    const bool bound_this_site = (bound = try_bind(ci, bel));
-                    if (bound_this_site)
-                        break;
-                }
+            for (size_t i = 0; same_type_as_group && !bound && i < g.candidates.size(); i++) {
+                BelId bel = g.candidates.at(i);
+                const bool no_cheaper_site_left = site_cost(g, bel) >= old_cost;
+                if (no_cheaper_site_left)
+                    break;
+                // the initializer assigns bound from try_bind; the loop condition tests it
+                const bool bound_here = (bound = try_bind(ci, bel));
+                if (bound_here)
+                    moved++;
             }
-            if (!bound)
-                log_error("bram-place: no free site for block RAM '%s'\n", ctx->nameOf(ci));
-            g.placed++;
+            if (!bound) {
+                const bool kept_its_site = try_bind(ci, old_bel);
+                if (!kept_its_site)
+                    log_error("bram-place: block RAM '%s' cannot return to %s\n", ctx->nameOf(ci),
+                              ctx->nameOfBel(old_bel));
+            }
         }
     }
 
@@ -324,8 +344,12 @@ bool XilinxImpl::place_brams_by_group()
         }
         span_sum += (x1 - x0) + (y1 - y0);
     }
-    log_info("bram-place: %d block RAMs in %d read-mux groups (largest %d), mean group span %.1f tiles\n",
-             int(brams.size()), int(groups.size()), largest, span_sum / groups.size());
+    log_info("bram-place: %d block RAMs in %d read-mux groups (largest %d), mean group span %.1f tiles; "
+             "%d moved nearer their readers\n",
+             int(brams.size()), int(groups.size()), largest, span_sum / groups.size(), moved);
+    const bool none_moved = moved == 0;
+    if (none_moved)
+        return false;
     return true;
 }
 
