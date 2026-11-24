@@ -71,6 +71,16 @@ struct Router2Cfg
 
     // Order the route queue by worst absolute slack rather than by criticality.
     bool slack_order;
+    // Timing rip-up by rounds (--tmg-ripup): the routing is first made legal; then, up to
+    // tmg_rounds times, the tmg_ripup_nets nets with the worst slack are ripped up and routed
+    // again, and the overuse that creates is negotiated away before the next round.  A round
+    // that has not become legal after tmg_round_iters iterations, or one that ends worse than
+    // the best legal routing so far, gives way to that routing.  tmg_every_iter restores the
+    // old behaviour: every net with a failing arc, every iteration.
+    int tmg_rounds = 6;
+    int tmg_ripup_nets = 1000;
+    int tmg_round_iters = 120;
+    bool tmg_every_iter = false;
 
     // Bound on bounding-box growth for congested nets; 0 = unbounded (the
     // historical behaviour).
@@ -90,5 +100,20 @@ struct Router2Cfg
 };
 
 void router2(Context *ctx, const Router2Cfg &cfg);
+
+// The wires still used by more than one net after a few iterations of the router, with those
+// nets: where the placement asks more of the routing than is there.  Nothing is bound and the
+// design is left as it was; the router proper starts again from nothing afterwards.
+struct Router2Overflow
+{
+    struct Wire
+    {
+        WireId wire;
+        int x, y;
+        std::vector<NetInfo *> nets;
+    };
+    std::vector<Wire> wires;
+};
+void router2_probe(Context *ctx, const Router2Cfg &cfg, int iters, Router2Overflow &overflow);
 
 NEXTPNR_NAMESPACE_END

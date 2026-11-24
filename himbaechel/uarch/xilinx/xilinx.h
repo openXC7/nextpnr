@@ -389,6 +389,10 @@ struct XilinxImpl : HimbaechelAPI
     void replace_around_brams();
     void refine_sparse_bels(); // sparse_refine.cc
     void replicate_merged_ffs(); // replicate.cc
+    void physopt_remap(); // physopt.cc
+    void physopt_move(); // physopt_move.cc
+    void relieve_overflow(const Router2Cfg &cfg); // physopt_decongest.cc
+    bool route_probe_done = false;
 
     delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;

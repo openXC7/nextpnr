@@ -186,6 +186,8 @@ struct Router2
     std::vector<PerNetData> nets;
 
     bool timing_driven, timing_driven_ripup;
+    bool tmg_rip_active = false, tmg_rip_pending = false;
+    int tmg_nets_now = 0;
     TimingAnalyser tmg;
 
     void setup_nets()
@@ -947,7 +949,9 @@ struct Router2
 
     bool arc_failed_slack(NetInfo *net, store_index<PortRef> usr_idx)
     {
-        return timing_driven_ripup &&
+        // by rounds, a failing arc is ripped up only in the iteration that opens a round: while
+        // overuse is being negotiated a net keeps the arcs it has routed legally
+        return timing_driven_ripup && (cfg.tmg_every_iter || tmg_rip_active) &&
                (tmg.get_setup_slack(CellPortKey(net->users.at(usr_idx))) < (2 * ctx->getDelayEpsilon()));
     }
 
@@ -2406,6 +2410,13 @@ struct Router2
         return released;
     }
 
+    // timing rip-up by rounds (see Router2Cfg::tmg_rounds)
+    dict<int, NetRouteSnapshot> tmg_best;
+    bool tmg_have_best = false, tmg_done = false;
+    delay_t tmg_best_wns = 0;
+    double tmg_best_tns = 0;
+    int tmg_round = 0, tmg_round_start = 0, tmg_stalled = 0;
+
     void smooth_congestion(ThreadContext &st)
     {
         if (cfg.smooth_iters <= 0)
@@ -2672,9 +2683,12 @@ struct Router2
         }
     }
 
+    Router2Overflow *probe = nullptr;
+    int probe_iters = 0;
+
     void operator()()
     {
-        log_info("Running router2...\n");
+        log_info(probe ? "Running router2 as a probe of the placement...\n" : "Running router2...\n");
         log_info("Setting up routing resources...\n");
         auto rstart = std::chrono::high_resolution_clock::now();
         setup_nets();
@@ -2748,6 +2762,8 @@ struct Router2
                 }
             }
 
+            tmg_rip_active = tmg_rip_pending;
+            tmg_rip_pending = false;
             stat_nets = 0; stat_arcs = 0; stat_explored = 0; stat_unbounded = 0;
             stat_nets_total = route_queue.size();
             mark_progress_logged();
@@ -2755,6 +2771,27 @@ struct Router2
             update_route_delays();
             route_queue.clear();
             update_congestion();
+
+            if (probe != nullptr && iter >= probe_iters) {
+                dict<WireId, int> index;
+                for (size_t i = 0; i < nets.size(); i++) {
+                    if (nets_by_udata.at(i) == nullptr)
+                        continue;
+                    for (auto &w : nets.at(i).wires) {
+                        auto &wd = wire_data(w.first);
+                        if (wd.curr_cong <= 1)
+                            continue;
+                        auto fnd = index.find(w.first);
+                        if (fnd == index.end()) {
+                            fnd = index.emplace(w.first, int(probe->wires.size())).first;
+                            probe->wires.push_back({w.first, wd.x, wd.y, {}});
+                        }
+                        probe->wires.at(fnd->second).nets.push_back(nets_by_udata.at(i));
+                    }
+                }
+                log_info("    probe: %d wires overused after %d iterations\n", int(probe->wires.size()), iter);
+                return;
+            }
 
             if (!cfg.heatmap.empty()) {
                 {
@@ -2789,7 +2826,7 @@ struct Router2
             int tmgfail = 0;
             if (timing_driven)
                 tmg.run(false);
-            if (timing_driven_ripup && iter < 1500) {
+            if (timing_driven_ripup && cfg.tmg_every_iter && iter < 1500) {
                 for (size_t i = 0; i < nets_by_udata.size(); i++) {
                     NetInfo *ni = nets_by_udata.at(i);
                     for (auto usr : ni->users.enumerate()) {
@@ -2799,8 +2836,92 @@ struct Router2
                         }
                     }
                 }
+            } else if (timing_driven_ripup && !tmg_done) {
+                const bool legal = overused_wires == 0 && overused_resources == 0 && failed_nets.empty();
+                if (legal) {
+                    // A legal routing: the end of a round.  Worst slack per net, within a clock domain
+                    std::vector<std::pair<delay_t, int>> failing;
+                    delay_t wns = std::numeric_limits<delay_t>::max();
+                    double tns = 0;
+                    for (size_t i = 0; i < nets_by_udata.size(); i++) {
+                        NetInfo *ni = nets_by_udata.at(i);
+                        if (ni == nullptr)
+                            continue;
+                        delay_t net_slack = std::numeric_limits<delay_t>::max();
+                        for (auto &usr : ni->users) {
+                            delay_t arrival, slack;
+                            if (!tmg.get_arrival_slack(CellPortKey(usr), arrival, slack))
+                                continue;
+                            net_slack = std::min(net_slack, slack);
+                            if (slack < 0) {
+                                ++tmgfail;
+                                tns += slack;
+                            }
+                        }
+                        if (net_slack == std::numeric_limits<delay_t>::max())
+                            continue;
+                        wns = std::min(wns, net_slack);
+                        if (net_slack < 0)
+                            failing.emplace_back(net_slack, int(i));
+                    }
+                    const bool better = !tmg_have_best || wns > tmg_best_wns ||
+                                        (wns == tmg_best_wns && tns > tmg_best_tns);
+                    log_info("    timing round %d: legal at iter %d, worst slack %.3f ns, total negative slack "
+                             "%.1f ns, %d failing arcs on %d nets%s\n",
+                             tmg_round, iter, ctx->getDelayNS(wns), ctx->getDelayNS(1) * tns, tmgfail,
+                             int(failing.size()), better ? "" : " (no better than the best so far)");
+                    if (better) {
+                        tmg_best = snapshot_all();
+                        tmg_best_wns = wns;
+                        tmg_best_tns = tns;
+                        tmg_have_best = true;
+                        tmg_stalled = 0;
+                    } else {
+                        ++tmg_stalled;
+                    }
+                    if (!failing.empty() && tmg_round < cfg.tmg_rounds && tmg_stalled < 2) {
+                        ++tmg_round;
+                        tmg_round_start = iter;
+                        std::sort(failing.begin(), failing.end());
+                        if (tmg_nets_now == 0)
+                            tmg_nets_now = cfg.tmg_ripup_nets;
+                        if (int(failing.size()) > tmg_nets_now)
+                            failing.resize(tmg_nets_now);
+                        for (auto &f : failing)
+                            failed_nets.insert(f.second);
+                        // the overuse these nets make has to be negotiable again
+                        tmg_rip_pending = true;
+                        curr_cong_weight = cfg.init_curr_cong_weight;
+                        log_info("    timing round %d: routing the %d nets with the worst slack again\n", tmg_round,
+                                 int(failing.size()));
+                    } else {
+                        tmg_done = true;
+                        if (!better) {
+                            restore_all(tmg_best);
+                            update_route_delays();
+                            update_congestion();
+                            log_info("    timing rounds done: back to the best legal routing (worst slack %.3f ns)\n",
+                                     ctx->getDelayNS(tmg_best_wns));
+                        }
+                        tmg_best.clear();
+                    }
+                    tmgfail = 0;
+                } else if (tmg_round > 0 && tmg_have_best && iter - tmg_round_start > cfg.tmg_round_iters) {
+                    // this round does not converge: back to the best legal routing, and the next
+                    // round (if there is one) disturbs half as many nets
+                    restore_all(tmg_best);
+                    update_route_delays();
+                    update_congestion();
+                    failed_nets.clear();
+                    tmg_round_start = iter;
+                    tmg_nets_now = std::max(1, tmg_nets_now / 2);
+                    log_info("    timing round %d still has overuse after %d iterations: back to the best legal "
+                             "routing (worst slack %.3f ns)\n",
+                             tmg_round, cfg.tmg_round_iters, ctx->getDelayNS(tmg_best_wns));
+                }
             }
-            if (overused_wires == 0 && overused_resources == 0 && tmgfail == 0) {
+            if (overused_wires == 0 && overused_resources == 0 && tmgfail == 0 &&
+                (failed_nets.empty() || !timing_driven_ripup || cfg.tmg_every_iter || tmg_done)) {
                 // Try and actually bind nextpnr Arch API wires
                 bind_and_check_all();
             }
@@ -2864,6 +2985,16 @@ struct Router2
 };
 } // namespace
 
+void router2_probe(Context *ctx, const Router2Cfg &cfg, int iters, Router2Overflow &overflow)
+{
+    Router2 rt(ctx, cfg);
+    rt.ctx = ctx;
+    rt.probe = &overflow;
+    rt.probe_iters = iters;
+    rt.tmg_done = true; // a probe only looks for overuse
+    rt();
+}
+
 void router2(Context *ctx, const Router2Cfg &cfg)
 {
     Router2 rt(ctx, cfg);
@@ -2905,6 +3036,10 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
     }
+    tmg_rounds = ctx->setting<int>("router2/tmgRounds", 6);
+    tmg_ripup_nets = ctx->setting<int>("router2/tmgRipupNets", 1000);
+    tmg_round_iters = ctx->setting<int>("router2/tmgRoundIters", 120);
+    tmg_every_iter = ctx->setting<bool>("router2/tmgEveryIter", false);
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
     smooth_weight = ctx->setting<float>("router2/smoothWeight", 1.0f);

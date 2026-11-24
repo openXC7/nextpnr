@@ -96,6 +96,11 @@ struct TimingAnalyser
 
     dict<std::pair<IdString, IdString>, delay_t> get_clock_delays() const { return clock_delays; }
 
+    // For passes that rework the logic of a placed design: the latest arrival at a port and its setup slack against
+    // the clock period, in the clock domain in which the port has least slack (paths from one domain to another are
+    // not counted).  False for a port no constrained path goes through.
+    bool get_arrival_slack(CellPortKey port, delay_t &arrival, delay_t &slack) const;
+
     TimingResult &get_timing_result() { return result; }
 
     // Enable analysis of clock skew between FFs.
