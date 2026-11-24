@@ -17,6 +17,11 @@ set(SOURCES
     pack.h
     pack_io.cc
     part_resources.cc
+    physopt.cc
+    physopt_abc.cc
+    physopt_abc.h
+    physopt_move.cc
+    physopt_decongest.cc
     pins.cc
     place_metrics.cc
     pins.h
@@ -41,6 +46,15 @@ add_nextpnr_himbaechel_microarchitecture(${uarch}
     CORE_SOURCES ${SOURCES}
     TEST_SOURCES ${TEST_SOURCES}
 )
+
+# -o physopt (physopt.cc) re-maps the logic of critical paths in the placed design with ABC's LUT mapper, linked as a
+# library: PHYSOPT_ABC_DIR is a berkeley-abc checkout with libabc.a built in it with ABC_USE_NAMESPACE=abc.
+set(PHYSOPT_ABC_DIR "" CACHE PATH "berkeley-abc checkout holding libabc.a (ABC_USE_NAMESPACE=abc), for -o physopt")
+if (PHYSOPT_ABC_DIR)
+    target_compile_definitions(nextpnr-himbaechel-core INTERFACE NEXTPNR_PHYSOPT_ABC ABC_NAMESPACE=abc ABC_USE_STDINT_H)
+    target_include_directories(nextpnr-himbaechel-core SYSTEM INTERFACE ${PHYSOPT_ABC_DIR}/src)
+    target_link_libraries(nextpnr-himbaechel-core INTERFACE ${PHYSOPT_ABC_DIR}/libabc.a pthread dl)
+endif()
 
 set(HIMBAECHEL_PRJXRAY_DB "" CACHE STRING
     "Path to a project x-ray database")
