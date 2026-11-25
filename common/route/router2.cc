@@ -187,6 +187,7 @@ struct Router2
 
     bool timing_driven, timing_driven_ripup;
     bool tmg_rip_active = false, tmg_rip_pending = false;
+    pool<int> tmg_last_ripped;
     int tmg_nets_now = 0;
     TimingAnalyser tmg;
 
@@ -995,6 +996,7 @@ struct Router2
         float best_midpoint_cost = 0;
         int explored = 1;
 
+        bool join_rule_off = false;
         for (; mode < 2; mode++) {
             // Clear out the queues
             if (!t.fwd_queue.empty()) {
@@ -1011,14 +1013,56 @@ struct Router2
             ROUTE_LOG_DBG("src_wire = %s -> dst_wire = %s\n", ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire));
 
             // Add 'forward' direction startpoints to queue
+            // A wire the net already has is a free place to start from, however
+            // far along the net it is: every sink then joins the nearest branch,
+            // and a net with hundreds of loads becomes a chain (a cache address
+            // net reached its far block RAMs in 5 ns where a direct route takes
+            // under 1 ns).  For an arc that matters, starting from an existing
+            // wire costs the delay already spent reaching it, in proportion to
+            // the arc's criticality squared.
+            const float seed_weight = (cfg.seed_delay_weight > 0 && !const_mode && crit > 0.5f)
+                                              ? cfg.seed_delay_weight * crit * crit
+                                              : 0.0f;
+            auto delay_to = [&](WireId wire) {
+                float d = 0;
+                WireId cursor = wire;
+                for (int guard = 0; guard < 1000 && cursor != src_wire; guard++) {
+                    auto fnd = nd.wires.find(cursor);
+                    if (fnd == nd.wires.end() || fnd->second.first == PipId())
+                        break;
+                    PipId pip = fnd->second.first;
+                    d += ctx->getDelayNS(ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(cursor).maxDelay());
+                    cursor = ctx->getPipSrcWire(pip);
+                }
+                return d;
+            };
+            // The charge alone does not hold: the backward search stops at the first wire the forward
+            // search has marked, and every start wire is marked.  So for such an arc a wire of the net
+            // is a place to join only if the delay to it plus the estimate from it to the sink stays
+            // within a budget over the direct estimate -- a quarter over for the most critical arcs,
+            // more for the rest.  If nothing is found that way the arc is routed again without the rule.
+            const bool strict = seed_weight > 0 && !join_rule_off;
+            const float join_budget =
+                    strict ? ctx->getDelayNS(ctx->estimateDelay(src_wire, dst_wire)) * (1.25f + 2.0f * (1.0f - crit * crit)) +
+                                     0.3f
+                           : 0.0f;
+            auto may_join = [&](WireId wire) {
+                if (!strict || wire == src_wire)
+                    return true;
+                return delay_to(wire) + ctx->getDelayNS(ctx->estimateDelay(wire, dst_wire)) <= join_budget;
+            };
             auto seed_queue_fwd = [&](WireId wire) {
+                if (!may_join(wire))
+                    return;
                 WireScore base_score;
                 base_score.delay = 0;
                 base_score.cost = 0;
+                if (seed_weight > 0 && wire != src_wire)
+                    base_score.delay = base_score.cost = seed_weight * delay_to(wire);
                 int wire_idx = widx(wire);
                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, dst_wire, false, crit_weight);
                 t.fwd_queue.push(QueuedWire(wire_idx, base_score));
-                set_visited_fwd(t, wire_idx, PipId(), 0.0);
+                set_visited_fwd(t, wire_idx, PipId(), base_score.delay);
             };
             auto &dst_data = flat_wires.at(dst_wire_idx);
             // Look for nearby existing routing
@@ -1119,6 +1163,8 @@ struct Router2
                         auto fnd_wire = nd.wires.find(next);
                         if (fnd_wire != nd.wires.end() && fnd_wire->second.first != dh)
                             continue;
+                        if (strict && fnd_wire != nd.wires.end() && !may_join(next))
+                            continue;
                         // Don't allow the same resource to be bound to the same net with a different value
                         auto resource_key = ctx->getResourceKeyForPip(dh);
                         if (resource_key != GroupId()) {
@@ -1196,6 +1242,8 @@ struct Router2
                         // Reserved for another net
                         if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
                             continue;
+                        if (strict && nd.wires.count(next) && !may_join(next))
+                            continue;
                         // Don't allow the same resource to be bound to the same net with a different value
                         auto resource_key = ctx->getResourceKeyForPip(uh);
                         if (resource_key != GroupId()) {
@@ -1213,6 +1261,10 @@ struct Router2
             }
             if (midpoint_wire != -1)
                 break;
+            if (mode == 1 && !join_rule_off && cfg.seed_delay_weight > 0 && crit > 0.5f) {
+                join_rule_off = true;
+                mode = 0; // mode 1 again, without the rule
+            }
         }
         ArcRouteResult result = ARC_SUCCESS;
         if (midpoint_wire != -1) {
@@ -2843,21 +2895,39 @@ struct Router2
                     std::vector<std::pair<delay_t, int>> failing;
                     delay_t wns = std::numeric_limits<delay_t>::max();
                     double tns = 0;
+                    // NPNR_TMG_DETOUR=<ns> (experimental): a round takes not the nets with the worst slack --
+                    // most of those are routed as well as they can be, and routing them again only made
+                    // them worse -- but the failing nets with an arc that takes at least that much longer
+                    // than the placement predicted, longest detour first.
+                    static const char *detour_env = getenv("NPNR_TMG_DETOUR");
+                    const bool detour_only = detour_env != nullptr;
+                    const delay_t detour_floor = detour_only ? ctx->getDelayFromNS(atof(detour_env)) : 0;
+                    std::vector<std::pair<delay_t, int>> detoured;
                     for (size_t i = 0; i < nets_by_udata.size(); i++) {
                         NetInfo *ni = nets_by_udata.at(i);
                         if (ni == nullptr)
                             continue;
                         delay_t net_slack = std::numeric_limits<delay_t>::max();
-                        for (auto &usr : ni->users) {
+                        delay_t net_detour = 0;
+                        for (auto usr : ni->users.enumerate()) {
                             delay_t arrival, slack;
-                            if (!tmg.get_arrival_slack(CellPortKey(usr), arrival, slack))
+                            if (!tmg.get_arrival_slack(CellPortKey(usr.value), arrival, slack))
                                 continue;
                             net_slack = std::min(net_slack, slack);
                             if (slack < 0) {
                                 ++tmgfail;
                                 tns += slack;
+                                if (detour_only) {
+                                    delay_t routed = 0;
+                                    for (int j = 0; j < int(nets.at(i).arcs.at(usr.index.idx()).size()); j++)
+                                        routed = std::max(routed, get_route_delay(int(i), usr.index, j));
+                                    const delay_t expected = ctx->predictArcDelay(ni, usr.value);
+                                    net_detour = std::max(net_detour, std::min<delay_t>(routed - expected, -slack));
+                                }
                             }
                         }
+                        if (detour_only && net_slack < 0 && net_detour > detour_floor)
+                            detoured.emplace_back(-net_detour, int(i));
                         if (net_slack == std::numeric_limits<delay_t>::max())
                             continue;
                         wns = std::min(wns, net_slack);
@@ -2879,6 +2949,39 @@ struct Router2
                     } else {
                         ++tmg_stalled;
                     }
+                    if (detour_only) {
+                        // diagnostic: the arcs near the worst slack with the longest detours
+                        std::vector<std::tuple<delay_t, int, int>> worst_arcs;
+                        for (size_t i = 0; i < nets_by_udata.size(); i++) {
+                            NetInfo *ni = nets_by_udata.at(i);
+                            if (ni == nullptr)
+                                continue;
+                            for (auto usr : ni->users.enumerate()) {
+                                delay_t arrival, slack;
+                                if (!tmg.get_arrival_slack(CellPortKey(usr.value), arrival, slack) ||
+                                    slack > wns + ctx->getDelayFromNS(0.3))
+                                    continue;
+                                delay_t routed = 0;
+                                for (int j = 0; j < int(nets.at(i).arcs.at(usr.index.idx()).size()); j++)
+                                    routed = std::max(routed, get_route_delay(int(i), usr.index, j));
+                                worst_arcs.emplace_back(-(routed - ctx->predictArcDelay(ni, usr.value)), int(i),
+                                                        usr.index.idx());
+                            }
+                        }
+                        std::sort(worst_arcs.begin(), worst_arcs.end());
+                        for (size_t k = 0; k < std::min<size_t>(6, worst_arcs.size()); k++) {
+                            NetInfo *ni = nets_by_udata.at(std::get<1>(worst_arcs[k]));
+                            auto &usr = ni->users.at(store_index<PortRef>(std::get<2>(worst_arcs[k])));
+                            log_info("      near-worst arc %s (%d loads) -> %s.%s: %.2f ns over prediction %.2f ns%s\n",
+                                     ctx->nameOf(ni), int(ni->users.entries()), ctx->nameOf(usr.cell),
+                                     usr.port.c_str(ctx), ctx->getDelayNS(-std::get<0>(worst_arcs[k])),
+                                     ctx->getDelayNS(ctx->predictArcDelay(ni, usr)),
+                                     tmg_last_ripped.count(std::get<1>(worst_arcs[k])) ? " [net was routed again]" : "");
+                        }
+                        log_info("    timing round %d: %d failing nets have an arc more than %.2f ns over its prediction\n",
+                                 tmg_round, int(detoured.size()), ctx->getDelayNS(detour_floor));
+                        failing = detoured;
+                    }
                     if (!failing.empty() && tmg_round < cfg.tmg_rounds && tmg_stalled < 2) {
                         ++tmg_round;
                         tmg_round_start = iter;
@@ -2887,8 +2990,11 @@ struct Router2
                             tmg_nets_now = cfg.tmg_ripup_nets;
                         if (int(failing.size()) > tmg_nets_now)
                             failing.resize(tmg_nets_now);
-                        for (auto &f : failing)
+                        tmg_last_ripped.clear();
+                        for (auto &f : failing) {
                             failed_nets.insert(f.second);
+                            tmg_last_ripped.insert(f.second);
+                        }
                         // the overuse these nets make has to be negotiable again
                         tmg_rip_pending = true;
                         curr_cong_weight = cfg.init_curr_cong_weight;
@@ -3036,6 +3142,9 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
     }
+    // Experimental; NPNR_SEED_DELAY gives the default until the value is settled
+    seed_delay_weight = ctx->setting<float>("router2/seedDelayWeight",
+                                            getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 0.0f);
     tmg_rounds = ctx->setting<int>("router2/tmgRounds", 6);
     tmg_ripup_nets = ctx->setting<int>("router2/tmgRipupNets", 1000);
     tmg_round_iters = ctx->setting<int>("router2/tmgRoundIters", 120);

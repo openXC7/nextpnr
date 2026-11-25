@@ -78,6 +78,10 @@ struct Router2Cfg
     // the best legal routing so far, gives way to that routing.  tmg_every_iter restores the
     // old behaviour: every net with a failing arc, every iteration.
     int tmg_rounds = 6;
+    // What a critical arc pays to start from a wire its net already has: this
+    // times the arc's criticality squared times the delay from the source to
+    // that wire.  Zero leaves existing wires free, as before.
+    float seed_delay_weight = 0;
     int tmg_ripup_nets = 1000;
     int tmg_round_iters = 120;
     bool tmg_every_iter = false;
