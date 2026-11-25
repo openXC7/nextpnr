@@ -81,7 +81,9 @@ struct Router2Cfg
     // What a critical arc pays to start from a wire its net already has: this
     // times the arc's criticality squared times the delay from the source to
     // that wire.  Zero leaves existing wires free, as before.
-    float seed_delay_weight = 0;
+    float seed_delay_weight = 1.0f;
+    // Cell types whose input pins the router may interchange (set by the architecture): see NPNR_TMG_PINSWAP
+    pool<IdString> perm_cell_types;
     int tmg_ripup_nets = 1000;
     int tmg_round_iters = 120;
     bool tmg_every_iter = false;

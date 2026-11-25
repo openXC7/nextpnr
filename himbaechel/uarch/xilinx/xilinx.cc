@@ -1280,6 +1280,7 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    cfg.perm_cell_types.insert(id_SLICE_LUTX);
     // an initial routing, and a placement change where it overflows (-o route-probe)
     relieve_overflow(cfg);
 }
@@ -1819,8 +1820,13 @@ void XilinxImpl::postRoute()
         write_placement(args.options["placement"].as<std::string>());
     }
     if (args.options.count("arc-delays")) {
-        // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>" per connection
+        // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>\t<setup slack, ns>"
+        // per connection (slack empty where the pin has none)
         std::ofstream out(args.options["arc-delays"].as<std::string>());
+        TimingAnalyser arc_tmg(ctx);
+        arc_tmg.setup_only = true;
+        arc_tmg.with_clock_skew = true;
+        arc_tmg.setup();
         for (auto &net : ctx->nets) {
             NetInfo *ni = net.second.get();
             if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
@@ -1838,7 +1844,11 @@ void XilinxImpl::postRoute()
                 out << ctx->nameOf(ni->driver.cell) << '\t' << bel_name(ni->driver.cell->bel) << '\t'
                     << ctx->nameOf(usr.cell) << '\t' << usr.port.c_str(ctx) << '\t'
                     << bel_name(usr.cell->bel) << '\t'
-                    << ctx->getDelayNS(ctx->getNetinfoRouteDelay(ni, usr)) << '\n';
+                    << ctx->getDelayNS(ctx->getNetinfoRouteDelay(ni, usr)) << '\t';
+                delay_t arrival, slack;
+                if (arc_tmg.get_arrival_slack(CellPortKey(usr), arrival, slack))
+                    out << ctx->getDelayNS(slack);
+                out << '\n';
             }
         }
     }

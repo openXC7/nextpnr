@@ -272,7 +272,22 @@ void XilinxImpl::replicate_merged_ffs()
                         if (region != nullptr && region->constr_bels && !region->bels.count(bel))
                             continue;
                         ctx->bindBel(bel, cp.cell, STRENGTH_WEAK);
-                        if (ctx->isBelLocationValid(bel)) {
+                        // The copy is one more load on each net it reads, and a load can make its driver's
+                        // slice illegal: an F7 mux that fed only the flip-flop beside it now has to leave
+                        // the slice through the output mux, which a 5LUT's O5 may hold (two of four runs of
+                        // one netlist then failed with an arc that could not be routed).
+                        bool legal = ctx->isBelLocationValid(bel);
+                        for (auto &port : cp.cell->ports) {
+                            if (!legal)
+                                break;
+                            NetInfo *in = port.second.type == PORT_IN ? port.second.net : nullptr;
+                            CellInfo *drv = in != nullptr ? in->driver.cell : nullptr;
+                            if (drv == nullptr || drv->bel == BelId() || !is_logic_tile(drv->bel))
+                                continue;
+                            notifyBelChange(drv->bel, drv); // its tile is judged again
+                            legal = ctx->isBelLocationValid(drv->bel);
+                        }
+                        if (legal) {
                             found = bel;
                             break;
                         }
@@ -294,9 +309,17 @@ void XilinxImpl::replicate_merged_ffs()
             }
             IdString copy_name = cp.cell->name;
             NetInfo *nq = cp.cell->getPort(id_Q);
-            for (auto &port : cp.cell->ports)
-                if (port.second.net != nullptr)
-                    cp.cell->disconnectPort(port.first);
+            std::vector<CellInfo *> drivers; // their tiles were judged with the copy as a load
+            for (auto &port : cp.cell->ports) {
+                if (port.second.net == nullptr)
+                    continue;
+                CellInfo *drv = port.second.type == PORT_IN ? port.second.net->driver.cell : nullptr;
+                if (drv != nullptr && drv->bel != BelId() && is_logic_tile(drv->bel))
+                    drivers.push_back(drv);
+                cp.cell->disconnectPort(port.first);
+            }
+            for (CellInfo *drv : drivers)
+                notifyBelChange(drv->bel, drv);
             ctx->nets.erase(nq->name);
             ctx->cells.erase(copy_name);
             undone++;
