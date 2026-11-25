@@ -942,6 +942,46 @@ def main():
         import_sdf_timings(mux, slicem_sdf.cells[("SELMUX2_1", "SLICEM/F7BMUX")])
         carry = ch.timing.add_cell_variant("DEFAULT", "CARRY4")
         import_sdf_timings(carry, slicem_sdf.cells[("CARRY4", "SLICEM")])
+        # The DSP48E1: the arcs through it, from the "dsp48e1" table of --timing-cal (ps, [fast-corner min,
+        # slow-corner max] per pair of buses, read off Vivado's timing arcs). Four variants, chosen by the
+        # cell's USE_MULT and PREG (assign_cell_tags): the multiplier or the adder alone (the A:B, C and
+        # cascade inputs to P, table entries "add:..."), each with the product combinational or in the P
+        # register. With PREG the inputs have a setup time against CLK (the arc plus the register's) and P
+        # and PCOUT come from the clock; the carry cascade out stays combinational, as in the silicon.
+        # Input, M and other registers are not modelled: such a cell keeps the unregistered arcs.
+        # Without the table the cell has no arcs, as before -- and then every path through a multiplier is
+        # one nextpnr does not see: on legend64 it reported 8.3 ns to the product register where Vivado has
+        # 25.5 ns, and that path is the one that failed on the board.
+        if TIMING_CAL is not None and "dsp48e1" in TIMING_CAL:
+            widths = {"A": 30, "B": 18, "C": 48, "D": 25, "PCIN": 48, "CARRYIN": 1, "P": 48, "PCOUT": 48, "CARRYOUT": 4,
+                      "ACOUT": 30, "BCOUT": 18, "CARRYCASCOUT": 1, "CARRYCASCIN": 1, "ACIN": 30, "BCIN": 18}
+            table = TIMING_CAL["dsp48e1"]
+            reg_setup, reg_hold = table.get("preg_setup", [100, 300]), table.get("preg_hold", [0, 200])
+            clk_p = table.get("clk->P", [200, 450])
+            def bits(bus): return [bus + (str(i) if widths[bus] > 1 else "") for i in range(widths[bus])]
+            for name, prefix, preg in (("DSP48E1_DSP48E1", "", False), ("X_DSP_PREG", "", True),
+                                       ("X_DSP_ADD", "add:", False), ("X_DSP_ADD_PREG", "add:", True)):
+                dsp = ch.timing.add_cell_variant("DEFAULT", name)
+                worst_to_p = {}
+                for pair, (lo, hi) in sorted(table.items()):
+                    if "->" not in pair or pair.startswith("clk") or pair.startswith("add:") != bool(prefix):
+                        continue
+                    src, dst = pair[len(prefix):].split("->")
+                    registered = preg and dst in ("P", "PCOUT")
+                    if registered:
+                        worst_to_p[src] = max(worst_to_p.get(src, 0), hi)
+                        continue
+                    for a in bits(src):
+                        for b in bits(dst):
+                            dsp.add_comb_arc(a, b, TimingValue(int(lo), int(hi)))
+                if preg:
+                    for src, hi in sorted(worst_to_p.items()):
+                        for a in bits(src):
+                            dsp.add_setup_hold("CLK", a, ClockEdge.RISING, TimingValue(int(reg_setup[0]), int(hi + reg_setup[1])),
+                                               TimingValue(int(reg_hold[0]), int(reg_hold[1])))
+                    for dst in ("P", "PCOUT"):
+                        for b in bits(dst):
+                            dsp.add_clock_out("CLK", b, ClockEdge.RISING, TimingValue(int(clk_p[0]), int(clk_p[1])))
         # A LUT-RAM or SRL output also changes on the clock, after a write or a
         # shift. Those cells take one of these variants (assign_cell_tags in
         # xilinx.cc): the LUT arcs above plus clock-to-out, the slowest of the four

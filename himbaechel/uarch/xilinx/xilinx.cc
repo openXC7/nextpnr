@@ -99,6 +99,13 @@ po::options_description XilinxImpl::getUArchOptions()
                            "off: never split a flip-flop whose sinks the placement spread apart (replicate.cc)");
     specific.add_options()("sparse-refine", po::value<std::string>(),
                            "off: leave DSP and block RAM sites where the placer put them");
+    specific.add_options()("sweep", po::value<std::string>(),
+                           "off: keep the flip-flops, LUTs and carry chains whose outputs nothing reads (removed by default)");
+    specific.add_options()("carry-di-share", po::value<std::string>(),
+                           "1: a carry DI net already on a pin of the S LUT passes through the 5LUT, leaving the bypass "
+                           "pin to the flip-flop (on with preplaced-share)");
+    specific.add_options()("carry-both-slices", po::value<std::string>(),
+                           "1: carry chains may sit in a tile's second slice (on with preplaced)");
     specific.add_options()("carry-di-bypass", po::value<std::string>(),
                            "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
     specific.add_options()("ff-routethru", po::value<std::string>(),
@@ -1280,7 +1287,6 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
-    cfg.perm_cell_types.insert(id_SLICE_LUTX);
     // an initial routing, and a placement change where it overflows (-o route-probe)
     relieve_overflow(cfg);
 }
@@ -2154,6 +2160,21 @@ void XilinxImpl::assign_cell_tags()
             IdString variant = ctx->idf("%s_%s_%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP",
                                         read_sdp ? "RSDP" : "RTDP", write_mode_a, write_mode_b);
             ci->timing_index = ctx->get_cell_timing_idx(variant);
+        } else if (ci->type == id_DSP48E1_DSP48E1) {
+            // The multiplier or the adder alone, with the product combinational or in the P register (see
+            // the chipdb generator); a chipdb without those variants leaves the cell as it was.
+            auto param_str = [&](const char *name) {
+                auto fnd = ci->params.find(ctx->id(name));
+                return fnd == ci->params.end() ? std::string() : (fnd->second.is_string ? fnd->second.as_string() : std::string());
+            };
+            const bool adder_only = param_str("USE_MULT") == "NONE";
+            const bool preg = int_or_default(ci->params, ctx->id("PREG"), 1) != 0;
+            const char *variant = adder_only ? (preg ? "X_DSP_ADD_PREG" : "X_DSP_ADD") : (preg ? "X_DSP_PREG" : nullptr);
+            if (variant != nullptr) {
+                const int idx = ctx->get_cell_timing_idx(ctx->id(variant));
+                if (idx >= 0)
+                    ci->timing_index = idx;
+            }
         }
     }
 }
