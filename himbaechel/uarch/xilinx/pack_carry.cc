@@ -260,6 +260,17 @@ void XC7Packer::pack_carries()
     const bool di_bypass_allowed = !(ctx->args.options.count("carry-di-bypass") &&
                                      ctx->args.options.at("carry-di-bypass").as<std::string>() == "off");
     const IdString gnd_net = ctx->id("$PACKER_GND_NET"), vcc_net = ctx->id("$PACKER_VCC_NET");
+    // Vivado leaves the bypass pin to the position's flip-flop when the DI
+    // net is already on a pin of the S LUT (or is the S net itself): the 5LUT
+    // then passes it, or repeats the S function, at no cost in pins.  A
+    // placement taken from Vivado needs the same choice, or every such slice
+    // with a flip-flop fed from AX..DX is illegal.
+    auto opt_on = [&](const char *name) {
+        return ctx->args.options.count(name) && ctx->args.options.at(name).as<std::string>() != "0" &&
+               ctx->args.options.at(name).as<std::string>() != "off";
+    };
+    const bool di_share = opt_on("carry-di-share") || opt_on("preplaced-share");
+    int di_shared = 0, di_repeated = 0;
 
     for (auto &grp : groups) {
         std::vector<CellInfo *> carry4s;
@@ -470,6 +481,7 @@ void XC7Packer::pack_carries()
                          ctx->nameOf(c4), z, c4_s ? ctx->nameOf(c4_s) : "-", s_inputs, c4_di ? ctx->nameOf(c4_di) : "-",
                          di_inputs, lut_inp_count, s_lut ? "LUT kept" : (c4_s ? "feed-through" : "unused"),
                          di_lut ? "LUT kept" : (c4_di ? "bypass or feed-through" : "unused"));
+            const bool s_lut_is_real = s_lut != nullptr;
             // If LUTs are nullptr, that means we need a feedthrough lut
             if (!s_lut && c4_s) {
                 PortRef pr;
@@ -487,7 +499,36 @@ void XC7Packer::pack_carries()
                 const bool di_is_constant = c4_di->name == gnd_net || c4_di->name == vcc_net;
                 NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
                 const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
-                if (di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit) {
+                bool di_on_s_pin = false;
+                if (s_lut_is_real && s_inputs <= 5)
+                    for (NetInfo *sn : s_nets)
+                        di_on_s_pin |= (sn == c4_di);
+                const bool di_is_s = c4_di == c4_s;
+                if (di_share && !di_is_constant && di_is_s && s_lut_is_real && s_inputs <= 5) {
+                    // The 5LUT repeats the S function on the same pins
+                    CellInfo *dup = ctx->createCell(ctx->idf("%s$DI%d_DUP", c4->name.c_str(ctx), z), s_lut->type);
+                    NetInfo *dup_out = ctx->createNet(ctx->idf("%s$DI%d_DUP_O", c4->name.c_str(ctx), z));
+                    for (int j = 0; j < 5; j++) {
+                        IdString ip = ctx->idf("I%d", j);
+                        if (!s_lut->ports.count(ip))
+                            continue;
+                        dup->addInput(ip);
+                        dup->connectPort(ip, s_lut->getPort(ip));
+                    }
+                    dup->addOutput(id_O);
+                    dup->connectPort(id_O, dup_out);
+                    dup->params = s_lut->params;
+                    c4->disconnectPort(ctx->idf("DI[%d]", z));
+                    c4->connectPort(ctx->idf("DI[%d]", z), dup_out);
+                    di_lut = dup;
+                    ++di_repeated;
+                } else if (di_share && !di_is_constant && (di_on_s_pin || (di_is_s && !s_lut_is_real))) {
+                    PortRef pr;
+                    pr.cell = c4;
+                    pr.port = ctx->idf("DI[%d]", z);
+                    di_lut = feed_through_lut(c4_di, {pr});
+                    ++di_shared;
+                } else if (di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit) {
                     int mask = int_or_default(c4->params, id_DI_BYPASS, 0) | (1 << z);
                     c4->params[id_DI_BYPASS] = Property(mask, 4);
                     ++bypassed;
@@ -523,6 +564,9 @@ void XC7Packer::pack_carries()
         log_info("   Moved %d shared LUTs driving carry S inputs into the carry site.\n", moved);
     if (duplicated > 0)
         log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
+    if (di_shared + di_repeated > 0)
+        log_info("   %d carry DI inputs pass through the 5LUT on a pin the S LUT already has, %d repeat the S LUT.\n",
+                 di_shared, di_repeated);
     if (bypassed > 0)
         log_info("   %d carry DI inputs take the bypass pin instead of a buffer LUT.\n", bypassed);
 

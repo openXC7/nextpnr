@@ -492,6 +492,17 @@ void XilinxPacker::pack_lutffs()
             continue; // an undriven D (yosys's 'x') is not a pairing
         if (d->driver.cell->type == id_SLICE_LUTX && d->driver.port == id_O6) {
             CellInfo *lut = d->driver.cell;
+            // Both already have a place (a placement taken from another tool) and it is not the LUT's own
+            // flip-flop position: the flip-flop is fed through the bypass pin, as it was there
+            if (ci->attrs.count(id_BEL) && lut->attrs.count(id_BEL)) {
+                BelId fb = ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string());
+                BelId lb = ctx->getBelByNameStr(lut->attrs.at(id_BEL).as_string());
+                if (fb != BelId() && lb != BelId()) {
+                    Loc fl = ctx->getBelLocation(fb), ll = ctx->getBelLocation(lb);
+                    if (fl.x != ll.x || fl.y != ll.y || fl.z != ll.z + (BEL_FF - BEL_6LUT))
+                        continue;
+                }
+            }
             if (lut->cluster != ClusterId() || !lut->constr_children.empty()) {
                 if (d->users.entries() != 1)
                     continue; // fanout might not be packable
