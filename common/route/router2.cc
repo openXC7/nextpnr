@@ -188,6 +188,7 @@ struct Router2
     bool timing_driven, timing_driven_ripup;
     bool tmg_rip_active = false, tmg_rip_pending = false;
     pool<int> tmg_last_ripped;
+    pool<std::pair<int, int>> tmg_rip_arcs; // (net, user): when not empty, a round rips up these arcs only
     int tmg_nets_now = 0;
     TimingAnalyser tmg;
 
@@ -1075,6 +1076,9 @@ struct Router2
                     if (fnd == t.wire_by_loc.end())
                         continue;
                     for (WireId wire : fnd->second) {
+                        // (an arc ripped up by itself can leave a wire in the list that the net no longer has)
+                        if (!nd.wires.count(wire))
+                            continue;
                         ROUTE_LOG_DBG("   seeding with %s\n", ctx->nameOfWire(wire));
                         seed_queue_fwd(wire);
                     }
@@ -1119,6 +1123,37 @@ struct Router2
                     log_warning("route_arc: net %s, %s -> %s: %d iterations (fwd %zu, bwd %zu, bb %d)\n", ctx->nameOf(net),
                                 ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire), iter, t.fwd_queue.size(),
                                 t.bwd_queue.size(), int(is_bb));
+                if (time_to_report_progress && iter == 5000000 && getenv("NPNR_ARC_DBG") != nullptr && !const_mode) {
+                    // diagnostic: what shares the source's tile, and where its wire may go
+                    Loc l = ctx->getBelLocation(net->driver.cell->bel);
+                    for (BelId b : ctx->getBelsByTile(l.x, l.y)) {
+                        CellInfo *o = ctx->getBoundBelCell(b);
+                        if (o == nullptr)
+                            continue;
+                        std::string ports;
+                        for (auto &pp : o->ports)
+                            if (pp.second.net != nullptr)
+                                ports += stringf(" %s=%s", pp.first.c_str(ctx), ctx->nameOf(pp.second.net));
+                        log_info("   src tile: %s %s %s%s\n", ctx->nameOfBel(b), o->type.c_str(ctx), ctx->nameOf(o),
+                                 ports.substr(0, 500).c_str());
+                    }
+                    std::vector<WireId> frontier{src_wire};
+                    for (int depth = 0; depth < 3; depth++) {
+                        std::vector<WireId> next_frontier;
+                        for (WireId w : frontier)
+                            for (PipId dh : ctx->getPipsDownhill(w)) {
+                                WireId nw = ctx->getPipDstWire(dh);
+                                auto &nwd = flat_wires.at(widx(nw));
+                                log_info("   %*spip %s -> %s: avail-for-net %d, reserved %d, bound-to-net-with-other-pip %d\n",
+                                         depth * 2, "", ctx->nameOfPip(dh), ctx->nameOfWire(nw),
+                                         int(ctx->checkPipAvailForNet(dh, net)), nwd.reserved_net,
+                                         int(nd.wires.count(nw) && nd.wires.at(nw).first != dh));
+                                if (ctx->checkPipAvailForNet(dh, net))
+                                    next_frontier.push_back(nw);
+                            }
+                        frontier = next_frontier;
+                    }
+                }
                 if (!t.fwd_queue.empty() && !const_mode) {
                     // Explore forwards
                     auto curr = t.fwd_queue.top();
@@ -1404,8 +1439,12 @@ struct Router2
                 // that still reaches the source: it cannot be routed again.
                 // Check if arc is already legally routed
                 const bool locked_to_source = arc_is_locked_to_source(net, usr.index, j);
+                const bool rip_for_timing =
+                        tmg_rip_arcs.empty() ? failed_slack
+                                             : (tmg_rip_active &&
+                                                tmg_rip_arcs.count(std::make_pair(int(net->udata), usr.index.idx())) > 0);
                 const bool keep_existing_route =
-                        locked_to_source || (!failed_slack && check_arc_routing(net, usr.index, j));
+                        locked_to_source || (!rip_for_timing && check_arc_routing(net, usr.index, j));
                 if (keep_existing_route) {
                     update_wire_by_loc(t, net, usr.index, j, true);
                     continue;
@@ -2988,6 +3027,48 @@ struct Router2
                                  tmg_round, int(detoured.size()), ctx->getDelayNS(detour_floor));
                         failing = detoured;
                     }
+                    // NPNR_TMG_PINSWAP=<ns> (experimental): a round routes again only the inputs of the cells with
+                    // interchangeable pins (cfg.perm_cell_types: a LUT's inputs differ by 0.2 ns) that have an input
+                    // within that much of the worst slack.  The critical input was routed before it was known to
+                    // be critical and took whatever pin was free; routed again together, it gets first choice.
+                    static const char *swap_env = getenv("NPNR_TMG_PINSWAP");
+                    tmg_rip_arcs.clear();
+                    if (swap_env != nullptr && !cfg.perm_cell_types.empty()) {
+                        const delay_t limit = std::min<delay_t>(0, wns + ctx->getDelayFromNS(atof(swap_env)));
+                        dict<IdString, std::vector<std::tuple<delay_t, int, int>>> by_cell;
+                        for (size_t i = 0; i < nets_by_udata.size(); i++) {
+                            NetInfo *ni = nets_by_udata.at(i);
+                            if (ni == nullptr)
+                                continue;
+                            for (auto usr : ni->users.enumerate()) {
+                                delay_t arrival, slack;
+                                if (!cfg.perm_cell_types.count(usr.value.cell->type) ||
+                                    !tmg.get_arrival_slack(CellPortKey(usr.value), arrival, slack))
+                                    continue;
+                                by_cell[usr.value.cell->name].emplace_back(slack, int(i), usr.index.idx());
+                            }
+                        }
+                        pool<int> swap_nets;
+                        int swap_cells = 0;
+                        for (auto &c : by_cell) {
+                            delay_t worst = std::numeric_limits<delay_t>::max();
+                            for (auto &a : c.second)
+                                worst = std::min(worst, std::get<0>(a));
+                            if (worst > limit)
+                                continue;
+                            ++swap_cells;
+                            for (auto &a : c.second) {
+                                tmg_rip_arcs.insert(std::make_pair(std::get<1>(a), std::get<2>(a)));
+                                swap_nets.insert(std::get<1>(a));
+                            }
+                        }
+                        failing.clear();
+                        for (int n : swap_nets)
+                            failing.emplace_back(0, n);
+                        tmg_nets_now = std::max<int>(1, failing.size());
+                        log_info("    timing round %d: %d inputs of %d cells near the worst slack are routed again\n",
+                                 tmg_round, int(tmg_rip_arcs.size()), swap_cells);
+                    }
                     if (!failing.empty() && tmg_round < cfg.tmg_rounds && tmg_stalled < 2) {
                         ++tmg_round;
                         tmg_round_start = iter;
@@ -3148,9 +3229,10 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
     }
-    // Experimental; NPNR_SEED_DELAY gives the default until the value is settled
+    // On by default (legend64, four seeds: 68.6 MHz mean without the join rule, 71.0 with); NPNR_SEED_DELAY=0
+    // or router2/seedDelayWeight 0 restores the free start from any wire of the net
     seed_delay_weight = ctx->setting<float>("router2/seedDelayWeight",
-                                            getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 0.0f);
+                                            getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 1.0f);
     tmg_rounds = ctx->setting<int>("router2/tmgRounds", 6);
     tmg_ripup_nets = ctx->setting<int>("router2/tmgRipupNets", 1000);
     tmg_round_iters = ctx->setting<int>("router2/tmgRoundIters", 120);

@@ -338,8 +338,12 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             #     # self.add_pseudo_pip(self.row_gnd_wire_index, self.sitewire_to_tilewire(pin.site_wire()),
             #     #    pip_type=NextpnrPipType.CONST_DRIVER)
             #     pass
+            # The carry chain's link from one slice to the next is hard wiring: Vivado reports a zero net delay
+            # for it, and the 20 ps stub at each end made every CARRY4 of a chain cost twice what it does.
+            carry_link = s.site_type() in ("SLICEL", "SLICEM") and pn == "COUT"
             add_pip(lookup_site_wire(pin.site_wire()), pin.tile_wire().name(),
-                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else
+                    ("SITE_ZERO" if carry_link else "SITE_NULL"))
         else:
             if s.site_type() in ("SLICEL", "SLICEM"):
                 # Add permuation pseudo-pips for LUT inputs
@@ -390,8 +394,10 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
 
                     return
 
+            carry_link = s.site_type() in ("SLICEL", "SLICEM") and pn == "CIN"
             add_pip(pin.tile_wire().name(), lookup_site_wire(pin.site_wire()),
-                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else
+                    ("SITE_ZERO" if carry_link else "SITE_NULL"))
 
     # TODO: ground/vcc
     tile_wire_count = len(tt.wires)
@@ -925,8 +931,9 @@ def main():
     else:
         # Stub timing class
         ch.timing.set_pip_class("DEFAULT", "SITE_NULL", delay=TimingValue(20))
+        # the carry chain's slice-to-slice link (COUT/CIN) is always free; --timing-cal site_zero adds more site pips
+        ch.timing.set_pip_class("DEFAULT", "SITE_ZERO", delay=TimingValue(0))
         if TIMING_CAL is not None and TIMING_CAL.get("site_zero"):
-            ch.timing.set_pip_class("DEFAULT", "SITE_ZERO", delay=TimingValue(0))
             print(f"--timing-cal site_zero: {sorted(SITE_ZERO_SEEN)}", file=sys.stderr)
         if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
             # a stage on pin j costs lut_pin[Aj] beyond its IMUX pip: LUTPIN<j> + the LUT arc (LUT_CAL_BASE) + what nextpnr already

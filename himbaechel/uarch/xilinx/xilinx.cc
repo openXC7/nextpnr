@@ -1299,6 +1299,7 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    cfg.perm_cell_types.insert(id_SLICE_LUTX);
     // an initial routing, and a placement change where it overflows (-o route-probe)
     relieve_overflow(cfg);
 }
