@@ -186,10 +186,6 @@ struct Router2
     std::vector<PerNetData> nets;
 
     bool timing_driven, timing_driven_ripup;
-    bool tmg_rip_active = false, tmg_rip_pending = false;
-    pool<int> tmg_last_ripped;
-    pool<std::pair<int, int>> tmg_rip_arcs; // (net, user): when not empty, a round rips up these arcs only
-    int tmg_nets_now = 0;
     TimingAnalyser tmg;
 
     void setup_nets()
@@ -954,9 +950,7 @@ struct Router2
 
     bool arc_failed_slack(NetInfo *net, store_index<PortRef> usr_idx)
     {
-        // by rounds, a failing arc is ripped up only in the iteration that opens a round: while
-        // overuse is being negotiated a net keeps the arcs it has routed legally
-        return timing_driven_ripup && (cfg.tmg_every_iter || tmg_rip_active) &&
+        return timing_driven_ripup &&
                (tmg.get_setup_slack(CellPortKey(net->users.at(usr_idx))) < (2 * ctx->getDelayEpsilon()));
     }
 
@@ -1439,12 +1433,8 @@ struct Router2
                 // that still reaches the source: it cannot be routed again.
                 // Check if arc is already legally routed
                 const bool locked_to_source = arc_is_locked_to_source(net, usr.index, j);
-                const bool rip_for_timing =
-                        tmg_rip_arcs.empty() ? failed_slack
-                                             : (tmg_rip_active &&
-                                                tmg_rip_arcs.count(std::make_pair(int(net->udata), usr.index.idx())) > 0);
                 const bool keep_existing_route =
-                        locked_to_source || (!rip_for_timing && check_arc_routing(net, usr.index, j));
+                        locked_to_source || (!failed_slack && check_arc_routing(net, usr.index, j));
                 if (keep_existing_route) {
                     update_wire_by_loc(t, net, usr.index, j, true);
                     continue;
@@ -2507,12 +2497,6 @@ struct Router2
         return released;
     }
 
-    // timing rip-up by rounds (see Router2Cfg::tmg_rounds)
-    dict<int, NetRouteSnapshot> tmg_best;
-    bool tmg_have_best = false, tmg_done = false;
-    delay_t tmg_best_wns = 0;
-    double tmg_best_tns = 0;
-    int tmg_round = 0, tmg_round_start = 0, tmg_stalled = 0;
 
     void smooth_congestion(ThreadContext &st)
     {
@@ -2859,8 +2843,6 @@ struct Router2
                 }
             }
 
-            tmg_rip_active = tmg_rip_pending;
-            tmg_rip_pending = false;
             stat_nets = 0; stat_arcs = 0; stat_explored = 0; stat_unbounded = 0;
             stat_nets_total = route_queue.size();
             mark_progress_logged();
@@ -2923,7 +2905,7 @@ struct Router2
             int tmgfail = 0;
             if (timing_driven)
                 tmg.run(false);
-            if (timing_driven_ripup && cfg.tmg_every_iter && iter < 1500) {
+            if (timing_driven_ripup && iter < 1500) {
                 for (size_t i = 0; i < nets_by_udata.size(); i++) {
                     NetInfo *ni = nets_by_udata.at(i);
                     for (auto usr : ni->users.enumerate()) {
@@ -2933,188 +2915,8 @@ struct Router2
                         }
                     }
                 }
-            } else if (timing_driven_ripup && !tmg_done) {
-                const bool legal = overused_wires == 0 && overused_resources == 0 && failed_nets.empty();
-                if (legal) {
-                    // A legal routing: the end of a round.  Worst slack per net, within a clock domain
-                    std::vector<std::pair<delay_t, int>> failing;
-                    delay_t wns = std::numeric_limits<delay_t>::max();
-                    double tns = 0;
-                    // NPNR_TMG_DETOUR=<ns> (experimental): a round takes not the nets with the worst slack --
-                    // most of those are routed as well as they can be, and routing them again only made
-                    // them worse -- but the failing nets with an arc that takes at least that much longer
-                    // than the placement predicted, longest detour first.
-                    static const char *detour_env = getenv("NPNR_TMG_DETOUR");
-                    const bool detour_only = detour_env != nullptr;
-                    const delay_t detour_floor = detour_only ? ctx->getDelayFromNS(atof(detour_env)) : 0;
-                    std::vector<std::pair<delay_t, int>> detoured;
-                    for (size_t i = 0; i < nets_by_udata.size(); i++) {
-                        NetInfo *ni = nets_by_udata.at(i);
-                        if (ni == nullptr)
-                            continue;
-                        delay_t net_slack = std::numeric_limits<delay_t>::max();
-                        delay_t net_detour = 0;
-                        for (auto usr : ni->users.enumerate()) {
-                            delay_t arrival, slack;
-                            if (!tmg.get_arrival_slack(CellPortKey(usr.value), arrival, slack))
-                                continue;
-                            net_slack = std::min(net_slack, slack);
-                            if (slack < 0) {
-                                ++tmgfail;
-                                tns += slack;
-                                if (detour_only) {
-                                    delay_t routed = 0;
-                                    for (int j = 0; j < int(nets.at(i).arcs.at(usr.index.idx()).size()); j++)
-                                        routed = std::max(routed, get_route_delay(int(i), usr.index, j));
-                                    const delay_t expected = ctx->predictArcDelay(ni, usr.value);
-                                    net_detour = std::max(net_detour, std::min<delay_t>(routed - expected, -slack));
-                                }
-                            }
-                        }
-                        if (detour_only && net_slack < 0 && net_detour > detour_floor)
-                            detoured.emplace_back(-net_detour, int(i));
-                        if (net_slack == std::numeric_limits<delay_t>::max())
-                            continue;
-                        wns = std::min(wns, net_slack);
-                        if (net_slack < 0)
-                            failing.emplace_back(net_slack, int(i));
-                    }
-                    const bool better = !tmg_have_best || wns > tmg_best_wns ||
-                                        (wns == tmg_best_wns && tns > tmg_best_tns);
-                    log_info("    timing round %d: legal at iter %d, worst slack %.3f ns, total negative slack "
-                             "%.1f ns, %d failing arcs on %d nets%s\n",
-                             tmg_round, iter, ctx->getDelayNS(wns), ctx->getDelayNS(1) * tns, tmgfail,
-                             int(failing.size()), better ? "" : " (no better than the best so far)");
-                    if (better) {
-                        tmg_best = snapshot_all();
-                        tmg_best_wns = wns;
-                        tmg_best_tns = tns;
-                        tmg_have_best = true;
-                        tmg_stalled = 0;
-                    } else {
-                        ++tmg_stalled;
-                    }
-                    if (detour_only) {
-                        // diagnostic: the arcs near the worst slack with the longest detours
-                        std::vector<std::tuple<delay_t, int, int>> worst_arcs;
-                        for (size_t i = 0; i < nets_by_udata.size(); i++) {
-                            NetInfo *ni = nets_by_udata.at(i);
-                            if (ni == nullptr)
-                                continue;
-                            for (auto usr : ni->users.enumerate()) {
-                                delay_t arrival, slack;
-                                if (!tmg.get_arrival_slack(CellPortKey(usr.value), arrival, slack) ||
-                                    slack > wns + ctx->getDelayFromNS(0.3))
-                                    continue;
-                                delay_t routed = 0;
-                                for (int j = 0; j < int(nets.at(i).arcs.at(usr.index.idx()).size()); j++)
-                                    routed = std::max(routed, get_route_delay(int(i), usr.index, j));
-                                worst_arcs.emplace_back(-(routed - ctx->predictArcDelay(ni, usr.value)), int(i),
-                                                        usr.index.idx());
-                            }
-                        }
-                        std::sort(worst_arcs.begin(), worst_arcs.end());
-                        for (size_t k = 0; k < std::min<size_t>(6, worst_arcs.size()); k++) {
-                            NetInfo *ni = nets_by_udata.at(std::get<1>(worst_arcs[k]));
-                            auto &usr = ni->users.at(store_index<PortRef>(std::get<2>(worst_arcs[k])));
-                            log_info("      near-worst arc %s (%d loads) -> %s.%s: %.2f ns over prediction %.2f ns%s\n",
-                                     ctx->nameOf(ni), int(ni->users.entries()), ctx->nameOf(usr.cell),
-                                     usr.port.c_str(ctx), ctx->getDelayNS(-std::get<0>(worst_arcs[k])),
-                                     ctx->getDelayNS(ctx->predictArcDelay(ni, usr)),
-                                     tmg_last_ripped.count(std::get<1>(worst_arcs[k])) ? " [net was routed again]" : "");
-                        }
-                        log_info("    timing round %d: %d failing nets have an arc more than %.2f ns over its prediction\n",
-                                 tmg_round, int(detoured.size()), ctx->getDelayNS(detour_floor));
-                        failing = detoured;
-                    }
-                    // NPNR_TMG_PINSWAP=<ns> (experimental): a round routes again only the inputs of the cells with
-                    // interchangeable pins (cfg.perm_cell_types: a LUT's inputs differ by 0.2 ns) that have an input
-                    // within that much of the worst slack.  The critical input was routed before it was known to
-                    // be critical and took whatever pin was free; routed again together, it gets first choice.
-                    static const char *swap_env = getenv("NPNR_TMG_PINSWAP");
-                    tmg_rip_arcs.clear();
-                    if (swap_env != nullptr && !cfg.perm_cell_types.empty()) {
-                        const delay_t limit = std::min<delay_t>(0, wns + ctx->getDelayFromNS(atof(swap_env)));
-                        dict<IdString, std::vector<std::tuple<delay_t, int, int>>> by_cell;
-                        for (size_t i = 0; i < nets_by_udata.size(); i++) {
-                            NetInfo *ni = nets_by_udata.at(i);
-                            if (ni == nullptr)
-                                continue;
-                            for (auto usr : ni->users.enumerate()) {
-                                delay_t arrival, slack;
-                                if (!cfg.perm_cell_types.count(usr.value.cell->type) ||
-                                    !tmg.get_arrival_slack(CellPortKey(usr.value), arrival, slack))
-                                    continue;
-                                by_cell[usr.value.cell->name].emplace_back(slack, int(i), usr.index.idx());
-                            }
-                        }
-                        pool<int> swap_nets;
-                        int swap_cells = 0;
-                        for (auto &c : by_cell) {
-                            delay_t worst = std::numeric_limits<delay_t>::max();
-                            for (auto &a : c.second)
-                                worst = std::min(worst, std::get<0>(a));
-                            if (worst > limit)
-                                continue;
-                            ++swap_cells;
-                            for (auto &a : c.second) {
-                                tmg_rip_arcs.insert(std::make_pair(std::get<1>(a), std::get<2>(a)));
-                                swap_nets.insert(std::get<1>(a));
-                            }
-                        }
-                        failing.clear();
-                        for (int n : swap_nets)
-                            failing.emplace_back(0, n);
-                        tmg_nets_now = std::max<int>(1, failing.size());
-                        log_info("    timing round %d: %d inputs of %d cells near the worst slack are routed again\n",
-                                 tmg_round, int(tmg_rip_arcs.size()), swap_cells);
-                    }
-                    if (!failing.empty() && tmg_round < cfg.tmg_rounds && tmg_stalled < 2) {
-                        ++tmg_round;
-                        tmg_round_start = iter;
-                        std::sort(failing.begin(), failing.end());
-                        if (tmg_nets_now == 0)
-                            tmg_nets_now = cfg.tmg_ripup_nets;
-                        if (int(failing.size()) > tmg_nets_now)
-                            failing.resize(tmg_nets_now);
-                        tmg_last_ripped.clear();
-                        for (auto &f : failing) {
-                            failed_nets.insert(f.second);
-                            tmg_last_ripped.insert(f.second);
-                        }
-                        // the overuse these nets make has to be negotiable again
-                        tmg_rip_pending = true;
-                        curr_cong_weight = cfg.init_curr_cong_weight;
-                        log_info("    timing round %d: routing the %d nets with the worst slack again\n", tmg_round,
-                                 int(failing.size()));
-                    } else {
-                        tmg_done = true;
-                        if (!better) {
-                            restore_all(tmg_best);
-                            update_route_delays();
-                            update_congestion();
-                            log_info("    timing rounds done: back to the best legal routing (worst slack %.3f ns)\n",
-                                     ctx->getDelayNS(tmg_best_wns));
-                        }
-                        tmg_best.clear();
-                    }
-                    tmgfail = 0;
-                } else if (tmg_round > 0 && tmg_have_best && iter - tmg_round_start > cfg.tmg_round_iters) {
-                    // this round does not converge: back to the best legal routing, and the next
-                    // round (if there is one) disturbs half as many nets
-                    restore_all(tmg_best);
-                    update_route_delays();
-                    update_congestion();
-                    failed_nets.clear();
-                    tmg_round_start = iter;
-                    tmg_nets_now = std::max(1, tmg_nets_now / 2);
-                    log_info("    timing round %d still has overuse after %d iterations: back to the best legal "
-                             "routing (worst slack %.3f ns)\n",
-                             tmg_round, cfg.tmg_round_iters, ctx->getDelayNS(tmg_best_wns));
-                }
             }
-            if (overused_wires == 0 && overused_resources == 0 && tmgfail == 0 &&
-                (failed_nets.empty() || !timing_driven_ripup || cfg.tmg_every_iter || tmg_done)) {
+            if (overused_wires == 0 && overused_resources == 0 && tmgfail == 0) {
                 // Try and actually bind nextpnr Arch API wires
                 bind_and_check_all();
             }
@@ -3184,7 +2986,6 @@ void router2_probe(Context *ctx, const Router2Cfg &cfg, int iters, Router2Overfl
     rt.ctx = ctx;
     rt.probe = &overflow;
     rt.probe_iters = iters;
-    rt.tmg_done = true; // a probe only looks for overuse
     rt();
 }
 
@@ -3233,10 +3034,6 @@ Router2Cfg::Router2Cfg(Context *ctx)
     // or router2/seedDelayWeight 0 restores the free start from any wire of the net
     seed_delay_weight = ctx->setting<float>("router2/seedDelayWeight",
                                             getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 1.0f);
-    tmg_rounds = ctx->setting<int>("router2/tmgRounds", 6);
-    tmg_ripup_nets = ctx->setting<int>("router2/tmgRipupNets", 1000);
-    tmg_round_iters = ctx->setting<int>("router2/tmgRoundIters", 120);
-    tmg_every_iter = ctx->setting<bool>("router2/tmgEveryIter", false);
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
     smooth_weight = ctx->setting<float>("router2/smoothWeight", 1.0f);

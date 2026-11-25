@@ -71,22 +71,10 @@ struct Router2Cfg
 
     // Order the route queue by worst absolute slack rather than by criticality.
     bool slack_order;
-    // Timing rip-up by rounds (--tmg-ripup): the routing is first made legal; then, up to
-    // tmg_rounds times, the tmg_ripup_nets nets with the worst slack are ripped up and routed
-    // again, and the overuse that creates is negotiated away before the next round.  A round
-    // that has not become legal after tmg_round_iters iterations, or one that ends worse than
-    // the best legal routing so far, gives way to that routing.  tmg_every_iter restores the
-    // old behaviour: every net with a failing arc, every iteration.
-    int tmg_rounds = 6;
     // What a critical arc pays to start from a wire its net already has: this
     // times the arc's criticality squared times the delay from the source to
     // that wire.  Zero leaves existing wires free, as before.
     float seed_delay_weight = 1.0f;
-    // Cell types whose input pins the router may interchange (set by the architecture): see NPNR_TMG_PINSWAP
-    pool<IdString> perm_cell_types;
-    int tmg_ripup_nets = 1000;
-    int tmg_round_iters = 120;
-    bool tmg_every_iter = false;
 
     // Bound on bounding-box growth for congested nets; 0 = unbounded (the
     // historical behaviour).
