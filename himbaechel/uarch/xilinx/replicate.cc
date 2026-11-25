@@ -309,6 +309,15 @@ void XilinxImpl::replicate_merged_ffs()
             }
             IdString copy_name = cp.cell->name;
             NetInfo *nq = cp.cell->getPort(id_Q);
+            // ...and whatever else reads the copy by now: the copy of a flip-flop fed straight from this
+            // one took its D from this net when it was made, and is in nobody's list of sinks
+            std::vector<PortRef> late_readers;
+            for (auto &usr : nq->users)
+                late_readers.push_back(usr);
+            for (auto &usr : late_readers) {
+                usr.cell->disconnectPort(usr.port);
+                usr.cell->connectPort(usr.port, cp.original_q);
+            }
             std::vector<CellInfo *> drivers; // their tiles were judged with the copy as a load
             for (auto &port : cp.cell->ports) {
                 if (port.second.net == nullptr)
@@ -326,6 +335,12 @@ void XilinxImpl::replicate_merged_ffs()
             continue;
         }
         placed++;
+    }
+    if (undone > 0) {
+        // The legality tags were made while the undone copies still had their sinks: they name nets that
+        // are gone
+        ctx->assignArchInfo();
+        assign_cell_tags();
     }
     log_info("replicate: %d of %zu flip-flops (%zu merged by the synthesis) split into %d copies%s, wirelength down "
              "by %lld\n",
