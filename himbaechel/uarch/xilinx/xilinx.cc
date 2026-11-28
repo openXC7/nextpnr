@@ -97,6 +97,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("carry-co-out", po::value<std::string>(),
                            "1: a carry net with fabric loads leaves through the CARRY4 CO pin instead of a feed-out stage "
                            "(on with preplaced-share)");
+    specific.add_options()("carry-cyinit-const", po::value<std::string>(),
+                           "1: a constant carry-in is PRECYINIT's 0/1, leaving AX free (on with preplaced-share)");
     specific.add_options()("carry-s-keep", po::value<std::string>(),
                            "1: a LUT (also a LUT6) driving carry S keeps its position, the DI taking the bypass pin "
                            "(on with preplaced-share)");
