@@ -1071,6 +1071,9 @@ struct FasmBackend
         write_routing_bel(get_site_wire(carry->bel, "PRECYINIT_OUT"));
         if (carry->getPort(id_CIN) != nullptr)
             write_bit("PRECYINIT.CIN");
+        // a constant carry-in the packer took off the AX route (carry-cyinit-const); C0 is the all-zero default
+        else if (carry->getPort(id_CYINIT) == nullptr && int_or_default(carry->params, ctx->id("CYINIT_CONST"), 0) == 1)
+            write_bit("PRECYINIT.C1");
         push("CARRY4");
         for (char c : {'A', 'B', 'C', 'D'})
             write_routing_bel(get_site_wire(carry->bel, stringf("%cCY0_OUT", c)));
@@ -3426,6 +3429,10 @@ struct FasmBackend
                 write_bit("DCIRESET.ENABLED");
             if (ci->type == id_ICAP_ICAP) {
                 push("ICAP");
+                // The site's "in use" bits (prjxray-db virtex7 segbits_cfg_center_mid.db,
+                // added from a Vivado bitstream diff): without them the configuration
+                // logic ignores the ICAPE2 entirely -- no readback, no IPROG, no frames.
+                write_bit("IN_USE");
                 std::string width = str_or_default(ci->params, id_ICAP_WIDTH, "X32");
                 bool invalid_width = width != "X32" && width != "X16" && width != "X8";
                 if (invalid_width)

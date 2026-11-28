@@ -492,6 +492,17 @@ void XilinxPacker::pack_lutffs()
             continue; // an undriven D (yosys's 'x') is not a pairing
         if (d->driver.cell->type == id_SLICE_LUTX && d->driver.port == id_O6) {
             CellInfo *lut = d->driver.cell;
+            // Both already have a place (a placement taken from another tool) and it is not the LUT's own
+            // flip-flop position: the flip-flop is fed through the bypass pin, as it was there
+            if (ci->attrs.count(id_BEL) && lut->attrs.count(id_BEL)) {
+                BelId fb = ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string());
+                BelId lb = ctx->getBelByNameStr(lut->attrs.at(id_BEL).as_string());
+                if (fb != BelId() && lb != BelId()) {
+                    Loc fl = ctx->getBelLocation(fb), ll = ctx->getBelLocation(lb);
+                    if (fl.x != ll.x || fl.y != ll.y || fl.z != ll.z + (BEL_FF - BEL_6LUT))
+                        continue;
+                }
+            }
             if (lut->cluster != ClusterId() || !lut->constr_children.empty()) {
                 if (d->users.entries() != 1)
                     continue; // fanout might not be packable
@@ -547,6 +558,121 @@ void XilinxPacker::pack_lutffs()
         }
     }
     log_info("Constrained %d LUTFF pairs.\n", pairs);
+}
+
+// -o lut-pair=1: put two small LUTs that together read at most five nets into the 6LUT and 5LUT of one
+// position, as Vivado's placer does (report_utilization "using O5 and O6"). Without it the placer finds
+// such pairs only by chance in legalisation, while HeAP's spreading counts both LUT bels of a position as
+// room: at 85% of the LUT sites the design then needs more positions than the device has near the logic.
+// A pair is formed only between LUTs that share an input net (so the pair costs no extra routing), the
+// 5LUT half must be a free cell (no cluster), and the 6LUT half may be free or the root of its own
+// LUT+FF pair. Greedy: most shared inputs first.
+void XilinxPacker::pair_luts()
+{
+    if (!ctx->args.options.count("lut-pair") || ctx->args.options.at("lut-pair").as<std::string>() == "0")
+        return;
+    const int max_fanout = 64;
+    auto lut_inputs = [&](CellInfo *ci, std::vector<NetInfo *> &ins) {
+        ins.clear();
+        for (int i = 1; i <= 6; i++) {
+            NetInfo *n = ci->getPort(ctx->idf("A%d", i));
+            if (n != nullptr && std::find(ins.begin(), ins.end(), n) == ins.end())
+                ins.push_back(n);
+        }
+    };
+    auto is_plain = [&](CellInfo *ci) {
+        if (ci->type != id_SLICE_LUTX || ci->getPort(id_O5) != nullptr || ci->getPort(id_O6) == nullptr)
+            return false;
+        if (ci->getPort(id_A6) != nullptr || ci->getPort(id_WE) != nullptr || ci->getPort(id_CLK) != nullptr)
+            return false;
+        if (ci->attrs.count(id_BEL))
+            return false;
+        return true;
+    };
+    auto free_cell = [&](CellInfo *ci) { return ci->cluster == ClusterId() && ci->constr_children.empty(); };
+    auto lutff_root = [&](CellInfo *ci) {
+        if (ci->cluster != ci->name || ci->constr_abs_z)
+            return false;
+        for (auto child : ci->constr_children)
+            if (child->type != id_SLICE_FFX || child->constr_z != (BEL_FF - BEL_6LUT))
+                return false;
+        return true;
+    };
+    std::vector<CellInfo *> luts;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (is_plain(ci) && (free_cell(ci) || lutff_root(ci)))
+            luts.push_back(ci);
+    }
+    pool<IdString> used;
+    struct Cand
+    {
+        int shared, total;
+        CellInfo *a, *b;
+    };
+    std::vector<Cand> cands;
+    std::vector<NetInfo *> ia, ib;
+    pool<IdString> eligible;
+    for (auto ci : luts)
+        eligible.insert(ci->name);
+    for (auto a : luts) {
+        lut_inputs(a, ia);
+        dict<IdString, int> seen;
+        for (NetInfo *n : ia) {
+            if (n->users.entries() > max_fanout || n->driver.cell == nullptr)
+                continue;
+            for (auto &u : n->users) {
+                CellInfo *b = u.cell;
+                if (b == a || !eligible.count(b->name) || b->name < a->name)
+                    continue;
+                seen[b->name]++;
+            }
+        }
+        for (auto &sb : seen) {
+            CellInfo *b = ctx->cells.at(sb.first).get();
+            lut_inputs(b, ib);
+            int total = int(ia.size() + ib.size()) - sb.second;
+            if (total > 5)
+                continue;
+            // one of the two must be able to take the 5LUT: a free cell
+            if (!free_cell(a) && !free_cell(b))
+                continue;
+            cands.push_back({sb.second, total, a, b});
+        }
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand &x, const Cand &y) {
+        if (x.shared != y.shared)
+            return x.shared > y.shared;
+        return x.total < y.total;
+    });
+    int made = 0;
+    for (auto &c : cands) {
+        if (used.count(c.a->name) || used.count(c.b->name))
+            continue;
+        CellInfo *l6 = c.a, *l5 = c.b;
+        // the 5LUT half is the free one; of two free cells the one with more inputs takes the 6LUT
+        bool swap = !free_cell(l5) || (free_cell(l6) && free_cell(l5) && l5->ports.size() > l6->ports.size());
+        if (swap)
+            std::swap(l6, l5);
+        if (!free_cell(l5))
+            continue;
+        used.insert(l6->name);
+        used.insert(l5->name);
+        l5->renamePort(id_O6, id_O5);
+        l5->attrs.erase(ctx->id("X_ORIG_PORT_O6"));
+        l5->attrs[ctx->id("X_ORIG_PORT_O5")] = std::string("O");
+        if (l6->cluster == ClusterId())
+            l6->cluster = l6->name;
+        l5->cluster = l6->name;
+        l6->constr_children.push_back(l5);
+        l5->constr_x = 0;
+        l5->constr_y = 0;
+        l5->constr_abs_z = false;
+        l5->constr_z = BEL_5LUT - BEL_6LUT;
+        ++made;
+    }
+    log_info("lut-pair: %d pairs of LUTs put in one position (%d candidates over %d LUTs)\n", made, int(cands.size()),
+             int(luts.size()));
 }
 
 bool XilinxPacker::is_constrained(const CellInfo *cell) { return cell->cluster != ClusterId(); }
@@ -1728,13 +1854,95 @@ void XilinxPacker::pack_inverters()
     }
 }
 
+// Logic nothing reads.  A mapped netlist can carry flip-flops, LUTs and carry chains whose outputs reach no
+// port and no primitive that is not plain logic (a register bank a parameter left unused, a duplicated
+// register that lost its loads): on legend64 959 cells, which Vivado's opt_design removes and nextpnr placed,
+// routed and timed.  -o sweep=off keeps them; a KEEP or DONT_TOUCH attribute keeps a cell and what feeds it.
+static void sweep_unread_logic(Context *ctx)
+{
+    pool<IdString> plain_logic;
+    for (const char *t : {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "FDRE", "FDSE", "FDCE", "FDPE", "MUXF7",
+                          "MUXF8", "CARRY4", "MUXCY", "XORCY", "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D"})
+        plain_logic.insert(ctx->id(t));
+    const IdString keep_attrs[] = {ctx->id("KEEP"), ctx->id("keep"), ctx->id("DONT_TOUCH"), ctx->id("dont_touch")};
+    pool<IdString> live;
+    std::vector<CellInfo *> work;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        bool kept = !plain_logic.count(ci->type);
+        for (IdString k : keep_attrs)
+            kept |= ci->attrs.count(k) > 0;
+        if (kept) {
+            live.insert(ci->name);
+            work.push_back(ci);
+        }
+    }
+    while (!work.empty()) {
+        CellInfo *ci = work.back();
+        work.pop_back();
+        for (auto &port : ci->ports) {
+            if (port.second.type == PORT_OUT || port.second.net == nullptr)
+                continue;
+            CellInfo *drv = port.second.net->driver.cell;
+            if (drv != nullptr && live.insert(drv->name).second)
+                work.push_back(drv);
+        }
+    }
+    std::vector<IdString> dead;
+    dict<IdString, int> by_type;
+    for (auto &cell : ctx->cells)
+        if (!live.count(cell.first)) {
+            dead.push_back(cell.first);
+            by_type[cell.second->type]++;
+        }
+    if (dead.empty())
+        return;
+    for (IdString name : dead) {
+        CellInfo *ci = ctx->cells.at(name).get();
+        for (auto &port : ci->ports)
+            if (port.second.net != nullptr)
+                ci->disconnectPort(port.first);
+    }
+    for (IdString name : dead)
+        ctx->cells.erase(name);
+    std::vector<IdString> dead_nets;
+    for (auto &net : ctx->nets)
+        if (net.second->driver.cell == nullptr && net.second->users.empty())
+            dead_nets.push_back(net.first);
+    for (IdString name : dead_nets)
+        ctx->nets.erase(name);
+    std::string types;
+    for (auto &t : by_type)
+        types += stringf(" %d %s", t.second, t.first.c_str(ctx));
+    log_info("Removed %d cells nothing reads:%s\n", int(dead.size()), types.c_str());
+}
+
 void XilinxImpl::pack()
 {
     const ArchArgs &args = ctx->args;
     if (args.options.count("xdc")) {
         parse_xdc(args.options["xdc"].as<std::string>());
     }
+    const bool sweep_off = args.options.count("sweep") && args.options.at("sweep").as<std::string>() == "off";
+    if (!sweep_off)
+        sweep_unread_logic(ctx);
     resolve_user_bels();
+    // router2's join rule (router2/seedDelayWeight): off by default, since on a congested placement of nextpnr's
+    // own it can keep the route from converging; on with -o join-rule=on, and with an imported placement, where
+    // it was measured (Vivado's placement of legend64: 86.1 MHz with it, 78.8 without).  An explicit setting or
+    // NPNR_SEED_DELAY takes precedence over both.
+    {
+        const IdString key = ctx->id("router2/seedDelayWeight");
+        if (!ctx->settings.count(key) && getenv("NPNR_SEED_DELAY") == nullptr) {
+            bool join = args.options.count("preplaced") != 0;
+            if (args.options.count("join-rule")) {
+                const std::string v = args.options.at("join-rule").as<std::string>();
+                join = !(v == "off" || v == "0");
+            }
+            if (join)
+                ctx->settings[key] = Property(std::string("1.0"));
+        }
+    }
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site
     // primitives leave a pinned cell's site alone.
@@ -1768,19 +1976,125 @@ void XilinxImpl::pack()
     packer.pack_ffs();
     packer.finalise_muxfs();
     packer.pack_lutffs();
+    packer.pair_luts();
 
     // Now that LUT-FF clusters exist, keep the sinks of every placed regional
-    // buffer (BUFIO/BUFR) inside the clock region that buffer drives.  The
+    // buffer (BUFIO/BUFR/BUFHCE) inside the clock region that buffer drives.  The
     // placer positions a cluster by its root, so the region must land on the
     // root -- walked inside constrain_regional_clock_sinks -- not on the
     // pre-cluster FF, which is why this runs after pack_lutffs() rather than
     // in constrain_bufios() alongside the bel binding.
+    //
+    // A BUFHCE drives the one clock region it sits in, so a LOC on it is a
+    // floorplan for everything it clocks: a design that gives each block its
+    // own BUFHCE gets each block placed in its own region, which nextpnr's
+    // XDC reader (no pblocks) has no other way to say.  An unplaced BUFHCE
+    // (no LOC, placed later) constrains nothing.
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        const bool is_regional_buffer = ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR;
+        const bool is_regional_buffer =
+                ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR || ci->type == id_BUFHCE_BUFHCE;
         const bool buffer_is_placed = ci->bel != BelId();
         if (is_regional_buffer && buffer_is_placed)
             packer.constrain_regional_clock_sinks(ci);
+    }
+
+    // -o macro-region=<prefix>:<buffer>[:<rows>][,...]
+    // A regional buffer's clock region holds only what that clock reaches --
+    // the flip-flops, BRAMs and DSPs -- and leaves a block's LUTs and carries
+    // free to wander, which stretches the very paths the region was meant to
+    // keep short.  This confines every cell whose name begins with <prefix>
+    // (a block spliced in under one prefix, as synthgui's lane_macro.py does)
+    // to the region of the placed buffer <buffer>.  With <rows>, the cells the
+    // clock does not reach (LUTs, carries) may lie up to that many tile rows
+    // above or below it -- the clock sinks stay inside: packing a dense block
+    // into exactly one region can be more than the greedy legaliser settles.
+    if (args.options.count("macro-region")) {
+        std::string spec = args.options["macro-region"].as<std::string>();
+        size_t pos = 0;
+        while (pos <= spec.size()) {
+            size_t end = spec.find(',', pos);
+            if (end == std::string::npos)
+                end = spec.size();
+            std::string item = spec.substr(pos, end - pos);
+            pos = end + 1;
+            if (item.empty())
+                continue;
+            int margin = 0;
+            size_t colon = item.rfind(':');
+            if (colon != std::string::npos && colon + 1 < item.size() &&
+                item.find_first_not_of("0123456789", colon + 1) == std::string::npos) {
+                size_t c2 = item.rfind(':', colon - 1);
+                if (c2 != std::string::npos && colon > 0) {
+                    margin = std::stoi(item.substr(colon + 1));
+                    item = item.substr(0, colon);
+                    colon = c2;
+                }
+            }
+            if (colon == std::string::npos || colon == 0 || colon + 1 == item.size())
+                log_error("macro-region: '%s' is not <prefix>:<buffer cell>[:<rows>]\n", item.c_str());
+            std::string prefix = item.substr(0, colon);
+            IdString buf = ctx->id(item.substr(colon + 1));
+            IdString rname = ctx->id("clkregion_" + buf.str(ctx));
+            if (!ctx->cells.count(buf))
+                log_error("macro-region: no cell '%s'\n", buf.c_str(ctx));
+            if (!ctx->region.count(rname))
+                log_error("macro-region: '%s' has no clock region (is it a placed BUFHCE/BUFR/BUFIO with sinks?)\n",
+                          buf.c_str(ctx));
+            auto has_prefix = [&](const CellInfo *c) { return c->name.str(ctx).compare(0, prefix.size(), prefix) == 0; };
+            IdString target = rname;
+            if (margin > 0) {
+                int x0 = std::numeric_limits<int>::max(), y0 = x0, x1 = -1, y1 = -1;
+                for (BelId b : ctx->region.at(rname)->bels) {
+                    Loc l = ctx->getBelLocation(b);
+                    x0 = std::min(x0, l.x);
+                    x1 = std::max(x1, l.x);
+                    y0 = std::min(y0, l.y);
+                    y1 = std::max(y1, l.y);
+                }
+                target = ctx->id("macroregion_" + buf.str(ctx));
+                // the margin stays on the die: getBelsByTile does not check
+                ctx->createRectangularRegion(target, x0, std::max(0, y0 - margin), x1,
+                                             std::min(ctx->getGridDimY() - 1, y1 + margin));
+            }
+            int n = 0, matched = 0, outside = 0, conflicts = 0;
+            for (auto &cell : ctx->cells) {
+                CellInfo *ci = cell.second.get();
+                if (!has_prefix(ci))
+                    continue;
+                ++matched;
+                CellInfo *tgt = ci->cluster != IdString() ? ctx->getClusterRootCell(ci->cluster) : ci;
+                // a cluster rooted outside the block stays where its root goes
+                if (!has_prefix(tgt)) {
+                    ++outside;
+                    continue;
+                }
+                if (tgt->bel != BelId())
+                    continue;
+                if (tgt->region != nullptr) {
+                    // its own clock region (a sink of the buffer) lies inside
+                    // the macro region; any other region is a contradiction,
+                    // not something to pass over quietly
+                    if (tgt->region->name != rname && tgt->region->name != target) {
+                        log_warning("macro-region: '%s' is already constrained to region '%s', not to '%s'\n",
+                                    tgt->name.c_str(ctx), tgt->region->name.c_str(ctx), target.c_str(ctx));
+                        ++conflicts;
+                    }
+                    continue;
+                }
+                ctx->constrainCellToRegion(tgt->name, target);
+                ++n;
+            }
+            if (matched == 0)
+                log_error("macro-region: no cell name begins with '%s'\n", prefix.c_str());
+            if (conflicts > 0)
+                log_error("macro-region: %d cell(s) under '%s' are constrained to another region; one block, one "
+                          "region\n",
+                          conflicts, prefix.c_str());
+            log_info("    macro-region: %d cell(s) under '%s' constrained to the clock region of '%s'%s%s\n", n,
+                     prefix.c_str(), buf.c_str(ctx), margin ? stringf(" +/- %d rows", margin).c_str() : "",
+                     outside ? stringf(" (%d in clusters rooted outside it)", outside).c_str() : "");
+        }
     }
 }
 NEXTPNR_NAMESPACE_END

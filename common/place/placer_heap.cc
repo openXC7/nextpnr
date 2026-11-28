@@ -56,6 +56,10 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// set by an architecture's isBelLocationValid when it says no: what rule (for -o preplaced-why)
+const char *placer_invalid_reason = nullptr;
+
+
 namespace {
 // A simple internal representation for a sparse system of equations Ax = rhs
 // This is designed to decouple the functions that build the matrix to the engine that
@@ -172,7 +176,22 @@ class HeAPPlacer
         for (auto &cell : ctx->cells)
             if (!cell.second->isPseudo() && cell.second->cluster != ClusterId())
                 cluster2cells[cell.second->cluster].push_back(cell.second.get());
+        if (!cfg.seedFile.empty()) {
+            std::ifstream in(cfg.seedFile);
+            if (!in)
+                log_error("cannot read placer seed file '%s'\n", cfg.seedFile.c_str());
+            std::string line;
+            while (std::getline(in, line)) {
+                auto t1 = line.find('\t');
+                auto t2 = line.find('\t', t1 + 1);
+                if (t1 == std::string::npos || t2 == std::string::npos)
+                    continue;
+                seed[ctx->id(line.substr(0, t1))] = std::make_pair(std::atoi(line.c_str() + t1 + 1), std::atoi(line.c_str() + t2 + 1));
+            }
+            log_info("placer seed: %zu cell positions from %s\n", seed.size(), cfg.seedFile.c_str());
+        }
     }
+    dict<IdString, std::pair<int, int>> seed;
 
     bool place()
     {
@@ -183,11 +202,26 @@ class HeAPPlacer
         build_fast_bels();
         alloc_control_sets();
         seed_placement();
+        if (!seed.empty()) {
+            int seeded = 0;
+            for (auto cell : place_cells) {
+                auto it = seed.find(cell->name);
+                if (it == seed.end())
+                    continue;
+                auto &cl = cell_locs.at(cell->name);
+                cl.x = std::max(0, std::min(max_x, it->second.first));
+                cl.y = std::max(0, std::min(max_y, it->second.second));
+                cl.rawx = cl.x;
+                cl.rawy = cl.y;
+                seeded++;
+            }
+            log_info("placer seed: %d of %zu movable cells start at their seeded positions\n", seeded, place_cells.size());
+        }
         update_all_chains();
         wirelen_t hpwl = total_hpwl();
-        log_info("Creating initial analytic placement for %d cells, random placement wirelen = %d.\n",
-                 int(place_cells.size()), int(hpwl));
-        for (int i = 0; i < 4; i++) {
+        log_info("Creating initial analytic placement for %d cells, %s placement wirelen = %d.\n",
+                 int(place_cells.size()), seed.empty() ? "random" : "seeded", int(hpwl));
+        for (int i = 0; i < 4 && !cfg.legaliseOnly; i++) {
             setup_solve_cells();
             auto solve_startt = std::chrono::high_resolution_clock::now();
 #ifdef NPNR_DISABLE_THREADS
@@ -248,7 +282,7 @@ class HeAPPlacer
                      cfg.cell_placement_timeout);
         else
             log_info("Running main analytical placer.\n");
-        while (stalled < 5 && (solved_hpwl <= legal_hpwl * 0.8)) {
+        while (stalled < 5 && (solved_hpwl <= legal_hpwl * 0.8) && !(cfg.legaliseOnly && iter > 0)) {
             // Alternate between particular bel types and all bels
             for (auto &run : heap_runs) {
                 auto run_startt = std::chrono::high_resolution_clock::now();
@@ -260,6 +294,9 @@ class HeAPPlacer
                 auto solve_startt = std::chrono::high_resolution_clock::now();
 
                 // Build the connectivity matrix and run the solver; multithreaded between x and y axes if applicable
+                if (cfg.legaliseOnly) {
+                    // the seeded positions are the solution: spread and legalise them
+                } else
 #ifndef NPNR_DISABLE_THREADS
                 if (solve_cells.size() >= 500) {
                     boost::thread xaxis([&]() { build_solve_direction(false, (iter == 0) ? -1 : iter); });
@@ -507,6 +544,128 @@ class HeAPPlacer
                 placed_cells++;
             }
         }
+        // placer/dropBadConstraints: the constraints are another tool's placement.  A cluster is
+        // kept where it was asked to be only if it fits there whole; otherwise it is placed freely
+        // as a unit.  So is a cell this architecture's rules do not accept where it was put.
+        const bool drop_bad = ctx->settings.count(ctx->id("placer/dropBadConstraints")) != 0;
+        int dropped = 0, dropped_clusters = 0, evicted = 0, spared = 0;
+        // placer/preplacedWhy=<file>: one line per refused constrained cell, and why
+        std::unique_ptr<std::ofstream> why_out;
+        if (ctx->settings.count(ctx->id("placer/preplacedWhy")))
+            why_out = std::make_unique<std::ofstream>(ctx->settings.at(ctx->id("placer/preplacedWhy")).as_string(),
+                                                      std::ios::app);
+        auto tile_contents = [&](BelId bel) {
+            std::string r;
+            if (bel == BelId())
+                return r;
+            Loc bl = ctx->getBelLocation(bel);
+            for (BelId ob : ctx->getBelsByTile(bl.x, bl.y)) {
+                CellInfo *oc = ctx->getBoundBelCell(ob);
+                if (oc != nullptr)
+                    r += stringf(" %s=%s", ctx->getBelName(ob)[1].c_str(ctx), oc->name.c_str(ctx));
+            }
+            return r;
+        };
+        auto note_why = [&](CellInfo *c, const std::string &reason, BelId at) {
+            if (!why_out)
+                return;
+            std::string asked = c->attrs.count(ctx->id("BEL")) ? c->attrs.at(ctx->id("BEL")).as_string() : "-";
+            *why_out << "refused\t" << c->type.c_str(ctx) << "\t" << c->name.c_str(ctx) << "\t" << asked << "\t"
+                     << reason << "\t"
+                     << (c->cluster != ClusterId() ? ctx->getClusterRootCell(c->cluster)->type.str(ctx) + ":" +
+                                                             c->cluster.str(ctx)
+                                                   : std::string("-"))
+                     << "\t" << tile_contents(at) << "\n";
+        };
+        std::string cluster_reason = "?";
+        auto free_cluster = [&](ClusterId cl) {
+            for (CellInfo *m : cluster2cells.at(cl))
+                if (m->bel != BelId() && m->belStrength <= STRENGTH_USER)
+                    note_why(m, cluster_reason, m->bel);
+            for (CellInfo *m : cluster2cells.at(cl)) {
+                if (m->bel != BelId() && m->belStrength <= STRENGTH_USER) {
+                    ctx->unbindBel(m->bel);
+                    ++dropped;
+                }
+                m->attrs.erase(ctx->id("BEL"));
+            }
+            ++dropped_clusters;
+        };
+        if (drop_bad) {
+            for (auto &c2c : cluster2cells) {
+                bool any = false;
+                for (CellInfo *m : c2c.second)
+                    any |= m->bel != BelId() && m->belStrength == STRENGTH_USER;
+                if (!any)
+                    continue;
+                CellInfo *root = ctx->getClusterRootCell(c2c.first);
+                bool ok = root->bel != BelId();
+                const char *why = "root has no place";
+                std::vector<std::pair<CellInfo *, BelId>> placement;
+                if (ok && !ctx->getClusterPlacement(c2c.first, root->bel, placement)) {
+                    ok = false;
+                    why = "does not fit at the root's place";
+                }
+                std::string detail;
+                if (ok)
+                    for (auto &pb : placement) {
+                        CellInfo *there = ctx->getBoundBelCell(pb.second);
+                        if (there == pb.first)
+                            continue;
+                        // one free-standing cell in a member's place gives way, rather than the whole cluster
+                        // (a smaller cluster gives way whole)
+                        if (there != nullptr && there->cluster != ClusterId() && there->cluster != c2c.first &&
+                            there->belStrength == STRENGTH_USER &&
+                            cluster2cells.at(there->cluster).size() < c2c.second.size()) {
+                            log_info("freed cluster: root %s %s, %d cells: in the way of a larger cluster\n",
+                                     ctx->getClusterRootCell(there->cluster)->type.c_str(ctx),
+                                     ctx->nameOf(ctx->getClusterRootCell(there->cluster)),
+                                     int(cluster2cells.at(there->cluster).size()));
+                            cluster_reason = stringf("cluster: in the way of larger cluster %s", c2c.first.c_str(ctx));
+                            free_cluster(there->cluster);
+                            there = nullptr;
+                        }
+                        const bool holder_can_go = there == nullptr || (there->cluster == ClusterId() &&
+                                                                        there->belStrength == STRENGTH_USER);
+                        const bool member_can_come = pb.first->bel == BelId() || pb.first->belStrength == STRENGTH_USER;
+                        if (holder_can_go && member_can_come) {
+                            if (there != nullptr) {
+                                note_why(there, stringf("gave way to cluster member %s of %s", pb.first->name.c_str(ctx),
+                                                   c2c.first.c_str(ctx)),
+                                    pb.second);
+                                ctx->unbindBel(pb.second);
+                                there->attrs.erase(ctx->id("BEL"));
+                                ++dropped;
+                                ++evicted;
+                            }
+                            if (pb.first->bel != BelId())
+                                ctx->unbindBel(pb.first->bel);
+                            ctx->bindBel(pb.second, pb.first, STRENGTH_USER);
+                            constrained.push_back(pb.second);
+                            continue;
+                        }
+                        {
+                            ok = false;
+                            why = pb.first->bel != BelId() ? "member placed elsewhere" : "member's place taken";
+                            detail = stringf(" %s %s wants %s has %s", pb.first->type.c_str(ctx), ctx->nameOf(pb.first),
+                                             ctx->nameOfBel(pb.second),
+                                             pb.first->bel != BelId() ? ctx->nameOfBel(pb.first->bel) : "-");
+                            break;
+                        }
+                    }
+                if (!ok) {
+                    log_info("freed cluster: root %s %s, %d cells: %s%s\n", root->type.c_str(ctx), ctx->nameOf(root),
+                             int(c2c.second.size()), why, detail.c_str());
+                    cluster_reason = stringf("cluster: %s%s", why, detail.c_str());
+                    free_cluster(c2c.first);
+                }
+            }
+            std::vector<BelId> still;
+            for (BelId bel : constrained)
+                if (ctx->getBoundBelCell(bel) != nullptr)
+                    still.push_back(bel);
+            constrained.swap(still);
+        }
         // A constrained cluster root carries its unconstrained members with
         // it (the packer's own cells in a pinned cluster: a constant LUT
         // beside a pinned mux, say), at the cluster's own offsets.
@@ -525,10 +684,26 @@ class HeAPPlacer
                 if (member_already_has_a_bel)
                     continue;
                 const bool wanted_bel_is_taken = (ctx->getBoundBelCell(pb.second) != nullptr);
-                if (wanted_bel_is_taken)
-                    log_error("cluster member '%s' of pinned '%s' needs bel '%s', which '%s' holds\n",
-                              pb.first->name.c_str(ctx), root->name.c_str(ctx), ctx->nameOfBel(pb.second),
-                              ctx->getBoundBelCell(pb.second)->name.c_str(ctx));
+                if (wanted_bel_is_taken) {
+                    // The pins are authoritative (a placement imported from
+                    // another tool, say, which packed differently): the
+                    // member leaves the cluster and is placed on its own.
+                    log_warning("cluster member '%s' of pinned '%s' needs bel '%s', which '%s' holds; placing it "
+                                "freely\n",
+                                pb.first->name.c_str(ctx), root->name.c_str(ctx), ctx->nameOfBel(pb.second),
+                                ctx->getBoundBelCell(pb.second)->name.c_str(ctx));
+                    CellInfo *member = pb.first;
+                    member->cluster = ClusterId();
+                    auto &kids = root->constr_children;
+                    kids.erase(std::remove(kids.begin(), kids.end(), member), kids.end());
+                    // and out of the solver's cluster map, or setup_solve_cells
+                    // would still give it the root's variable
+                    auto c2c = cluster2cells.find(root->cluster);
+                    if (c2c != cluster2cells.end())
+                        c2c->second.erase(std::remove(c2c->second.begin(), c2c->second.end(), member),
+                                          c2c->second.end());
+                    continue;
+                }
                 ctx->bindBel(pb.second, pb.first, STRENGTH_USER);
                 constrained.push_back(pb.second);
                 placed_cells++;
@@ -539,6 +714,87 @@ class HeAPPlacer
         // set of constraints -- a whole frozen placement -- is only judged
         // once every member is bound.
         for (BelId bel : constrained) {
+            if (drop_bad) {
+                CellInfo *cell = ctx->getBoundBelCell(bel);
+                if (cell == nullptr || ctx->isBelLocationValid(bel))
+                    continue;
+                std::string vreason = std::string("slice rule: ") + (placer_invalid_reason ? placer_invalid_reason : "?");
+                std::string vcontents = tile_contents(bel);
+                if (getenv("NPNR_EXPLAIN_DROPS")) {
+                    ctx->isBelLocationValid(bel, true);
+                    log_info("dropped-cell\t%s\t%s\t%s\t%s\t%d\t%s\n", cell->type.c_str(ctx), ctx->nameOf(cell),
+                             ctx->nameOfBel(bel), cell->cluster != ClusterId() ? cell->cluster.c_str(ctx) : "-",
+                             cell->cluster != ClusterId() ? int(cluster2cells.at(cell->cluster).size()) : 1,
+                             cell->cluster != ClusterId() ? ctx->getClusterRootCell(cell->cluster)->type.c_str(ctx) : "-");
+                }
+                // Before giving up a cluster (a whole carry chain, say) for one bad tile, try the tile's
+                // free-standing pinned cells: drop them one at a time until the tile is legal.
+                if (cell->cluster != ClusterId() && !getenv("NPNR_NO_SPARE")) {
+                    Loc bl = ctx->getBelLocation(bel);
+                    for (BelId ob : ctx->getBelsByTile(bl.x, bl.y)) {
+                        if (ctx->isBelLocationValid(bel))
+                            break;
+                        CellInfo *oc = ctx->getBoundBelCell(ob);
+                        if (oc == nullptr || oc->cluster != ClusterId() || oc->belStrength != STRENGTH_USER)
+                            continue;
+                        ctx->unbindBel(ob);
+                        if (ctx->isBelLocationValid(bel)) {
+                            if (why_out)
+                                *why_out << "refused\t" << oc->type.c_str(ctx) << "\t" << oc->name.c_str(ctx) << "\t"
+                                         << ctx->nameOfBel(ob) << "\t" << vreason << " (dropped to keep cluster "
+                                         << cell->cluster.c_str(ctx) << " whole)\t-\t" << vcontents << "\n";
+                            oc->attrs.erase(ctx->id("BEL"));
+                            ++dropped;
+                            ++spared;
+                            if (getenv("NPNR_EXPLAIN_DROPS"))
+                                log_info("dropped-cell\t%s\t%s\t%s\t-\t1\t-\tspares a cluster\n", oc->type.c_str(ctx),
+                                         ctx->nameOf(oc), ctx->nameOfBel(ob));
+                            break;
+                        }
+                        ctx->bindBel(ob, oc, STRENGTH_USER);
+                    }
+                    if (ctx->isBelLocationValid(bel))
+                        continue;
+                    // no single cell to blame: drop the free-standing ones together, keep them dropped if that helps
+                    std::vector<std::pair<BelId, CellInfo *>> off;
+                    for (BelId ob : ctx->getBelsByTile(bl.x, bl.y)) {
+                        CellInfo *oc = ctx->getBoundBelCell(ob);
+                        if (oc == nullptr || oc->cluster != ClusterId() || oc->belStrength != STRENGTH_USER)
+                            continue;
+                        ctx->unbindBel(ob);
+                        off.emplace_back(ob, oc);
+                        if (ctx->isBelLocationValid(bel))
+                            break;
+                    }
+                    if (ctx->isBelLocationValid(bel)) {
+                        for (auto &o : off) {
+                            if (why_out)
+                                *why_out << "refused\t" << o.second->type.c_str(ctx) << "\t" << o.second->name.c_str(ctx)
+                                         << "\t" << ctx->nameOfBel(o.first) << "\t" << vreason
+                                         << " (dropped with others to keep cluster " << cell->cluster.c_str(ctx)
+                                         << " whole)\t-\t" << vcontents << "\n";
+                            o.second->attrs.erase(ctx->id("BEL"));
+                            ++dropped;
+                            ++spared;
+                        }
+                        continue;
+                    }
+                    for (auto &o : off)
+                        ctx->bindBel(o.first, o.second, STRENGTH_USER);
+                }
+                if (ctx->verbose)
+                    log_info("dropped: %s %s at %s\n", cell->type.c_str(ctx), ctx->nameOf(cell), ctx->nameOfBel(bel));
+                if (cell->cluster != ClusterId()) {
+                    cluster_reason = "cluster: member " + cell->name.str(ctx) + " in an illegal tile, " + vreason;
+                    free_cluster(cell->cluster);
+                } else {
+                    note_why(cell, vreason, bel);
+                    ctx->unbindBel(bel);
+                    cell->attrs.erase(ctx->id("BEL"));
+                    ++dropped;
+                }
+                continue;
+            }
             const bool bel_is_not_valid_where_it_is = !ctx->isBelLocationValid(bel, /* explain_invalid */ true);
             if (bel_is_not_valid_where_it_is) {
                 CellInfo *cell = ctx->getBoundBelCell(bel);
@@ -548,7 +804,11 @@ class HeAPPlacer
                           ctx->nameOfBel(bel), bel_type.c_str(ctx), cell->name.c_str(ctx), cell->type.c_str(ctx));
             }
         }
-        log_info("Placed %d cells based on constraints.\n", int(placed_cells));
+        if (drop_bad)
+            log_info("%d constrained cells (%d whole clusters among them) were not legal where they were asked to be "
+                     "and are placed freely; %d of them gave way to a cluster member, %d to keep a cluster whole.\n", dropped,
+                     dropped_clusters, evicted, spared);
+        log_info("Placed %d cells based on constraints.\n", int(placed_cells) - dropped);
         ctx->yield();
     }
 
@@ -613,15 +873,19 @@ class HeAPPlacer
         FastBels::FastBelsData *ff_bels;
         fast_bels.getBelsForBelBucket(cfg.ff_bel_bucket, &ff_bels);
         control_sets.reset(max_x + 1, max_y + 1);
-        for (int x = 0; x <= max_x; x++) {
-            if (x >= int(ff_bels->size()))
+        // Every tile with a flip-flop bel gets its groups, bound or not:
+        // fast_bels lists only the free bels, so a tile whose flip-flops
+        // are all pinned (an imported placement) would otherwise have no
+        // entry and bind_ctrl_set() would index an empty vector.
+        for (auto bel : ctx->getBels()) {
+            if (ctx->getBelBucketForBel(bel) != cfg.ff_bel_bucket)
                 continue;
-            auto &col = ff_bels->at(x);
-            for (int y = 0; y <= max_y; y++) {
-                if (y < int(col.size()) && !col.at(y).empty())
-                    control_sets.at(x, y).resize(cfg.ff_control_set_groups.size());
-            }
+            Loc loc = ctx->getBelLocation(bel);
+            auto &tile = control_sets.at(loc.x, loc.y);
+            if (tile.empty())
+                tile.resize(cfg.ff_control_set_groups.size());
         }
+        (void)ff_bels;
         for (int g = 0; g < int(cfg.ff_control_set_groups.size()); g++) {
             for (int z : cfg.ff_control_set_groups.at(g)) {
                 z_to_ctrl_set[z] = g;
@@ -927,6 +1191,8 @@ class HeAPPlacer
             func(usr.value, usr.index);
     }
 
+    double arc_weight = getenv("NPNR_HEAP_ARC_WEIGHT") ? atof(getenv("NPNR_HEAP_ARC_WEIGHT")) : 0.0;
+    double arc_crit_min = getenv("NPNR_HEAP_ARC_CRIT") ? atof(getenv("NPNR_HEAP_ARC_CRIT")) : 0.5;
     // Build the system of equations for either X or Y
     void build_equations(EquationSystem<double> &es, bool yaxis, int iter = -1)
     {
@@ -1005,6 +1271,29 @@ class HeAPPlacer
                 process_arc(lbport);
                 process_arc(ubport);
             });
+            // Driver to critical sink, directly. The bound-to-bound terms above tie a pin only to the two
+            // ends of its net and divide by the fanout, so on a net of many loads the distance from the
+            // driver to the one sink that matters is hardly in the objective at all: a critical path's
+            // cells could be placed zig-zag across the device at no cost. This term is a two-pin
+            // connection driver-sink for each critical sink, weighted by its criticality and not
+            // divided by the fanout. (NPNR_HEAP_ARC_WEIGHT: 0 or unset = off.)
+            if (arc_weight > 0 && ni->users.entries() > 1) {
+                PortRef &drv = ni->driver;
+                int d_pos = cell_pos(drv.cell);
+                for (auto &usr : ni->users) {
+                    double crit = tmg.get_criticality(CellPortKey(usr));
+                    if (crit < arc_crit_min)
+                        continue;
+                    int u_pos = cell_pos(usr.cell);
+                    double weight = arc_weight * std::pow(crit, cfg.criticalityExponent) /
+                                    std::max<double>(1, (yaxis ? cfg.hpwl_scale_y : cfg.hpwl_scale_x) *
+                                                                std::abs(u_pos - d_pos));
+                    stamp_equation(drv, drv, weight);
+                    stamp_equation(drv, usr, -weight);
+                    stamp_equation(usr, usr, weight);
+                    stamp_equation(usr, drv, -weight);
+                }
+            }
         }
         if (iter != -1) {
             float alpha = cfg.alpha;
@@ -1167,6 +1456,28 @@ class HeAPPlacer
             }
             auto endt = std::chrono::high_resolution_clock::now();
             p->sl_time += std::chrono::duration<float>(endt - startt).count();
+            // How far legalisation moved the cells from the solved positions,
+            // per bel bucket: a sparse bucket (DSPs, block RAMs) that lands
+            // far from where the solver wanted it is a placement-quality
+            // problem no amount of routing fixes.
+            std::map<IdString, std::vector<int>> disp;
+            for (auto cell : p->solve_cells) {
+                if (cell->bel == BelId())
+                    continue;
+                auto &cl = p->cell_locs.at(cell->name);
+                Loc l = ctx->getBelLocation(cell->bel);
+                disp[ctx->getBelBucketForCellType(cell->type)].push_back(std::abs(l.x - int(cl.rawx)) +
+                                                                          std::abs(l.y - int(cl.rawy)));
+            }
+            for (auto &d : disp) {
+                auto &v = d.second;
+                std::sort(v.begin(), v.end());
+                int64_t sum = 0;
+                for (int x : v)
+                    sum += x;
+                log_info("    legalised %s: %zu cells moved %.1f tiles on average, p90 %d, max %d\n",
+                         d.first.c_str(ctx), v.size(), double(sum) / double(v.size()), v[v.size() * 9 / 10], v.back());
+            }
         }
         void legalise_cell(CellInfo *ci)
         {
@@ -1186,7 +1497,30 @@ class HeAPPlacer
                 ripup_radius = std::min(std::max(p->max_x, p->max_y), ripup_radius * 2);
             }
 
-            if (total_iters_noreset > std::max(5000, 8 * int(ctx->cells.size()))) {
+            const int64_t budget = std::max<int64_t>(5000, int64_t(p->cfg.legaliseEffort) * int64_t(ctx->cells.size()));
+            ++legalise_count[ci->name];
+            if (total_iters_noreset > budget) {
+                // Say what would not settle: the unplaced cells by type and
+                // region, and the cells ripped up and re-legalised most often.
+                dict<std::pair<IdString, IdString>, int> unplaced;
+                for (auto cell : p->solve_cells)
+                    if (cell->bel == BelId())
+                        ++unplaced[{cell->type, cell->region ? cell->region->name : IdString()}];
+                log_info("Legaliser gave up after %lld legalisations, on '%s' (%s%s%s); unplaced:\n",
+                         (long long)total_iters_noreset, ctx->nameOf(ci), ci->type.c_str(ctx),
+                         ci->region ? ", region " : "", ci->region ? ci->region->name.c_str(ctx) : "");
+                for (auto &u : unplaced)
+                    log_info("    %6d %s%s%s\n", u.second, u.first.first.c_str(ctx), u.first.second != IdString() ? " in " : "",
+                             u.first.second != IdString() ? u.first.second.c_str(ctx) : "");
+                std::vector<std::pair<int, IdString>> churn;
+                for (auto &lc : legalise_count)
+                    churn.emplace_back(lc.second, lc.first);
+                std::sort(churn.rbegin(), churn.rend());
+                for (size_t i = 0; i < std::min<size_t>(10, churn.size()); ++i) {
+                    const CellInfo *cc = ctx->cells.at(churn[i].second).get();
+                    log_info("    legalised %d times: %s (%s%s%s)\n", churn[i].first, ctx->nameOf(cc), cc->type.c_str(ctx),
+                             cc->region ? ", region " : "", cc->region ? cc->region->name.c_str(ctx) : "");
+                }
                 log_error("Unable to find legal placement for all cells, design is probably at utilisation limit.\n");
             }
 
@@ -1310,6 +1644,7 @@ class HeAPPlacer
         Context *ctx;
 
         int ripup_radius, chain_ripup_radius, total_iters, total_iters_noreset;
+        dict<IdString, int> legalise_count; // per cell, for the give-up report
 
         FastBels::FastBelsData *fb;
 
@@ -2323,6 +2658,7 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     criticalityExponent = ctx->setting<int>("placerHeap/criticalityExponent");
     timingWeight = ctx->setting<int>("placerHeap/timingWeight");
     congestionSpread = ctx->setting<bool>("placerHeap/congestionSpread", false);
+    legaliseEffort = ctx->setting<int>("placerHeap/legaliseEffort", 8);
     congestionWeight = ctx->setting<float>("placerHeap/congestionWeight", 0.5f);
     parallelRefine = ctx->setting<bool>("placerHeap/parallelRefine", false);
     netShareWeight = ctx->setting<float>("placerHeap/netShareWeight", 0);
@@ -2332,6 +2668,8 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     solverTolerance = 1e-5;
     placeAllAtOnce = false;
     chainRipup = false;
+    seedFile = ctx->settings.count(ctx->id("placerHeap/seedFile")) ? ctx->setting<std::string>("placerHeap/seedFile") : "";
+    legaliseOnly = ctx->setting<bool>("placerHeap/legaliseOnly", false);
 
     int timeout_divisor = ctx->setting<int>("placerHeap/cellPlacementTimeout", 8);
     if (timeout_divisor > 0) {
@@ -2344,6 +2682,9 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
         const int64_t n = std::min<int64_t>(int64_t(ctx->cells.size()), 3037000499LL);
         const int64_t limit = std::min<int64_t>(n * n / timeout_divisor, std::numeric_limits<int>::max() - 1);
         cell_placement_timeout = std::max(10000, int(limit));
+        if (ctx->verbose)
+            log_info("placer-heap: cell placement timeout %d (cells %lld, divisor %d, limit %lld)\n",
+                     cell_placement_timeout, (long long)n, timeout_divisor, (long long)limit);
     } else {
         cell_placement_timeout = 0;
     }

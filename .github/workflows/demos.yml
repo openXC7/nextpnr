@@ -1256,6 +1256,6 @@ jobs:
             part: xc7vx485tffg1761-2
             die: xc7vx485t
             timeout: 360
-            pnr_flags: --placer-heap-beta 0.7 --placer-heap-congestion-spread
+            pnr_flags: --placer-heap-beta 0.7 --placer-heap-congestion-spread -o replicate=off
 
     steps: *demo-steps
