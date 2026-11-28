@@ -94,6 +94,12 @@ po::options_description XilinxImpl::getUArchOptions()
                            "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
     specific.add_options()("ff-routethru", po::value<std::string>(),
                            "off: never feed a main flip-flop through an idle LUT beside a bypass-fed 5FF");
+    specific.add_options()("carry-co-out", po::value<std::string>(),
+                           "1: a carry net with fabric loads leaves through the CARRY4 CO pin instead of a feed-out stage "
+                           "(on with preplaced-share)");
+    specific.add_options()("carry-s-keep", po::value<std::string>(),
+                           "1: a LUT (also a LUT6) driving carry S keeps its position, the DI taking the bypass pin "
+                           "(on with preplaced-share)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
