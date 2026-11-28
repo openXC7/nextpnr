@@ -543,15 +543,13 @@ void XC7Packer::pack_carries()
             // (it uses A6).  An S feed-through is a one-input LUT whose pin
             // carries the S net, and counts like any other.
             auto pins_fit = [](const std::vector<NetInfo *> &a, const std::vector<NetInfo *> &b) {
-                int need = int(a.size() + b.size()) - 5;
-                if (need <= 0)
-                    return true;
-                int shared = 0;
-                for (NetInfo *x : a)
-                    for (NetInfo *y : b)
-                        if (x == y)
-                            shared++;
-                return shared >= need;
+                // distinct nets over both LUTs (pairs of equal nets over-count a net on two pins)
+                std::vector<NetInfo *> u;
+                for (const auto *v : {&a, &b})
+                    for (NetInfo *x : *v)
+                        if (std::find(u.begin(), u.end(), x) == u.end())
+                            u.push_back(x);
+                return u.size() <= 5;
             };
             if (di_lut != nullptr) {
                 std::vector<NetInfo *> s_side;
