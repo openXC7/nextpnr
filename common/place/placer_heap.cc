@@ -60,6 +60,10 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// set by an architecture's isBelLocationValid when it says no: what rule (for -o preplaced-why)
+const char *placer_invalid_reason = nullptr;
+
+
 namespace {
 // A simple internal representation for a sparse system of equations Ax = rhs
 // This is designed to decouple the functions that build the matrix to the engine that
@@ -579,12 +583,46 @@ class HeAPPlacer
         // placer/dropBadConstraints: the constraints are another tool's placement.  A cluster is
         // kept where it was asked to be only if it fits there whole; otherwise it is placed freely
         // as a unit.  So is a cell this architecture's rules do not accept where it was put.
-        // (looked up by name: ctx->id() would make the IdString on every run, renumbering those made after it)
+        // placer/preplacedWhy=<file>: one line per refused constrained cell, and why.  Both settings are looked
+        // up by name: ctx->id() would make the IdString on every run, renumbering those made after it.
         bool drop_bad = false;
-        for (auto &setting : ctx->settings)
-            drop_bad |= setting.first.str(ctx) == "placer/dropBadConstraints";
-        int dropped = 0, dropped_clusters = 0, evicted = 0;
+        std::unique_ptr<std::ofstream> why_out;
+        for (auto &setting : ctx->settings) {
+            const std::string &key = setting.first.str(ctx);
+            if (key == "placer/dropBadConstraints")
+                drop_bad = true;
+            else if (key == "placer/preplacedWhy")
+                why_out = std::make_unique<std::ofstream>(setting.second.as_string(), std::ios::app);
+        }
+        int dropped = 0, dropped_clusters = 0, evicted = 0, spared = 0;
+        auto tile_contents = [&](BelId bel) {
+            std::string r;
+            if (bel == BelId())
+                return r;
+            Loc bl = ctx->getBelLocation(bel);
+            for (BelId ob : ctx->getBelsByTile(bl.x, bl.y)) {
+                CellInfo *oc = ctx->getBoundBelCell(ob);
+                if (oc != nullptr)
+                    r += stringf(" %s=%s", ctx->getBelName(ob)[1].c_str(ctx), oc->name.c_str(ctx));
+            }
+            return r;
+        };
+        auto note_why = [&](CellInfo *c, const std::string &reason, BelId at) {
+            if (!why_out)
+                return;
+            std::string asked = c->attrs.count(ctx->id("BEL")) ? c->attrs.at(ctx->id("BEL")).as_string() : "-";
+            *why_out << "refused\t" << c->type.c_str(ctx) << "\t" << c->name.c_str(ctx) << "\t" << asked << "\t"
+                     << reason << "\t"
+                     << (c->cluster != ClusterId() ? ctx->getClusterRootCell(c->cluster)->type.str(ctx) + ":" +
+                                                             c->cluster.str(ctx)
+                                                   : std::string("-"))
+                     << "\t" << tile_contents(at) << "\n";
+        };
+        std::string cluster_reason = "?";
         auto free_cluster = [&](ClusterId cl) {
+            for (CellInfo *m : cluster2cells.at(cl))
+                if (m->bel != BelId() && m->belStrength <= STRENGTH_USER)
+                    note_why(m, cluster_reason, m->bel);
             for (CellInfo *m : cluster2cells.at(cl)) {
                 if (m->bel != BelId() && m->belStrength <= STRENGTH_USER) {
                     ctx->unbindBel(m->bel);
@@ -624,6 +662,7 @@ class HeAPPlacer
                                      ctx->getClusterRootCell(there->cluster)->type.c_str(ctx),
                                      ctx->nameOf(ctx->getClusterRootCell(there->cluster)),
                                      int(cluster2cells.at(there->cluster).size()));
+                            cluster_reason = stringf("cluster: in the way of larger cluster %s", c2c.first.c_str(ctx));
                             free_cluster(there->cluster);
                             there = nullptr;
                         }
@@ -632,6 +671,9 @@ class HeAPPlacer
                         const bool member_can_come = pb.first->bel == BelId() || pb.first->belStrength == STRENGTH_USER;
                         if (holder_can_go && member_can_come) {
                             if (there != nullptr) {
+                                note_why(there, stringf("gave way to cluster member %s of %s", pb.first->name.c_str(ctx),
+                                                   c2c.first.c_str(ctx)),
+                                    pb.second);
                                 ctx->unbindBel(pb.second);
                                 there->attrs.erase(ctx->id("BEL"));
                                 ++dropped;
@@ -655,6 +697,7 @@ class HeAPPlacer
                 if (!ok) {
                     log_info("freed cluster: root %s %s, %d cells: %s%s\n", root->type.c_str(ctx), ctx->nameOf(root),
                              int(c2c.second.size()), why, detail.c_str());
+                    cluster_reason = stringf("cluster: %s%s", why, detail.c_str());
                     free_cluster(c2c.first);
                 }
             }
@@ -710,11 +753,51 @@ class HeAPPlacer
                 CellInfo *cell = ctx->getBoundBelCell(bel);
                 if (cell == nullptr || ctx->isBelLocationValid(bel))
                     continue;
+                std::string vreason = std::string("slice rule: ") + (placer_invalid_reason ? placer_invalid_reason : "?");
+                std::string vcontents = tile_contents(bel);
+                if (getenv("NPNR_EXPLAIN_DROPS")) {
+                    ctx->isBelLocationValid(bel, true);
+                    log_info("dropped-cell\t%s\t%s\t%s\t%s\t%d\t%s\n", cell->type.c_str(ctx), ctx->nameOf(cell),
+                             ctx->nameOfBel(bel), cell->cluster != ClusterId() ? cell->cluster.c_str(ctx) : "-",
+                             cell->cluster != ClusterId() ? int(cluster2cells.at(cell->cluster).size()) : 1,
+                             cell->cluster != ClusterId() ? ctx->getClusterRootCell(cell->cluster)->type.c_str(ctx) : "-");
+                }
+                // Before giving up a cluster (a whole carry chain, say) for one bad tile, try the tile's
+                // free-standing pinned cells: drop them one at a time until the tile is legal.
+                if (cell->cluster != ClusterId() && !getenv("NPNR_NO_SPARE")) {
+                    Loc bl = ctx->getBelLocation(bel);
+                    for (BelId ob : ctx->getBelsByTile(bl.x, bl.y)) {
+                        if (ctx->isBelLocationValid(bel))
+                            break;
+                        CellInfo *oc = ctx->getBoundBelCell(ob);
+                        if (oc == nullptr || oc->cluster != ClusterId() || oc->belStrength != STRENGTH_USER)
+                            continue;
+                        ctx->unbindBel(ob);
+                        if (ctx->isBelLocationValid(bel)) {
+                            if (why_out)
+                                *why_out << "refused\t" << oc->type.c_str(ctx) << "\t" << oc->name.c_str(ctx) << "\t"
+                                         << ctx->nameOfBel(ob) << "\t" << vreason << " (dropped to keep cluster "
+                                         << cell->cluster.c_str(ctx) << " whole)\t-\t" << vcontents << "\n";
+                            oc->attrs.erase(ctx->id("BEL"));
+                            ++dropped;
+                            ++spared;
+                            if (getenv("NPNR_EXPLAIN_DROPS"))
+                                log_info("dropped-cell\t%s\t%s\t%s\t-\t1\t-\tspares a cluster\n", oc->type.c_str(ctx),
+                                         ctx->nameOf(oc), ctx->nameOfBel(ob));
+                            break;
+                        }
+                        ctx->bindBel(ob, oc, STRENGTH_USER);
+                    }
+                    if (ctx->isBelLocationValid(bel))
+                        continue;
+                }
                 if (ctx->verbose)
                     log_info("dropped: %s %s at %s\n", cell->type.c_str(ctx), ctx->nameOf(cell), ctx->nameOfBel(bel));
                 if (cell->cluster != ClusterId()) {
+                    cluster_reason = "cluster: member " + cell->name.str(ctx) + " in an illegal tile, " + vreason;
                     free_cluster(cell->cluster);
                 } else {
+                    note_why(cell, vreason, bel);
                     ctx->unbindBel(bel);
                     cell->attrs.erase(ctx->id("BEL"));
                     ++dropped;
@@ -732,7 +815,8 @@ class HeAPPlacer
         }
         if (drop_bad)
             log_info("%d constrained cells (%d whole clusters among them) were not legal where they were asked to be "
-                     "and are placed freely; %d of them gave way to a cluster member.\n", dropped, dropped_clusters, evicted);
+                     "and are placed freely; %d of them gave way to a cluster member, %d to keep a cluster whole.\n", dropped,
+                     dropped_clusters, evicted, spared);
         log_info("Placed %d cells based on constraints.\n", int(placed_cells) - dropped);
         ctx->yield();
     }
