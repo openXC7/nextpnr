@@ -790,6 +790,32 @@ class HeAPPlacer
                     }
                     if (ctx->isBelLocationValid(bel))
                         continue;
+                    // no single cell to blame: drop the free-standing ones together, keep them dropped if that helps
+                    std::vector<std::pair<BelId, CellInfo *>> off;
+                    for (BelId ob : ctx->getBelsByTile(bl.x, bl.y)) {
+                        CellInfo *oc = ctx->getBoundBelCell(ob);
+                        if (oc == nullptr || oc->cluster != ClusterId() || oc->belStrength != STRENGTH_USER)
+                            continue;
+                        ctx->unbindBel(ob);
+                        off.emplace_back(ob, oc);
+                        if (ctx->isBelLocationValid(bel))
+                            break;
+                    }
+                    if (ctx->isBelLocationValid(bel)) {
+                        for (auto &o : off) {
+                            if (why_out)
+                                *why_out << "refused\t" << o.second->type.c_str(ctx) << "\t" << o.second->name.c_str(ctx)
+                                         << "\t" << ctx->nameOfBel(o.first) << "\t" << vreason
+                                         << " (dropped with others to keep cluster " << cell->cluster.c_str(ctx)
+                                         << " whole)\t-\t" << vcontents << "\n";
+                            o.second->attrs.erase(ctx->id("BEL"));
+                            ++dropped;
+                            ++spared;
+                        }
+                        continue;
+                    }
+                    for (auto &o : off)
+                        ctx->bindBel(o.first, o.second, STRENGTH_USER);
                 }
                 if (ctx->verbose)
                     log_info("dropped: %s %s at %s\n", cell->type.c_str(ctx), ctx->nameOf(cell), ctx->nameOfBel(bel));

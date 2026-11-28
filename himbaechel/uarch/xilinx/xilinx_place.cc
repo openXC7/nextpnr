@@ -997,6 +997,7 @@ void XilinxImpl::insert_ff_o5_passes()
         ++made;
     }
     if (made) {
+        ctx->assignArchInfo(); // the new cells' flat indices, which their tags are found by
         assign_cell_tags();
         for (CellInfo *ff : o5_pass_wanted) {
             IdString nn = ctx->idf("%s$o5pass", ff->name.c_str(ctx));
@@ -1049,6 +1050,13 @@ void XilinxImpl::fixup_placement()
                 uniqueInputs.insert(i5.first);
             for (auto i6 : lut6Inputs)
                 uniqueInputs.insert(i6.first);
+            if (uniqueInputs.size() > 5) {
+                std::string l;
+                for (auto i : uniqueInputs)
+                    l += " " + i.str(ctx);
+                log_warning("fixup: %s (5LUT) and %s (6LUT) need %d pins:%s\n", ctx->nameOf(lut5),
+                            lut6 ? ctx->nameOf(lut6) : "-", int(uniqueInputs.size()), l.c_str());
+            }
             // Disconnect LUT inputs, and re-connect them to not overlap
             IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
             for (auto p : ports) {
