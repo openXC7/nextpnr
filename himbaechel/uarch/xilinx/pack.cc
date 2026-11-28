@@ -1927,6 +1927,22 @@ void XilinxImpl::pack()
     if (!sweep_off)
         sweep_unread_logic(ctx);
     resolve_user_bels();
+    // router2's join rule (router2/seedDelayWeight): off by default, since on a congested placement of nextpnr's
+    // own it can keep the route from converging; on with -o join-rule=on, and with an imported placement, where
+    // it was measured (Vivado's placement of legend64: 86.1 MHz with it, 78.8 without).  An explicit setting or
+    // NPNR_SEED_DELAY takes precedence over both.
+    {
+        const IdString key = ctx->id("router2/seedDelayWeight");
+        if (!ctx->settings.count(key) && getenv("NPNR_SEED_DELAY") == nullptr) {
+            bool join = args.options.count("preplaced") != 0;
+            if (args.options.count("join-rule")) {
+                const std::string v = args.options.at("join-rule").as<std::string>();
+                join = !(v == "off" || v == "0");
+            }
+            if (join)
+                ctx->settings[key] = Property(std::string("1.0"));
+        }
+    }
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site
     // primitives leave a pinned cell's site alone.

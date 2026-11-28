@@ -3052,10 +3052,14 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
     }
-    // On by default (legend64, four seeds: 68.6 MHz mean without the join rule, 71.0 with); NPNR_SEED_DELAY=0
-    // or router2/seedDelayWeight 0 restores the free start from any wire of the net
+    // The join rule is off unless asked for (router2/seedDelayWeight > 0, NPNR_SEED_DELAY; the xilinx uarch asks
+    // for it with -o join-rule=on and with an imported placement, -o preplaced).  It is worth some Fmax where the
+    // route converges (legend64, four seeds: 68.6 MHz mean without it, 71.0 with), but a critical arc that may not
+    // join its net's tree takes wires of its own, and on a congested placement the route stops converging: the
+    // demos gate's sonata-linux floored at ~70 overused wires by iteration 30, then climbed past 600 with the
+    // wire count growing every iteration, where without the rule it reaches zero overuse at iteration 39.
     seed_delay_weight = ctx->setting<float>("router2/seedDelayWeight",
-                                            getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 1.0f);
+                                            getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 0.0f);
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
     smooth_weight = ctx->setting<float>("router2/smoothWeight", 1.0f);

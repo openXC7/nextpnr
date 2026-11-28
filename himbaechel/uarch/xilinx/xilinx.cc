@@ -99,6 +99,9 @@ po::options_description XilinxImpl::getUArchOptions()
                            "off: never split a flip-flop whose sinks the placement spread apart (replicate.cc)");
     specific.add_options()("sparse-refine", po::value<std::string>(),
                            "off: leave DSP and block RAM sites where the placer put them");
+    specific.add_options()("join-rule", po::value<std::string>(),
+                           "on/off: router2's join rule, a critical arc joins its net's tree only within a delay "
+                           "budget (off by default; on with preplaced)");
     specific.add_options()("sweep", po::value<std::string>(),
                            "off: keep the flip-flops, LUTs and carry chains whose outputs nothing reads (removed by default)");
     specific.add_options()("carry-di-share", po::value<std::string>(),
