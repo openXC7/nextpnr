@@ -38,7 +38,9 @@ NEXTPNR_NAMESPACE_BEGIN
 bool XC7Packer::has_illegal_fanout(NetInfo *carry)
 {
     // FIXME: sometimes we can feed out of the chain
-    if (carry->users.entries() > 2)
+    // With carry_co_out the fabric loads of a carry net leave through the CARRY4's CO pin (the position's output
+    // mux), as Vivado does, so only two chain loads of the wrong kind break the chain
+    if (carry->users.entries() > 2 && !carry_co_out)
         return true;
     CellInfo *muxcy = nullptr, *xorcy = nullptr;
     for (auto &usr : carry->users) {
@@ -56,7 +58,7 @@ bool XC7Packer::has_illegal_fanout(NetInfo *carry)
                 return true;
             else
                 xorcy = usr.cell;
-        } else {
+        } else if (!carry_co_out) {
             return true;
         }
     }
@@ -110,6 +112,15 @@ void XilinxPacker::split_carry4s()
 void XC7Packer::pack_carries()
 {
     log_info("Packing carries..\n");
+    {
+        auto on = [&](const char *n) {
+            return ctx->args.options.count(n) && ctx->args.options.at(n).as<std::string>() != "0" &&
+                   ctx->args.options.at(n).as<std::string>() != "off";
+        };
+        carry_co_out = on("carry-co-out") || (on("preplaced-share") && !ctx->args.options.count("carry-co-out"));
+    }
+    int co_exposed = 0;
+    pool<IdString> exposed_nets;
     split_carry4s();
     std::vector<CellInfo *> root_muxcys;
     // Find MUXCYs
@@ -178,6 +189,11 @@ void XC7Packer::pack_carries()
                 dummy_muxcy->connectPort(id_S, xorcy->getPort(id_LI));
                 group.muxcys.push_back(dummy_muxcy);
                 group.xorcys.push_back(xorcy);
+            } else if (mux_ci->users.entries() > 0 && carry_co_out &&
+                       (group.xorcys.back() == nullptr || group.xorcys.back()->getPort(id_O) == nullptr ||
+                        group.xorcys.back()->getPort(id_O)->users.empty())) {
+                // the chain's carry-out leaves through the last position's CO pin: its output mux is free, the
+                // position's sum is unused (otherwise both would need it, and the feed-out stage stays)
             } else if (mux_ci->users.entries() > 0) {
                 // Users other than a MUXCY
                 // Feed out with a zero-driving LUT and a XORCY
@@ -236,6 +252,12 @@ void XC7Packer::pack_carries()
                ctx->args.options.at(name).as<std::string>() != "off";
     };
     const bool di_share = opt_on("carry-di-share") || opt_on("preplaced-share");
+    // -o carry-s-keep (on with preplaced-share): a LUT driving S keeps its place in the carry position even with
+    // six inputs, the DI then taking the bypass pin (a constant too), as Vivado packs it; without it such an S
+    // LUT is replaced by a feed-through whenever the DI needs the 5LUT.
+    const bool s_keep = opt_on("carry-s-keep") ||
+                        (opt_on("preplaced-share") && !ctx->args.options.count("carry-s-keep"));
+    int s_kept = 0;
     int di_shared = 0, di_repeated = 0;
 
     for (auto &grp : groups) {
@@ -269,12 +291,21 @@ void XC7Packer::pack_carries()
                 muxcy->movePortTo(id_CI, c4, id_CI);
             } else {
                 NetInfo *muxcy_ci = muxcy->getPort(id_CI);
-                if (muxcy_ci)
+                if (muxcy_ci && !exposed_nets.count(muxcy_ci->name))
                     folded_nets.insert(muxcy_ci->name);
                 muxcy->disconnectPort(id_CI);
             }
+            NetInfo *muxcy_o_net = muxcy->getPort(id_O);
+            bool o_has_fabric_load = false;
+            if (carry_co_out && muxcy_o_net != nullptr)
+                for (auto &usr : muxcy_o_net->users)
+                    o_has_fabric_load |= !((usr.cell->type == id_MUXCY || usr.cell->type == id_XORCY) && usr.port == id_CI);
             if (z == 3) {
                 muxcy->movePortTo(id_O, c4, ctx->id("CO[3]"));
+            } else if (o_has_fabric_load) {
+                exposed_nets.insert(muxcy_o_net->name);
+                muxcy->movePortTo(id_O, c4, ctx->idf("CO[%d]", z));
+                ++co_exposed;
             } else {
                 NetInfo *muxcy_o = muxcy->getPort(id_O);
                 if (muxcy_o)
@@ -315,7 +346,10 @@ void XC7Packer::pack_carries()
             CellInfo *s_dup_source = nullptr;
             pool<IdString> s_dup_inputs;
             if (c4_s) {
-                const bool s_driven_by_lut = c4_s->driver.cell != nullptr && lut_types.count(c4_s->driver.cell->type);
+                // a LUT6 too under carry-s-keep: it fills the position's pins, so the DI goes to the bypass pin
+                const bool s_driven_by_lut =
+                        c4_s->driver.cell != nullptr &&
+                        (lut_types.count(c4_s->driver.cell->type) || (s_keep && c4_s->driver.cell->type == id_LUT6));
                 const bool s_is_only_load = c4_s->users.entries() == 1;
                 if (s_driven_by_lut && s_is_only_load) {
                     s_lut = c4_s->driver.cell;
@@ -368,7 +402,16 @@ void XC7Packer::pack_carries()
                 for (IdString ix : s_dup_inputs)
                     shared_inputs.insert(ix);
                 const int shared_input_count = int(shared_inputs.size()) + (di_lut ? 0 : 1);
-                const bool duplicate_fits = shared_input_count <= 5;
+                bool duplicate_fits = shared_input_count <= 5;
+                // with s_keep the DI can leave the 5LUT for the bypass pin, and the S LUT may use all six pins
+                NetInfo *cyinit_here = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
+                const bool di_may_bypass = c4_di == nullptr ||
+                                           (di_bypass_allowed && (cyinit_here == nullptr || cyinit_here == c4_di));
+                if (!duplicate_fits && s_keep && di_lut == nullptr && di_may_bypass &&
+                    int(s_dup_inputs.size()) <= 6) {
+                    duplicate_fits = true;
+                    ++s_kept;
+                }
                 const bool source_is_free = s_dup_source->cluster == ClusterId();
                 if (duplicate_fits && source_is_free) {
                     s_lut = s_dup_source;
@@ -384,7 +427,7 @@ void XC7Packer::pack_carries()
                     // relies on.
                     CellInfo *dup = ctx->createCell(ctx->idf("%s$S%d_DUP", c4->name.c_str(ctx), z), s_dup_source->type);
                     NetInfo *dup_out = ctx->createNet(ctx->idf("%s$S%d_DUP_O", c4->name.c_str(ctx), z));
-                    for (int j = 0; j < 5; j++) {
+                    for (int j = 0; j < 6; j++) { // all six: with carry-s-keep the copy may use I5
                         IdString ip = ctx->idf("I%d", j);
                         const bool source_has_input = s_dup_source->ports.count(ip);
                         if (!source_has_input)
@@ -409,7 +452,14 @@ void XC7Packer::pack_carries()
                 ++lut_inp_count; // for feedthrough
             if (!di_lut)
                 ++lut_inp_count; // for feedthrough
-            if (lut_inp_count > 5) {
+            NetInfo *cyinit_z = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
+            const bool di_can_bypass =
+                    c4_di == nullptr || (di_bypass_allowed && (cyinit_z == nullptr || cyinit_z == c4_di));
+            if (lut_inp_count > 5 && s_keep && s_lut != nullptr && s_inputs <= 6 && di_can_bypass) {
+                // keep the S LUT; the DI takes the bypass pin
+                di_lut = nullptr;
+                ++s_kept;
+            } else if (lut_inp_count > 5) {
                 // Must use feedthrough for at least one LUT
                 di_lut = nullptr;
                 if (s_inputs > 4)
@@ -494,7 +544,8 @@ void XC7Packer::pack_carries()
                     pr.port = ctx->idf("DI[%d]", z);
                     di_lut = feed_through_lut(c4_di, {pr});
                     ++di_shared;
-                } else if (di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit) {
+                } else if (di_bypass_allowed && !bypass_pin_is_cyinit &&
+                           (!di_is_constant || (s_keep && s_lut_is_real && s_inputs >= 6))) {
                     int mask = int_or_default(c4->params, id_DI_BYPASS, 0) | (1 << z);
                     c4->params[id_DI_BYPASS] = Property(mask, 4);
                     ++bypassed;
@@ -530,14 +581,19 @@ void XC7Packer::pack_carries()
         log_info("   Moved %d shared LUTs driving carry S inputs into the carry site.\n", moved);
     if (duplicated > 0)
         log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
+    if (s_kept)
+        log_info("   carry-s-keep: %d S LUTs kept in their position with the DI on the bypass pin.\n", s_kept);
     if (di_shared + di_repeated > 0)
         log_info("   %d carry DI inputs pass through the 5LUT on a pin the S LUT already has, %d repeat the S LUT.\n",
                  di_shared, di_repeated);
     if (bypassed > 0)
         log_info("   %d carry DI inputs take the bypass pin instead of a buffer LUT.\n", bypassed);
 
+    if (co_exposed)
+        log_info("   carry-co-out: %d carry outputs leave through a CO pin.\n", co_exposed);
     for (auto net : folded_nets)
-        ctx->nets.erase(net);
+        if (!exposed_nets.count(net))
+            ctx->nets.erase(net);
 
     // XORCYs and MUXCYs not part of any chain (and therefore not packed into a CARRY4) must now be blasted
     // to boring soft logic (LUT2 or LUT3 - these will become SLICE_LUTXs later in the flow.)

@@ -182,6 +182,7 @@ struct XC7Packer : public XilinxPacker
 
     // Carries
     bool has_illegal_fanout(NetInfo *carry);
+    bool carry_co_out = false; // -o carry-co-out (on with preplaced-share)
     void pack_carries();
 
     // IO
