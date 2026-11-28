@@ -471,14 +471,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 out5 = lut6->lut.output_sigs[1];
             else if (lut5 != nullptr && !lut5->lut.only_drives_carry)
                 out5 = lut5->lut.output_sigs[0];
-            if (out5 != nullptr && (out5->users.entries() > 1 ||
+            if (out5 != nullptr && !out5->users.empty() && (out5->users.entries() > 1 ||
                                     ((ff1 == nullptr || out5 != ff1->ff.d) && (ff2 == nullptr || out5 != ff2->ff.d)))) {
                 mux_output_used = true;
             }
 
             if (carry4 != nullptr && carry4->carry.out_sigs[i % 4] != nullptr) {
                 NetInfo *o = carry4->carry.out_sigs[i % 4];
-                if (o->users.entries() > 1 || (ff1 == nullptr || o != ff1->ff.d)) {
+                if (!o->users.empty() && (o->users.entries() > 1 || (ff1 == nullptr || o != ff1->ff.d))) { // an unused sum claims nothing
                     if (mux_output_used) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "OUTMUX: carry O plus other user", false); // Memory and SRLs only valid in SLICEMs
@@ -497,12 +497,19 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 NetInfo *co = carry4->carry.cout_sigs[i % 4];
                 bool co_uses_mux = false;
                 bool co_is_chain_output = (i % 4) == 3;
+                // the position's main FF takes CO through its own D mux (the CY input), no output mux needed
+                CellInfo *ff_here = lts.cells[i << 4 | BEL_FF];
+                auto is_own_ff = [&](const PortRef &usr) {
+                    return ff_here != nullptr && usr.cell == ff_here && ff1 != nullptr && ff1->ff.d == co;
+                };
                 if (co_is_chain_output) {
                     for (auto &usr : co->users)
-                        if (usr.port != id_CIN)
+                        if (usr.port != id_CIN && !is_own_ff(usr))
                             co_uses_mux = true;
                 } else {
-                    co_uses_mux = !co->users.empty();
+                    for (auto &usr : co->users)
+                        if (!is_own_ff(usr))
+                            co_uses_mux = true;
                 }
                 if (co_uses_mux) {
                     if (mux_output_used) {
@@ -515,7 +522,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (out_fmux_cell != nullptr) {
                 auto out_fmux = get_tags(out_fmux_cell);
                 NetInfo *f7f8 = out_fmux->mux.out;
-                if (f7f8 != nullptr && (f7f8->users.entries() > 1 || ((ff1 == nullptr || f7f8 != ff1->ff.d)))) {
+                if (f7f8 != nullptr && !f7f8->users.empty() && (f7f8->users.entries() > 1 || ((ff1 == nullptr || f7f8 != ff1->ff.d)))) {
                     if (mux_output_used) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "OUTMUX: F7/F8 out plus other user", false); // Memory and SRLs only valid in SLICEMs

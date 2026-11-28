@@ -114,6 +114,12 @@ po::options_description XilinxImpl::getUArchOptions()
                            "(on with preplaced-share)");
     specific.add_options()("preplaced-why", po::value<std::string>(),
                            "with preplaced=: write every refused or unplaced reference cell and the reason to this file");
+    specific.add_options()("carry-co-out", po::value<std::string>(),
+                           "1: a carry net with fabric loads leaves through the CARRY4 CO pin instead of a feed-out stage "
+                           "(on with preplaced-share)");
+    specific.add_options()("carry-s-keep", po::value<std::string>(),
+                           "1: a LUT (also a LUT6) driving carry S keeps its position, the DI taking the bypass pin "
+                           "(on with preplaced-share)");
     specific.add_options()("placed-dump", po::value<std::string>(),
                            "after placement, write every placed cell as <cell>\\t<bel> (the -o preplaced= form)");
     specific.add_options()("preplaced", po::value<std::string>(),
