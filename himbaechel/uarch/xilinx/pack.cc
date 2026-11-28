@@ -560,6 +560,121 @@ void XilinxPacker::pack_lutffs()
     log_info("Constrained %d LUTFF pairs.\n", pairs);
 }
 
+// -o lut-pair=1: put two small LUTs that together read at most five nets into the 6LUT and 5LUT of one
+// position, as Vivado's placer does (report_utilization "using O5 and O6"). Without it the placer finds
+// such pairs only by chance in legalisation, while HeAP's spreading counts both LUT bels of a position as
+// room: at 85% of the LUT sites the design then needs more positions than the device has near the logic.
+// A pair is formed only between LUTs that share an input net (so the pair costs no extra routing), the
+// 5LUT half must be a free cell (no cluster), and the 6LUT half may be free or the root of its own
+// LUT+FF pair. Greedy: most shared inputs first.
+void XilinxPacker::pair_luts()
+{
+    if (!ctx->args.options.count("lut-pair") || ctx->args.options.at("lut-pair").as<std::string>() == "0")
+        return;
+    const int max_fanout = 64;
+    auto lut_inputs = [&](CellInfo *ci, std::vector<NetInfo *> &ins) {
+        ins.clear();
+        for (int i = 1; i <= 6; i++) {
+            NetInfo *n = ci->getPort(ctx->idf("A%d", i));
+            if (n != nullptr && std::find(ins.begin(), ins.end(), n) == ins.end())
+                ins.push_back(n);
+        }
+    };
+    auto is_plain = [&](CellInfo *ci) {
+        if (ci->type != id_SLICE_LUTX || ci->getPort(id_O5) != nullptr || ci->getPort(id_O6) == nullptr)
+            return false;
+        if (ci->getPort(id_A6) != nullptr || ci->getPort(id_WE) != nullptr || ci->getPort(id_CLK) != nullptr)
+            return false;
+        if (ci->attrs.count(id_BEL))
+            return false;
+        return true;
+    };
+    auto free_cell = [&](CellInfo *ci) { return ci->cluster == ClusterId() && ci->constr_children.empty(); };
+    auto lutff_root = [&](CellInfo *ci) {
+        if (ci->cluster != ci->name || ci->constr_abs_z)
+            return false;
+        for (auto child : ci->constr_children)
+            if (child->type != id_SLICE_FFX || child->constr_z != (BEL_FF - BEL_6LUT))
+                return false;
+        return true;
+    };
+    std::vector<CellInfo *> luts;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (is_plain(ci) && (free_cell(ci) || lutff_root(ci)))
+            luts.push_back(ci);
+    }
+    pool<IdString> used;
+    struct Cand
+    {
+        int shared, total;
+        CellInfo *a, *b;
+    };
+    std::vector<Cand> cands;
+    std::vector<NetInfo *> ia, ib;
+    pool<IdString> eligible;
+    for (auto ci : luts)
+        eligible.insert(ci->name);
+    for (auto a : luts) {
+        lut_inputs(a, ia);
+        dict<IdString, int> seen;
+        for (NetInfo *n : ia) {
+            if (n->users.entries() > max_fanout || n->driver.cell == nullptr)
+                continue;
+            for (auto &u : n->users) {
+                CellInfo *b = u.cell;
+                if (b == a || !eligible.count(b->name) || b->name < a->name)
+                    continue;
+                seen[b->name]++;
+            }
+        }
+        for (auto &sb : seen) {
+            CellInfo *b = ctx->cells.at(sb.first).get();
+            lut_inputs(b, ib);
+            int total = int(ia.size() + ib.size()) - sb.second;
+            if (total > 5)
+                continue;
+            // one of the two must be able to take the 5LUT: a free cell
+            if (!free_cell(a) && !free_cell(b))
+                continue;
+            cands.push_back({sb.second, total, a, b});
+        }
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand &x, const Cand &y) {
+        if (x.shared != y.shared)
+            return x.shared > y.shared;
+        return x.total < y.total;
+    });
+    int made = 0;
+    for (auto &c : cands) {
+        if (used.count(c.a->name) || used.count(c.b->name))
+            continue;
+        CellInfo *l6 = c.a, *l5 = c.b;
+        // the 5LUT half is the free one; of two free cells the one with more inputs takes the 6LUT
+        bool swap = !free_cell(l5) || (free_cell(l6) && free_cell(l5) && l5->ports.size() > l6->ports.size());
+        if (swap)
+            std::swap(l6, l5);
+        if (!free_cell(l5))
+            continue;
+        used.insert(l6->name);
+        used.insert(l5->name);
+        l5->renamePort(id_O6, id_O5);
+        l5->attrs.erase(ctx->id("X_ORIG_PORT_O6"));
+        l5->attrs[ctx->id("X_ORIG_PORT_O5")] = std::string("O");
+        if (l6->cluster == ClusterId())
+            l6->cluster = l6->name;
+        l5->cluster = l6->name;
+        l6->constr_children.push_back(l5);
+        l5->constr_x = 0;
+        l5->constr_y = 0;
+        l5->constr_abs_z = false;
+        l5->constr_z = BEL_5LUT - BEL_6LUT;
+        ++made;
+    }
+    log_info("lut-pair: %d pairs of LUTs put in one position (%d candidates over %d LUTs)\n", made, int(cands.size()),
+             int(luts.size()));
+}
+
 bool XilinxPacker::is_constrained(const CellInfo *cell) { return cell->cluster != ClusterId(); }
 
 void XilinxPacker::legalise_muxf_tree(CellInfo *curr, std::vector<CellInfo *> &mux_roots, pool<IdString> &seen_leaves)
@@ -1872,6 +1987,7 @@ void XilinxImpl::pack()
     packer.pack_ffs();
     packer.finalise_muxfs();
     packer.pack_lutffs();
+    packer.pair_luts();
 
     // Now that LUT-FF clusters exist, keep the sinks of every placed regional
     // buffer (BUFIO/BUFR/BUFHCE) inside the clock region that buffer drives.  The
