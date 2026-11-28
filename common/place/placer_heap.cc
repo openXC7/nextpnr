@@ -1083,6 +1083,8 @@ class HeAPPlacer
             func(usr.value, usr.index);
     }
 
+    double arc_weight = getenv("NPNR_HEAP_ARC_WEIGHT") ? atof(getenv("NPNR_HEAP_ARC_WEIGHT")) : 0.0;
+    double arc_crit_min = getenv("NPNR_HEAP_ARC_CRIT") ? atof(getenv("NPNR_HEAP_ARC_CRIT")) : 0.5;
     // Build the system of equations for either X or Y
     void build_equations(EquationSystem<double> &es, bool yaxis, int iter = -1)
     {
@@ -1161,6 +1163,29 @@ class HeAPPlacer
                 process_arc(lbport);
                 process_arc(ubport);
             });
+            // Driver to critical sink, directly. The bound-to-bound terms above tie a pin only to the two
+            // ends of its net and divide by the fanout, so on a net of many loads the distance from the
+            // driver to the one sink that matters is hardly in the objective at all: a critical path's
+            // cells could be placed zig-zag across the device at no cost. This term is a two-pin
+            // connection driver-sink for each critical sink, weighted by its criticality and not
+            // divided by the fanout. (NPNR_HEAP_ARC_WEIGHT: 0 or unset = off.)
+            if (arc_weight > 0 && ni->users.entries() > 1) {
+                PortRef &drv = ni->driver;
+                int d_pos = cell_pos(drv.cell);
+                for (auto &usr : ni->users) {
+                    double crit = tmg.get_criticality(CellPortKey(usr));
+                    if (crit < arc_crit_min)
+                        continue;
+                    int u_pos = cell_pos(usr.cell);
+                    double weight = arc_weight * std::pow(crit, cfg.criticalityExponent) /
+                                    std::max<double>(1, (yaxis ? cfg.hpwl_scale_y : cfg.hpwl_scale_x) *
+                                                                std::abs(u_pos - d_pos));
+                    stamp_equation(drv, drv, weight);
+                    stamp_equation(drv, usr, -weight);
+                    stamp_equation(usr, usr, weight);
+                    stamp_equation(usr, drv, -weight);
+                }
+            }
         }
         if (iter != -1) {
             float alpha = cfg.alpha;

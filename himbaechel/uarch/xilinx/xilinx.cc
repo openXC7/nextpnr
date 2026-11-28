@@ -117,6 +117,19 @@ po::options_description XilinxImpl::getUArchOptions()
                            "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay to this file");
+    specific.add_options()("place-metrics", po::value<std::string>(),
+                           "after placing, write a figure of merit for the placement to this file: detour ratio of "
+                           "the worst paths, critical wire length, long hops (place_metrics.cc); with -o arc-delays, "
+                           "that file also gets each connection's predicted delay and slack");
+    specific.add_options()("place-metrics-paths", po::value<std::string>(),
+                           "number of worst paths -o place-metrics looks at (default 200)");
+    specific.add_options()("place-metrics-arcs", po::value<std::string>(),
+                           "with -o place-metrics: also write every timed connection (places, distance, fanout, "
+                           "predicted delay, slack) to this file");
+    specific.add_options()("place-metrics-hops", po::value<std::string>(),
+                           "with -o place-metrics: also write every hop of the worst paths to this file");
+    specific.add_options()("place-metrics-hops-paths", po::value<std::string>(),
+                           "number of worst paths in the -o place-metrics-hops file (default: as place-metrics-paths)");
     specific.add_options()("prerouted", po::value<std::string>(),
                            "before routing, give the nets named in this file the routes they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
@@ -1278,6 +1291,7 @@ void XilinxImpl::postPlace()
     fixup_placement();
     ctx->assignArchInfo();
     check_user_bels();
+    place_metrics(); // -o place-metrics: measures, changes nothing
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)
@@ -1854,6 +1868,17 @@ void XilinxImpl::postRoute()
                 delay_t arrival, slack;
                 if (arc_tmg.get_arrival_slack(CellPortKey(usr), arrival, slack))
                     out << ctx->getDelayNS(slack);
+                // -o place-metrics as well: "\t<predicted delay after placement, ns>\t<slack then, ns>" (empty for a
+                // connection made since, or one that had no slack)
+                if (args.options.count("place-metrics")) {
+                    auto pre = preroute_estimates.find(std::make_pair(usr.cell->name, usr.port));
+                    out << '\t';
+                    if (pre != preroute_estimates.end())
+                        out << ctx->getDelayNS(pre->second.first);
+                    out << '\t';
+                    if (pre != preroute_estimates.end() && pre->second.second != std::numeric_limits<delay_t>::max())
+                        out << ctx->getDelayNS(pre->second.second);
+                }
                 out << '\n';
             }
         }

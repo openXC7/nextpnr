@@ -237,6 +237,10 @@ struct XilinxImpl : HimbaechelAPI
     pool<int> frozen_tiles; // tiles holding -o preplaced cells: no other cell may go there
     void postPlace() override;
     void postRoute() override;
+    // -o place-metrics=<file> (place_metrics.cc): a figure of merit for the placement, written after placing
+    void place_metrics();
+    // with -o arc-delays as well: each connection's predicted delay and slack at that point, by sink (cell, port)
+    dict<std::pair<IdString, IdString>, std::pair<delay_t, delay_t>> preroute_estimates;
     void postRouteArchInfo() override;
     void write_fasm(const std::string &filename);
     void write_fasm(std::ostream &out); // the walk itself, for a test to read back

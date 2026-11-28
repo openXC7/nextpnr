@@ -1,0 +1,579 @@
+/*
+ *  nextpnr -- Next Generation Place and Route
+ *
+ *  A figure of merit for a placement, from the placement and the timing graph alone (-o place-metrics=<file>).
+ *
+ *  The post-placement Fmax estimate sums predicted delays along the paths that are critical under those predictions.
+ *  What it does not say is how the critical paths lie on the device: whether their cells follow one another from the
+ *  start of the path to its end, or sit in clusters far apart with the path crossing between them.  The second kind
+ *  of placement routes much worse than its estimate (long hops on high-fanout nets through the congested middle),
+ *  and these numbers measure it:
+ *
+ *    1. Path detour ratio.  For each of the N worst paths (one per endpoint, the latest-arriving path into it), the
+ *       sum over its connections of the driver-to-sink Manhattan distance in tiles, over the Manhattan distance from
+ *       the path's first cell to its last (at least 4).  1 is a path laid out in a line; 4 crosses its own span four
+ *       times.  Also the excess in tiles (sum less the end-to-end distance), and the number of direction reversals
+ *       (successive hops of 10 tiles or more in one axis going opposite ways).
+ *    2. Critical wire length.  The total driver-to-sink distance, and the count, of the connections whose slack is
+ *       within 5%, 10% and 20% of the clock period of the worst slack; and, as a measure that does not move with
+ *       each placement's own worst slack, of those with slack below fixed fractions of the period.
+ *    3. Long hops.  The connections on the N worst paths longer than 50 tiles, and the longest.
+ *
+ *  Nothing here changes the design.  With -o place-metrics-arcs=<file> every timed connection is also written, one
+ *  per line, for analysis outside, and with -o place-metrics-hops=<file> every hop of the N paths; with -o arc-delays=<file> as well, the predicted delay and slack of each connection
+ *  are kept and written beside the routed ones after routing.
+ *
+ *  Permission to use, copy, modify, and/or distribute this software for any
+ *  purpose with or without fee is hereby granted, provided that the above
+ *  copyright notice and this permission notice appear in all copies.
+ */
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+
+#include "log.h"
+#include "nextpnr.h"
+#include "timing.h"
+#include "util.h"
+
+#include "extra_data.h"
+#include "xilinx.h"
+
+NEXTPNR_NAMESPACE_BEGIN
+
+namespace {
+
+struct Hop
+{
+    const NetInfo *net;
+    const CellInfo *driver, *sink;
+    IdString sink_port;
+    Loc from, to;
+    int dist;
+    int fanout;
+    delay_t est, slack;
+};
+
+struct Path
+{
+    const CellInfo *start = nullptr, *end = nullptr;
+    IdString end_port;
+    delay_t arrival = 0, slack = 0, route = 0;
+    std::vector<Hop> hops; // from the start of the path to its end
+    int wire = 0, span = 0, excess = 0, reversals = 0, longest = 0;
+    double detour = 0;
+};
+
+int manhattan(const Loc &a, const Loc &b) { return std::abs(a.x - b.x) + std::abs(a.y - b.y); }
+
+double median_of(std::vector<double> v)
+{
+    if (v.empty())
+        return 0;
+    std::sort(v.begin(), v.end());
+    return v.size() % 2 ? v[v.size() / 2] : 0.5 * (v[v.size() / 2 - 1] + v[v.size() / 2]);
+}
+
+} // namespace
+
+void XilinxImpl::place_metrics()
+{
+    const ArchArgs &args = ctx->args;
+    const bool asked = args.options.count("place-metrics") != 0;
+    const bool keep_estimates = asked && args.options.count("arc-delays") != 0;
+    if (!asked)
+        return;
+    const std::string path = args.options.at("place-metrics").as<std::string>();
+    int n_paths = 200;
+    if (args.options.count("place-metrics-paths"))
+        n_paths = std::max(1, std::atoi(args.options.at("place-metrics-paths").as<std::string>().c_str()));
+    // -o place-metrics-hops-paths=<M>: the hops file covers the M worst paths (the report still the N worst)
+    int n_hops_paths = n_paths;
+    if (args.options.count("place-metrics-hops-paths"))
+        n_hops_paths = std::max(
+                n_paths, std::atoi(args.options.at("place-metrics-hops-paths").as<std::string>().c_str()));
+    const int long_hop = 50, min_span = 4, reversal_min = 10;
+
+    FILE *out = std::fopen(path.c_str(), "w");
+    if (out == nullptr)
+        log_error("cannot write place-metrics file '%s'\n", path.c_str());
+
+    TimingAnalyser tmg(ctx);
+    tmg.setup_only = true;
+    tmg.with_clock_skew = true;
+    tmg.setup();
+
+    // ---- every timed connection ----
+    struct Conn
+    {
+        const NetInfo *net;
+        const PortRef *usr;
+        int dist;
+        delay_t est, slack;
+    };
+    std::vector<Conn> conns;
+    for (auto &net : ctx->nets) {
+        const NetInfo *ni = net.second.get();
+        if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+            continue;
+        const Loc from = ctx->getBelLocation(ni->driver.cell->bel);
+        for (auto &usr : ni->users) {
+            if (usr.cell->bel == BelId())
+                continue;
+            delay_t est = ctx->getNetinfoRouteDelay(ni, usr);
+            delay_t arrival, slack;
+            const bool timed = tmg.get_arrival_slack(CellPortKey(usr), arrival, slack);
+            if (keep_estimates)
+                preroute_estimates[std::make_pair(usr.cell->name, usr.port)] =
+                        std::make_pair(est, timed ? slack : std::numeric_limits<delay_t>::max());
+            if (!timed)
+                continue;
+            conns.push_back(Conn{ni, &usr, manhattan(from, ctx->getBelLocation(usr.cell->bel)), est, slack});
+        }
+    }
+    if (conns.empty()) {
+        std::fprintf(out, "no timed connections\n");
+        std::fclose(out);
+        return;
+    }
+
+    // ---- endpoints, worst first ----
+    struct Endpoint
+    {
+        const CellInfo *cell;
+        IdString port;
+        delay_t arrival, slack;
+    };
+    std::vector<Endpoint> eps;
+    for (auto &c : conns) {
+        const CellInfo *ci = c.usr->cell;
+        int clocks = 0;
+        TimingPortClass cls = ctx->getPortTimingClass(ci, c.usr->port, clocks);
+        if (cls != TMG_REGISTER_INPUT && cls != TMG_ENDPOINT)
+            continue;
+        delay_t arrival, slack;
+        if (tmg.get_arrival_slack(CellPortKey(*c.usr), arrival, slack))
+            eps.push_back(Endpoint{ci, c.usr->port, arrival, slack});
+    }
+    std::sort(eps.begin(), eps.end(), [](const Endpoint &a, const Endpoint &b) {
+        return a.slack != b.slack ? a.slack < b.slack
+                                  : (a.cell->name != b.cell->name ? a.cell->name < b.cell->name : a.port < b.port);
+    });
+    if (eps.empty()) {
+        std::fprintf(out, "no timed endpoints\n");
+        std::fclose(out);
+        return;
+    }
+
+    // The clock period the fractions are of: that of the worst endpoint's clock.
+    delay_t period = 0;
+    std::string clock_name = "?";
+    {
+        const Endpoint &w = eps.front();
+        int clocks = 0;
+        ctx->getPortTimingClass(w.cell, w.port, clocks);
+        if (clocks > 0) {
+            TimingClockingInfo info = ctx->getPortClockingInfo(w.cell, w.port, 0);
+            const NetInfo *clk = w.cell->getPort(info.clock_port);
+            if (clk != nullptr) {
+                clock_name = clk->name.str(ctx);
+                if (clk->clkconstr)
+                    period = clk->clkconstr->period.minDelay();
+            }
+        }
+        if (period <= 0)
+            period = ctx->getDelayFromNS(1.0e9 / ctx->setting<float>("target_freq"));
+    }
+    const delay_t worst_slack = eps.front().slack;
+    const double period_ns = ctx->getDelayNS(period), worst_ns = ctx->getDelayNS(worst_slack);
+
+    // ---- the worst path into each of the N worst endpoints ----
+    std::vector<Path> paths;
+    for (int i = 0; i < int(eps.size()) && i < n_hops_paths; i++) {
+        Path p;
+        p.end = eps[i].cell;
+        p.end_port = eps[i].port;
+        p.arrival = eps[i].arrival;
+        p.slack = eps[i].slack;
+        const CellInfo *cell = eps[i].cell;
+        IdString port = eps[i].port;
+        pool<std::pair<IdString, IdString>> visited;
+        while (visited.insert(std::make_pair(cell->name, port)).second) {
+            const NetInfo *ni = cell->getPort(port);
+            if (ni == nullptr || ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+                break;
+            const CellInfo *drv = ni->driver.cell;
+            Hop h;
+            h.net = ni;
+            h.driver = drv;
+            h.sink = cell;
+            h.sink_port = port;
+            h.from = ctx->getBelLocation(drv->bel);
+            h.to = ctx->getBelLocation(cell->bel);
+            h.dist = manhattan(h.from, h.to);
+            h.fanout = int(ni->users.entries());
+            h.est = 0;
+            for (auto &usr : ni->users)
+                if (usr.cell == cell && usr.port == port) {
+                    h.est = ctx->getNetinfoRouteDelay(ni, usr);
+                    break;
+                }
+            delay_t a = 0;
+            h.slack = 0;
+            tmg.get_arrival_slack(CellPortKey(cell->name, port), a, h.slack);
+            p.hops.push_back(h);
+            // through the driver: a combinational output continues at its latest-arriving input
+            int clocks = 0;
+            TimingPortClass cls = ctx->getPortTimingClass(drv, ni->driver.port, clocks);
+            if (cls != TMG_COMB_OUTPUT)
+                break;
+            IdString best;
+            delay_t best_arrival = std::numeric_limits<delay_t>::lowest();
+            for (auto &dp : drv->ports) {
+                if (dp.second.type != PORT_IN || dp.second.net == nullptr)
+                    continue;
+                DelayQuad dq;
+                if (!ctx->getCellDelay(drv, dp.first, ni->driver.port, dq))
+                    continue;
+                delay_t arr, sl;
+                if (!tmg.get_arrival_slack(CellPortKey(drv->name, dp.first), arr, sl))
+                    continue;
+                if (arr + dq.maxDelay() > best_arrival) {
+                    best_arrival = arr + dq.maxDelay();
+                    best = dp.first;
+                }
+            }
+            if (best == IdString())
+                break;
+            cell = drv;
+            port = best;
+        }
+        if (p.hops.empty())
+            continue;
+        std::reverse(p.hops.begin(), p.hops.end());
+        p.start = p.hops.front().driver;
+        p.span = manhattan(ctx->getBelLocation(p.start->bel), ctx->getBelLocation(p.end->bel));
+        int last_dx = 0, last_dy = 0;
+        for (auto &h : p.hops) {
+            p.wire += h.dist;
+            p.route += h.est;
+            p.longest = std::max(p.longest, h.dist);
+            const int dx = h.to.x - h.from.x, dy = h.to.y - h.from.y;
+            if (std::abs(dx) >= reversal_min) {
+                if (last_dx != 0 && (dx > 0) != (last_dx > 0))
+                    p.reversals++;
+                last_dx = dx;
+            }
+            if (std::abs(dy) >= reversal_min) {
+                if (last_dy != 0 && (dy > 0) != (last_dy > 0))
+                    p.reversals++;
+                last_dy = dy;
+            }
+        }
+        p.excess = p.wire - p.span;
+        p.detour = double(p.wire) / std::max(min_span, p.span);
+        paths.push_back(std::move(p));
+    }
+
+    std::vector<Path> all_paths;
+    if (int(paths.size()) > n_paths) {
+        all_paths = paths;
+        paths.resize(n_paths);
+    }
+    const std::vector<Path> &hops_paths = all_paths.empty() ? paths : all_paths;
+
+    // ---- report ----
+    std::fprintf(out, "# nextpnr place-metrics: placement figure of merit (no routing; predicted delays)\n");
+    std::fprintf(out, "clock %s period %.3f ns; worst setup slack %.3f ns; estimated Fmax %.2f MHz\n",
+                 clock_name.c_str(), period_ns, worst_ns, 1000.0 / (period_ns - worst_ns));
+    std::fprintf(out, "timed connections %d; timed endpoints %d; paths analysed %d\n", int(conns.size()),
+                 int(eps.size()), int(paths.size()));
+
+    // how much of a reference placement (-o preplaced) the placement still has
+    dict<IdString, char> ref_status; // 'V' on the reference bel, 'm' named by the file but elsewhere; absent: not named
+    auto ref_tag = [&](const CellInfo *ci) {
+        auto f = ref_status.find(ci->name);
+        return f == ref_status.end() ? '-' : f->second;
+    };
+    const bool have_ref = args.options.count("preplaced") != 0;
+    if (have_ref) {
+        std::ifstream in(args.options.at("preplaced").as<std::string>());
+        dict<std::string, BelId> by_site_name;
+        for (auto bel : ctx->getBels()) {
+            SiteIndex si = get_bel_site(bel);
+            if (si.site >= 0 && si.site < int32_t(tile_extra_data(si.tile)->sites.ssize()))
+                by_site_name[get_site_bel_name(bel).str(ctx)] = bel;
+        }
+        int named = 0, here = 0, same_bel = 0, same_tile = 0, within2 = 0, unplaced = 0, unknown_bel = 0;
+        long moved_dist = 0;
+        dict<IdString, std::pair<int, int>> by_type; // cell type -> (named and present, on the reference bel)
+        pool<IdString> named_cells;
+        std::string line;
+        while (std::getline(in, line)) {
+            auto tab = line.find('\t');
+            if (tab == std::string::npos)
+                continue;
+            named++;
+            auto it = ctx->cells.find(ctx->id(line.substr(0, tab)));
+            if (it == ctx->cells.end())
+                continue;
+            here++;
+            named_cells.insert(it->first);
+            const CellInfo *ci = it->second.get();
+            std::string bel_name = line.substr(tab + 1);
+            BelId ref = ctx->getBelByNameStr(bel_name);
+            if (ref == BelId()) {
+                auto found = by_site_name.find(bel_name);
+                if (found != by_site_name.end())
+                    ref = found->second;
+            }
+            by_type[ci->type].first++;
+            ref_status[ci->name] = (ref != BelId() && ci->bel == ref) ? 'V' : 'm';
+            if (ref == BelId()) {
+                unknown_bel++;
+                continue;
+            }
+            if (ci->bel == BelId()) {
+                unplaced++;
+                continue;
+            }
+            const int d = manhattan(ctx->getBelLocation(ref), ctx->getBelLocation(ci->bel));
+            moved_dist += d;
+            if (ci->bel == ref) {
+                same_bel++;
+                by_type[ci->type].second++;
+            }
+            if (ci->bel.tile == ref.tile)
+                same_tile++;
+            if (d <= 2)
+                within2++;
+        }
+        int placed_cells = 0;
+        for (auto &cell : ctx->cells)
+            if (cell.second->bel != BelId())
+                placed_cells++;
+        std::fprintf(out, "\n== reference placement (-o preplaced) ==\n");
+        std::fprintf(out,
+                     "cells in the design (placed) %d; named by the file %d, of them in this design %d (%.1f%% of the "
+                     "design's cells)\n",
+                     placed_cells, named, here, 100.0 * here / std::max(1, placed_cells));
+        std::fprintf(out,
+                     "on the reference bel %d (%.1f%% of the design, %.1f%% of those named); in the reference tile %d; "
+                     "within 2 tiles %d; reference bel unknown %d; mean displacement of the named cells %.2f tiles\n",
+                     same_bel, 100.0 * same_bel / std::max(1, placed_cells), 100.0 * same_bel / std::max(1, here),
+                     same_tile, within2, unknown_bel, double(moved_dist) / std::max(1, here - unknown_bel - unplaced));
+        std::fprintf(out, "cells the file does not name (placed by nextpnr): %d\n", placed_cells - here);
+        std::vector<std::pair<IdString, std::pair<int, int>>> types(by_type.begin(), by_type.end());
+        std::sort(types.begin(), types.end(),
+                  [](const std::pair<IdString, std::pair<int, int>> &a,
+                     const std::pair<IdString, std::pair<int, int>> &b) { return a.second.first > b.second.first; });
+        for (auto &t : types)
+            std::fprintf(out, "  %-24s named %7d on the reference bel %7d\n", t.first.c_str(ctx), t.second.first,
+                         t.second.second);
+        dict<IdString, int> unnamed_types;
+        for (auto &cell : ctx->cells)
+            if (cell.second->bel != BelId() && !named_cells.count(cell.first))
+                unnamed_types[cell.second->type]++;
+        std::vector<std::pair<IdString, int>> ut(unnamed_types.begin(), unnamed_types.end());
+        std::sort(ut.begin(), ut.end(),
+                  [](const std::pair<IdString, int> &a, const std::pair<IdString, int> &b) { return a.second > b.second; });
+        for (auto &t : ut)
+            std::fprintf(out, "  %-24s not named %7d\n", t.first.c_str(ctx), t.second);
+    }
+
+    // 1. path detour ratio
+    {
+        std::vector<double> detour, excess, reversals, wire, span, delay, route_share;
+        double worst = 0, sum = 0;
+        for (auto &p : paths) {
+            detour.push_back(p.detour);
+            excess.push_back(p.excess);
+            reversals.push_back(p.reversals);
+            wire.push_back(p.wire);
+            span.push_back(p.span);
+            delay.push_back(ctx->getDelayNS(p.arrival));
+            route_share.push_back(p.arrival > 0 ? double(p.route) / double(p.arrival) : 0);
+            worst = std::max(worst, p.detour);
+            sum += p.detour;
+        }
+        auto mean = [](const std::vector<double> &v) {
+            double s = 0;
+            for (double x : v)
+                s += x;
+            return v.empty() ? 0 : s / v.size();
+        };
+        auto maxv = [](const std::vector<double> &v) { return v.empty() ? 0 : *std::max_element(v.begin(), v.end()); };
+        std::fprintf(out, "\n== 1. path detour ratio, %d worst paths (wire / max(%d, start-to-end distance)) ==\n",
+                     int(paths.size()), min_span);
+        std::fprintf(out, "detour ratio:              worst %.2f  mean %.2f  median %.2f\n", worst,
+                     sum / std::max<size_t>(1, paths.size()), median_of(detour));
+        std::fprintf(out, "path wire (tiles):         worst %.0f  mean %.1f  median %.1f\n", maxv(wire), mean(wire),
+                     median_of(wire));
+        std::fprintf(out, "start-to-end (tiles):      worst %.0f  mean %.1f  median %.1f\n", maxv(span), mean(span),
+                     median_of(span));
+        std::fprintf(out, "excess wire (tiles):       worst %.0f  mean %.1f  median %.1f\n", maxv(excess),
+                     mean(excess), median_of(excess));
+        std::fprintf(out, "direction reversals:       worst %.0f  mean %.2f  median %.1f   (hops of %d+ tiles in an axis)\n",
+                     maxv(reversals), mean(reversals), median_of(reversals), reversal_min);
+        std::fprintf(out, "estimated path delay (ns): worst %.3f  mean %.3f  median %.3f\n", maxv(delay), mean(delay),
+                     median_of(delay));
+        std::fprintf(out, "routing share of delay:    worst %.2f  mean %.2f  median %.2f\n", maxv(route_share),
+                     mean(route_share), median_of(route_share));
+    }
+
+    // 2. critical wire length
+    {
+        std::fprintf(out, "\n== 2. critical wire length (all timed connections) ==\n");
+        for (double frac : {0.05, 0.10, 0.20}) {
+            const delay_t limit = worst_slack + delay_t(frac * period);
+            long total = 0, count = 0, longs = 0;
+            for (auto &c : conns)
+                if (c.slack <= limit) {
+                    total += c.dist;
+                    count++;
+                    if (c.dist > long_hop)
+                        longs++;
+                }
+            std::fprintf(out,
+                         "slack within %2.0f%% of the period of the worst (<= %.3f ns): %7ld connections, %9ld tiles, "
+                         "mean %.2f, %ld over %d tiles\n",
+                         100 * frac, ctx->getDelayNS(limit), count, total, count ? double(total) / count : 0.0, longs,
+                         long_hop);
+        }
+        // against fixed slacks, so two placements are measured over the same requirement
+        for (double frac : {0.0, -0.10, -0.20, -0.30, -0.40, -0.50}) {
+            const delay_t limit = delay_t(frac * period);
+            long total = 0, count = 0, longs = 0;
+            for (auto &c : conns)
+                if (c.slack <= limit) {
+                    total += c.dist;
+                    count++;
+                    if (c.dist > long_hop)
+                        longs++;
+                }
+            std::fprintf(out,
+                         "slack <= %6.3f ns (%.0f MHz not met):                       %7ld connections, %9ld tiles, "
+                         "mean %.2f, %ld over %d tiles\n",
+                         ctx->getDelayNS(limit), 1000.0 / (period_ns - ctx->getDelayNS(limit)), count, total,
+                         count ? double(total) / count : 0.0, longs, long_hop);
+        }
+        // criticality-weighted: every connection, weight falling with the distance of its slack from the worst
+        double w2 = 0, w8 = 0;
+        for (auto &c : conns) {
+            double crit = 1.0 - double(c.slack - worst_slack) / double(period);
+            crit = std::min(1.0, std::max(0.0, crit));
+            w2 += c.dist * crit * crit;
+            w8 += c.dist * std::pow(crit, 8);
+        }
+        std::fprintf(out, "criticality-weighted wire length: sum(dist * crit^2) %.0f, sum(dist * crit^8) %.0f tiles\n",
+                     w2, w8);
+        long all = 0;
+        for (auto &c : conns)
+            all += c.dist;
+        std::fprintf(out, "all timed connections: %d, %ld tiles (mean %.2f)\n", int(conns.size()), all,
+                     double(all) / conns.size());
+    }
+
+    // 3. long hops on the N worst paths
+    {
+        int count = 0, longest = 0;
+        pool<std::pair<IdString, IdString>> seen;
+        int unique = 0, unique_long = 0;
+        long unique_wire = 0;
+        const Hop *lh = nullptr;
+        for (auto &p : paths)
+            for (auto &h : p.hops) {
+                if (h.dist > long_hop)
+                    count++;
+                if (h.dist > longest) {
+                    longest = h.dist;
+                    lh = &h;
+                }
+                if (seen.insert(std::make_pair(h.sink->name, h.sink_port)).second) {
+                    unique++;
+                    unique_wire += h.dist;
+                    if (h.dist > long_hop)
+                        unique_long++;
+                }
+            }
+        std::fprintf(out, "\n== 3. long hops on the %d worst paths ==\n", int(paths.size()));
+        std::fprintf(out, "connections over %d tiles: %d (counted once per path); %d distinct of %d distinct connections\n",
+                     long_hop, count, unique_long, unique);
+        std::fprintf(out, "distinct connections' wire: %ld tiles (mean %.2f)\n", unique_wire,
+                     unique ? double(unique_wire) / unique : 0.0);
+        if (have_ref) {
+            // a long hop between two cells still on their reference bels is the reference placement's own; any other
+            // was made by this run's placing of what the reference did not fix
+            int both = 0, other = 0;
+            pool<std::pair<IdString, IdString>> once;
+            for (auto &p : paths)
+                for (auto &h : p.hops)
+                    if (h.dist > long_hop && once.insert(std::make_pair(h.sink->name, h.sink_port)).second)
+                        (ref_tag(h.driver) == 'V' && ref_tag(h.sink) == 'V' ? both : other)++;
+            std::fprintf(out, "distinct long hops with both cells on their reference bels: %d; with a cell that is not: %d\n",
+                         both, other);
+        }
+        if (lh != nullptr)
+            std::fprintf(out, "longest: %d tiles, (%d,%d) -> (%d,%d), fanout %d, net %s\n", longest, lh->from.x,
+                         lh->from.y, lh->to.x, lh->to.y, lh->fanout, ctx->nameOf(lh->net));
+    }
+
+    // per path
+    std::fprintf(out, "\n== the %d worst paths ==\n", int(paths.size()));
+    std::fprintf(out, "#rank\tslack_ns\tdelay_ns\troute_ns\thops\twire\tspan\tdetour\texcess\treversals\tlongest\tstart\tend\n");
+    for (size_t i = 0; i < paths.size(); i++) {
+        auto &p = paths[i];
+        std::fprintf(out, "%d\t%.3f\t%.3f\t%.3f\t%d\t%d\t%d\t%.2f\t%d\t%d\t%d\t%s\t%s.%s\n", int(i + 1),
+                     ctx->getDelayNS(p.slack), ctx->getDelayNS(p.arrival), ctx->getDelayNS(p.route),
+                     int(p.hops.size()), p.wire, p.span, p.detour, p.excess, p.reversals, p.longest,
+                     ctx->nameOf(p.start), ctx->nameOf(p.end), p.end_port.c_str(ctx));
+    }
+    std::fprintf(out, "\n== hops of the 10 worst paths ==\n");
+    for (size_t i = 0; i < paths.size() && i < 10; i++) {
+        auto &p = paths[i];
+        std::fprintf(out, "path %d: slack %.3f ns, delay %.3f ns (routing %.3f), wire %d, span %d, detour %.2f, reversals %d\n",
+                     int(i + 1), ctx->getDelayNS(p.slack), ctx->getDelayNS(p.arrival), ctx->getDelayNS(p.route),
+                     p.wire, p.span, p.detour, p.reversals);
+        std::fprintf(out, "  from %s\n  to   %s.%s\n", ctx->nameOf(p.start), ctx->nameOf(p.end), p.end_port.c_str(ctx));
+        for (auto &h : p.hops)
+            std::fprintf(out, "    (%3d,%3d) -> (%3d,%3d)  %3d tiles  fanout %4d  %.3f ns  %s-> %s.%s\n", h.from.x,
+                         h.from.y, h.to.x, h.to.y, h.dist, h.fanout, ctx->getDelayNS(h.est),
+                         have_ref ? stringf("[%c%c] ", ref_tag(h.driver), ref_tag(h.sink)).c_str() : "",
+                         ctx->nameOf(h.sink), h.sink_port.c_str(ctx));
+    }
+    std::fclose(out);
+    log_info("place-metrics: %d paths, estimated Fmax %.2f MHz, written to %s\n", int(paths.size()),
+             1000.0 / (period_ns - worst_ns), path.c_str());
+
+    // the hops of all the paths, one per line
+    if (args.options.count("place-metrics-hops")) {
+        std::ofstream hops(args.options.at("place-metrics-hops").as<std::string>());
+        hops << "#path\thop\tdriver\tdx\tdy\tsink\tport\tsx\tsy\tdist\tfanout\test_ns\tslack_ns\tdriver_ref\tsink_ref\n";
+        for (size_t i = 0; i < hops_paths.size(); i++)
+            for (size_t k = 0; k < hops_paths[i].hops.size(); k++) {
+                const Hop &h = hops_paths[i].hops[k];
+                hops << (i + 1) << '\t' << (k + 1) << '\t' << ctx->nameOf(h.driver) << '\t' << h.from.x << '\t'
+                     << h.from.y << '\t' << ctx->nameOf(h.sink) << '\t' << h.sink_port.c_str(ctx) << '\t' << h.to.x
+                     << '\t' << h.to.y << '\t' << h.dist << '\t' << h.fanout << '\t' << ctx->getDelayNS(h.est)
+                     << '\t' << ctx->getDelayNS(h.slack) << '\t' << ref_tag(h.driver) << '\t' << ref_tag(h.sink)
+                     << '\n';
+            }
+    }
+
+    // every timed connection, for analysis outside
+    if (args.options.count("place-metrics-arcs")) {
+        std::ofstream arcs(args.options.at("place-metrics-arcs").as<std::string>());
+        arcs << "#driver\tdx\tdy\tsink\tport\tsx\tsy\tdist\tfanout\test_ns\tslack_ns\tdriver_ref\tsink_ref\n";
+        for (auto &c : conns) {
+            const Loc a = ctx->getBelLocation(c.net->driver.cell->bel), b = ctx->getBelLocation(c.usr->cell->bel);
+            arcs << ctx->nameOf(c.net->driver.cell) << '\t' << a.x << '\t' << a.y << '\t' << ctx->nameOf(c.usr->cell)
+                 << '\t' << c.usr->port.c_str(ctx) << '\t' << b.x << '\t' << b.y << '\t' << c.dist << '\t'
+                 << int(c.net->users.entries()) << '\t' << ctx->getDelayNS(c.est) << '\t' << ctx->getDelayNS(c.slack)
+                 << '\t' << ref_tag(c.net->driver.cell) << '\t' << ref_tag(c.usr->cell) << '\n';
+        }
+    }
+}
+
+NEXTPNR_NAMESPACE_END
