@@ -20,6 +20,12 @@ the score ranks placements; it is not a slack.
         --delay-matrix delay-matrix.txt --budget 3000 \\
         NAME=placement.json NAME=vivado:cell_sites.txt ...
 
+Registers nothing reads -- whose outputs, through plain logic, reach no port and no
+other primitive -- are left out of the cones: nextpnr's packer removes them (its
+"Removed N cells nothing reads" line, -o sweep=off to keep them), as Vivado's
+opt_design does, so they have no read path to score and their absence from a
+placement is not an omission.
+
 A nextpnr placement is its -o placement=... JSON; a Vivado one is "cell site"
 lines (get_cells ... SITE).  --mark names block RAMs to report the rank of
 (ones known to fail, say).  --max-worst and --max-p95 make it a gate: exit 1
@@ -31,6 +37,39 @@ def load_netlist(path):
     mods = json.load(open(path))["modules"]
     top = max(mods.values(), key=lambda m: len(m["cells"]))
     return top["cells"]
+
+
+PLAIN_LOGIC = {"LUT1", "LUT2", "LUT3", "LUT4", "LUT5", "LUT6", "FDRE", "FDSE", "FDCE", "FDPE", "MUXF7",
+               "MUXF8", "CARRY4", "MUXCY", "XORCY", "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D"}
+KEEP_ATTRS = ("KEEP", "keep", "DONT_TOUCH", "dont_touch")
+
+
+def read_cells(cells):
+    """The cells nextpnr's packer keeps (pack.cc sweep_unread_logic): every cell that
+    is not plain logic or carries a keep attribute, and everything driving one."""
+    drivers = collections.defaultdict(list)
+    for name, c in cells.items():
+        for port, bits in c["connections"].items():
+            if c.get("port_directions", {}).get(port) == "output":
+                for b in bits:
+                    if not isinstance(b, str):
+                        drivers[b].append(name)
+    work = [n for n, c in cells.items()
+            if c["type"] not in PLAIN_LOGIC or any(k in c.get("attributes", {}) for k in KEEP_ATTRS)]
+    live = set(work)
+    while work:
+        c = cells[work.pop()]
+        for port, bits in c["connections"].items():
+            if c.get("port_directions", {}).get(port) == "output":
+                continue
+            for b in bits:
+                if isinstance(b, str):
+                    continue
+                for d in drivers[b]:
+                    if d not in live:
+                        live.add(d)
+                        work.append(d)
+    return live
 
 
 def read_cones(cells, depth=24, max_fanout=64):
@@ -53,6 +92,7 @@ def read_cones(cells, depth=24, max_fanout=64):
                 if not isinstance(b, str) and len(users[b]) <= max_fanout:
                     yield from users[b]
 
+    live = read_cells(cells)
     is_comb = lambda t: t.startswith(("LUT", "MUXF", "CARRY"))
     is_reg = lambda t: t.startswith("FD")
     cones = {}
@@ -68,7 +108,8 @@ def read_cones(cells, depth=24, max_fanout=64):
                 seen.add(u)
                 t = cells[u]["type"]
                 if is_reg(t):
-                    regs.add(u)
+                    if u in live:
+                        regs.add(u)
                 elif is_comb(t) and d < depth:
                     nxt += list(outputs(u, False))
             front = nxt
