@@ -2866,6 +2866,34 @@ struct Router2
                 return;
             }
 
+            // NPNR_OVERUSE_DUMP=<prefix> [NPNR_OVERUSE_EVERY=<n>, default 10]: every n-th iteration, one line per
+            // overused wire -- its name, its location, how many nets share it, its history cost, the nets --
+            // into <prefix>_<iter>.txt, to see which wires (and which nets) a non-converging route fights over.
+            if (const char *od = getenv("NPNR_OVERUSE_DUMP")) {
+                int every = getenv("NPNR_OVERUSE_EVERY") ? std::max(1, atoi(getenv("NPNR_OVERUSE_EVERY"))) : 10;
+                if (iter % every == 0) {
+                    dict<WireId, std::vector<int>> users;
+                    for (size_t i = 0; i < nets.size(); i++) {
+                        if (nets_by_udata.at(i) == nullptr)
+                            continue;
+                        for (auto &w : nets.at(i).wires)
+                            if (wire_data(w.first).curr_cong > 1)
+                                users[w.first].push_back(int(i));
+                    }
+                    std::string filename = std::string(od) + "_" + std::to_string(iter) + ".txt";
+                    std::ofstream of(filename);
+                    for (auto &u : users) {
+                        auto &wd = wire_data(u.first);
+                        of << ctx->nameOfWire(u.first) << "\t" << wd.x << "\t" << wd.y << "\t" << wd.curr_cong << "\t"
+                           << wd.hist_cong_cost;
+                        for (int n : u.second)
+                            of << "\t" << nets_by_udata.at(n)->name.c_str(ctx);
+                        of << "\n";
+                    }
+                    log_info("        wrote %d overused wires to %s\n", int(users.size()), filename.c_str());
+                }
+            }
+
             if (!cfg.heatmap.empty()) {
                 {
                     std::string filename(cfg.heatmap + "_congestion_by_wiretype_" + std::to_string(iter) + ".csv");

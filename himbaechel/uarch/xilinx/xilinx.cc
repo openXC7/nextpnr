@@ -110,6 +110,15 @@ po::options_description XilinxImpl::getUArchOptions()
                            "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
     specific.add_options()("ff-routethru", po::value<std::string>(),
                            "off: never feed a main flip-flop through an idle LUT beside a bypass-fed 5FF");
+    specific.add_options()("lut-pair", po::value<std::string>(),
+                           "1: pair small LUTs that share inputs into the 6LUT and 5LUT of one position before placement");
+    specific.add_options()("ff-o5-pass", po::value<std::string>(),
+                           "1: a fabric-fed flip-flop whose X pin is taken may take its D through the position's idle 5LUT "
+                           "(on with preplaced-share)");
+    specific.add_options()("preplaced-why", po::value<std::string>(),
+                           "with preplaced=: write every refused or unplaced reference cell and the reason to this file");
+    specific.add_options()("placed-dump", po::value<std::string>(),
+                           "after placement, write every placed cell as <cell>\\t<bel> (the -o preplaced= form)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -302,6 +311,13 @@ void XilinxImpl::init(Context *ctx)
     // (the route-through pips stay in the graph for fabric buffering)
     if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off")
         ff_routethru_pips = false;
+    {
+        auto opt = [&](const char *n) {
+            return ctx->args.options.count(n) && ctx->args.options.at(n).as<std::string>() != "0" &&
+                   ctx->args.options.at(n).as<std::string>() != "off";
+        };
+        ff_o5_pass = opt("ff-o5-pass") || (opt("preplaced-share") && !ctx->args.options.count("ff-o5-pass"));
+    }
     init_pr_window();
 }
 
@@ -953,6 +969,13 @@ void XilinxImpl::apply_preplaced(bool verbose)
     if (!in)
         log_error("cannot read preplaced file '%s'\n", path.c_str());
     int pinned = 0, missing = 0, unknown = 0;
+    std::unique_ptr<std::ofstream> why_out;
+    if (verbose && args.options.count("preplaced-why")) {
+        std::string wp = args.options.at("preplaced-why").as<std::string>();
+        why_out = std::make_unique<std::ofstream>(wp, std::ios::trunc);
+        preplaced_why = true;
+        ctx->settings[ctx->id("placer/preplacedWhy")] = Property(wp);
+    }
     // -o preplaced-share=1: cells the file does not name may be placed beside those it does (a placement taken
     // from another tool, with no routes to protect)
     const bool share_tiles = args.options.count("preplaced-share") != 0;
@@ -988,6 +1011,9 @@ void XilinxImpl::apply_preplaced(bool verbose)
             if (found == by_site_name.end()) {
                 if (verbose && unknown < 40)
                     log_info("Pre-placed: no bel '%s' (for cell '%s')\n", bel_name.c_str(), line.substr(0, tab).c_str());
+                if (why_out)
+                    *why_out << "refused\t" << it->second->type.c_str(ctx) << "\t" << line.substr(0, tab) << "\t" << bel_name
+                             << "\tno such bel\t-\t\n";
                 unknown++;
                 continue;
             }
@@ -1007,6 +1033,23 @@ void XilinxImpl::apply_preplaced(bool verbose)
         const bool bel_name_resolved = (bel != BelId());
         if (bel_name_resolved)
             frozen_tiles.insert(bel.tile);
+    }
+    if (why_out) {
+        // the cells the reference does not place at all: the packer's own (feed-throughs, duplicates) and any
+        // the name matching missed
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->attrs.count(id_BEL) || ci->bel != BelId() || ci->isPseudo())
+                continue;
+            const std::string n = ci->name.str(ctx);
+            const char *kind = n.find("$LUT$") != std::string::npos   ? "packer feed-through LUT"
+                               : n.find("_DUP") != std::string::npos  ? "packer duplicate LUT"
+                               : n.find("$o5pass") != std::string::npos ? "packer 5LUT pass"
+                               : n.find('$') != std::string::npos      ? "packer-made cell"
+                                                                        : "netlist cell not named in the reference";
+            *why_out << "unplaced\t" << ci->type.c_str(ctx) << "\t" << n << "\t-\t" << kind << "\t"
+                     << (ci->cluster != ClusterId() ? ci->cluster.str(ctx) : std::string("-")) << "\t\n";
+        }
     }
     if (verbose)
         log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design, %d with an unknown bel; %d tile(s) closed to other cells.\n",
@@ -1292,6 +1335,18 @@ void XilinxImpl::postPlace()
     ctx->assignArchInfo();
     check_user_bels();
     place_metrics(); // -o place-metrics: measures, changes nothing
+    // -o placed-dump=<file>: every placed cell as "<cell>\t<bel>", the form -o preplaced= reads, so a placement can
+    // be replayed to try the router alone on it
+    if (ctx->args.options.count("placed-dump")) {
+        std::ofstream out(ctx->args.options.at("placed-dump").as<std::string>());
+        int n = 0;
+        for (auto &cell : ctx->cells)
+            if (cell.second->bel != BelId()) {
+                out << cell.first.str(ctx) << "\t" << ctx->nameOfBel(cell.second->bel) << "\n";
+                ++n;
+            }
+        log_info("placed-dump: %d cells written\n", n);
+    }
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)
