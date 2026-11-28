@@ -91,6 +91,14 @@ void XilinxPacker::split_carry4s()
         for (int i = 0; i < 4; i++) {
             CellInfo *xorcy = create_cell(id_XORCY, ctx->idf("%s$split$xorcy%d", ci->name.c_str(ctx), i));
             CellInfo *muxcy = create_cell(id_MUXCY, ctx->idf("%s$split$muxcy%d", ci->name.c_str(ctx), i));
+            // a reference placement of the CARRY4 (-o preplaced, before packing): "<site>.<letter>" of this stage,
+            // which tells pack_carries which LUT Vivado put in the stage's S position
+            if (ci->attrs.count(id_BEL)) {
+                std::string b = ci->attrs.at(id_BEL).as_string();
+                auto dot = b.rfind('.');
+                if (dot != std::string::npos)
+                    muxcy->attrs[ctx->id("X_CARRY_REF")] = b.substr(0, dot) + "." + std::string(1, char('A' + i)) + "6LUT";
+            }
             muxcy->connectPort(id_CI, cin);
             xorcy->connectPort(id_CI, cin);
             ci->movePortTo(ctx->idf("DI[%d]", i), muxcy, id_DI);
@@ -292,6 +300,9 @@ void XC7Packer::pack_carries()
     const bool s_keep = opt_on("carry-s-keep") ||
                         (opt_on("preplaced-share") && !ctx->args.options.count("carry-s-keep"));
     int s_kept = 0;
+    const bool cyinit_const = opt_on("carry-cyinit-const") ||
+                              (opt_on("preplaced-share") && !ctx->args.options.count("carry-cyinit-const"));
+    int cyinit_consts = 0, ref_elsewhere = 0;
     int di_shared = 0, di_repeated = 0;
 
     for (auto &grp : groups) {
@@ -321,6 +332,15 @@ void XC7Packer::pack_carries()
             // Fold CI->CO connections into the CARRY4, except for those external ones every 8 units
             if (z == 0 && i == 0) {
                 muxcy->movePortTo(id_CI, c4, id_CYINIT);
+                // -o carry-cyinit-const (on with preplaced-share): a constant carry-in is PRECYINIT's own 0 or 1
+                // (FASM PRECYINIT.C0/C1), not a route to the AX pin, which stays free for the position's FF
+                NetInfo *cyi = c4->getPort(id_CYINIT);
+                const bool cyinit_is_constant = cyi != nullptr && (cyi->name == gnd_net || cyi->name == vcc_net);
+                if (cyinit_const && cyinit_is_constant) {
+                    c4->params[ctx->id("CYINIT_CONST")] = Property(cyi->name == vcc_net ? 1 : 0, 1);
+                    c4->disconnectPort(id_CYINIT);
+                    ++cyinit_consts;
+                }
             } else if (z == 0 && i > 0) {
                 muxcy->movePortTo(id_CI, c4, id_CI);
             } else {
@@ -441,12 +461,29 @@ void XC7Packer::pack_carries()
                 NetInfo *cyinit_here = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
                 const bool di_may_bypass = c4_di == nullptr ||
                                            (di_bypass_allowed && (cyinit_here == nullptr || cyinit_here == c4_di));
-                if (!duplicate_fits && s_keep && di_lut == nullptr && di_may_bypass &&
-                    int(s_dup_inputs.size()) <= 6) {
+                if (!duplicate_fits && s_keep && di_may_bypass && int(s_dup_inputs.size()) <= 6) {
+                    // the DI (its LUT, if any, stays where it is) takes the bypass pin
                     duplicate_fits = true;
+                    if (di_lut != nullptr) {
+                        di_lut = nullptr;
+                        unique_lut_inputs.clear();
+                        di_nets.clear();
+                        di_inputs = 0;
+                    }
                     ++s_kept;
                 }
-                const bool source_is_free = s_dup_source->cluster == ClusterId();
+                bool source_is_free = s_dup_source->cluster == ClusterId();
+                // the reference put the S LUT in another carry's position: leave it free for that one
+                auto ref_of = [&](const CellInfo *c, IdString a) {
+                    auto f = c->attrs.find(a);
+                    return f == c->attrs.end() ? std::string() : f->second.as_string();
+                };
+                const std::string here = ref_of(muxcy, ctx->id("X_CARRY_REF"));
+                const std::string lut_ref = ref_of(s_dup_source, id_BEL);
+                if (source_is_free && !here.empty() && !lut_ref.empty() && lut_ref != here) {
+                    source_is_free = false;
+                    ++ref_elsewhere;
+                }
                 if (duplicate_fits && source_is_free) {
                     s_lut = s_dup_source;
                     s_inputs = int(s_dup_inputs.size());
@@ -615,6 +652,10 @@ void XC7Packer::pack_carries()
         log_info("   Moved %d shared LUTs driving carry S inputs into the carry site.\n", moved);
     if (duplicated > 0)
         log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
+    if (ref_elsewhere)
+        log_info("   %d shared S LUTs left to the carry position the reference placement gives them.\n", ref_elsewhere);
+    if (cyinit_consts)
+        log_info("   carry-cyinit-const: %d chains start from PRECYINIT's constant.\n", cyinit_consts);
     if (s_kept)
         log_info("   carry-s-keep: %d S LUTs kept in their position with the DI on the bypass pin.\n", s_kept);
     if (di_shared + di_repeated > 0)
