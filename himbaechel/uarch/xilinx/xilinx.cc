@@ -125,6 +125,23 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("carry-s-keep", po::value<std::string>(),
                            "1: a LUT (also a LUT6) driving carry S keeps its position, the DI taking the bypass pin "
                            "(on with preplaced-share)");
+    specific.add_options()("static-stop-overlap", po::value<std::string>(),
+                           "--placer static: logic overlap at which the global placement stops (default 0.1)");
+    specific.add_options()("static-stall-iters", po::value<std::string>(),
+                           "--placer static: stop when the overlap is below 0.2 and has not improved for this many "
+                           "iterations (default 50)");
+    specific.add_options()("static-legaliser", po::value<std::string>(),
+                           "--placer static: logic legaliser, 'strict' (default) or 'window'");
+    specific.add_options()("static-refine", po::value<std::string>(),
+                           "--placer static: after legalisation 'sa' (default), 'dp', 'dp+sa', 'sa+dp' or 'none'");
+    specific.add_options()("static-dp-passes", po::value<std::string>(),
+                           "--placer static: passes of the detailed optimiser (default 6)");
+    specific.add_options()("static-dp-radius", po::value<std::string>(),
+                           "--placer static: tiles around a cell's optimal region the detailed optimiser tries "
+                           "(default 3)");
+    specific.add_options()("static-dp-timing-weight", po::value<std::string>(),
+                           "--placer static: weight of criticality-weighted delay against wirelength in the "
+                           "detailed optimiser, 1 being placer1's balance (default 1)");
     specific.add_options()("placed-dump", po::value<std::string>(),
                            "after placement, write every placed cell as <cell>\\t<bel> (the -o preplaced= form)");
     specific.add_options()("preplaced", po::value<std::string>(),
@@ -182,7 +199,7 @@ po::options_description XilinxImpl::getUArchOptions()
                            "that shortens their nets most (off by default)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
-                           "(default 0.5)");
+                           "(default 1)");
     specific.add_options()("macro-region", po::value<std::string>(),
                            "<prefix>:<buffer>[:<rows>][,...]: confine every cell whose name begins with <prefix> to the "
                            "clock region of the placed regional buffer (BUFHCE/BUFR/BUFIO) <buffer>, not only its clock "
@@ -1414,6 +1431,25 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 
 void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
+    {
+        auto opt = [&](const char *name) -> const std::string * {
+            return ctx->args.options.count(name) ? &ctx->args.options.at(name).as<std::string>() : nullptr;
+        };
+        if (auto v = opt("static-stop-overlap"))
+            cfg.stop_overlap = std::stof(*v);
+        if (auto v = opt("static-stall-iters"))
+            cfg.stall_iters = std::stoi(*v);
+        if (auto v = opt("static-legaliser"))
+            cfg.legaliser = *v;
+        if (auto v = opt("static-refine"))
+            cfg.refine = *v;
+        if (auto v = opt("static-dp-passes"))
+            cfg.dp_passes = std::stoi(*v);
+        if (auto v = opt("static-dp-radius"))
+            cfg.dp_radius = std::stoi(*v);
+        if (auto v = opt("static-dp-timing-weight"))
+            cfg.dp_timing_weight = std::stof(*v);
+    }
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
 
@@ -1482,6 +1518,12 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
         comb.bel_area[id_DSP48E1_DSP48E1] = StaticRect(1.0f, 3.0f);
         comb.spacer_rect = StaticRect(1.0f, 3.0f);
     }
+    cfg.is_restricted_cell = [this](Context *ctx, const CellInfo *ci) -> bool {
+        if (ci->type != id_SLICE_LUTX)
+            return false;
+        auto tags = get_tags(ci);
+        return tags->lut.is_memory || tags->lut.is_srl;
+    };
     cfg.get_cell_area_override = [this](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
         if (ci->type != id_SLICE_LUTX)
             return {};
