@@ -106,6 +106,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("preplaced-share", po::value<std::string>(),
+                           "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -923,7 +925,13 @@ void XilinxImpl::apply_preplaced(bool verbose)
     std::ifstream in(path);
     if (!in)
         log_error("cannot read preplaced file '%s'\n", path.c_str());
-    int pinned = 0, missing = 0;
+    int pinned = 0, missing = 0, unknown = 0;
+    // -o preplaced-share=1: cells the file does not name may be placed beside those it does (a placement taken
+    // from another tool, with no routes to protect)
+    const bool share_tiles = args.options.count("preplaced-share") != 0;
+    if (share_tiles)
+        ctx->settings[ctx->id("placer/dropBadConstraints")] = Property(1);
+    dict<std::string, BelId> by_site_name;
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -939,14 +947,36 @@ void XilinxImpl::apply_preplaced(bool verbose)
             missing++;
             continue;
         }
+        const std::string reference_bel = line.substr(tab + 1);
         // A routed JSON names a site's bel "<site>/<bel>" (NEXTPNR_BEL, which
         // routing_dump.py copies): it is a BEL attribute like any other, resolved
         // and checked after placement.
-        const std::string reference_bel = line.substr(tab + 1);
-        const std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel);
+        std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel);
+        // With preplaced-share, a name no bel has (another tool's placement may name sites this chipdb does not
+        // resolve by coordinates) is looked up among every site bel by "<site>/<bel>", and skipped if not found
+        if (share_tiles && ctx->getBelByNameStr(bel_name) == BelId()) {
+            if (by_site_name.empty())
+                for (auto bel : ctx->getBels()) {
+                    SiteIndex si = get_bel_site(bel);
+                    if (si.site >= 0 && si.site < int32_t(tile_extra_data(si.tile)->sites.ssize()))
+                        by_site_name[get_site_bel_name(bel).str(ctx)] = bel;
+                }
+            auto found = by_site_name.find(bel_name);
+            if (found == by_site_name.end()) {
+                if (verbose && unknown < 40)
+                    log_info("Pre-placed: no bel '%s' (for cell '%s')\n", bel_name.c_str(), line.substr(0, tab).c_str());
+                unknown++;
+                continue;
+            }
+            bel_name = ctx->nameOfBel(found->second);
+        }
         it->second->attrs[ctx->id("BEL")] = bel_name;
-        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         pinned++;
+        if (share_tiles)
+            continue;
+        // A reference build's own placement is a requirement, checked after placement like a BEL attribute; one
+        // taken from another tool (preplaced-share) is taken where legal, so its cells may end elsewhere.
+        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         // The pinned cells' tiles are theirs alone: a new cell placed beside
         // them would need site routing (bypass pins, output muxes) the
         // reference routes may already lock, and the router cannot rip those up.
@@ -956,8 +986,8 @@ void XilinxImpl::apply_preplaced(bool verbose)
             frozen_tiles.insert(bel.tile);
     }
     if (verbose)
-        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design; %d tile(s) closed to other cells.\n",
-                 pinned, missing, int(frozen_tiles.size()));
+        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design, %d with an unknown bel; %d tile(s) closed to other cells.\n",
+                 pinned, missing, unknown, int(frozen_tiles.size()));
 }
 
 // -o holdbufs=<file>: one line per port a hold-fix feedthrough buffer of the
