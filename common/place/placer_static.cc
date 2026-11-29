@@ -1304,6 +1304,156 @@ class StaticPlacer
         tmg.run(false);
     }
 
+    // ---- stage figures: the same connection-length figure as the Xilinx place-metrics (mean Manhattan distance in
+    // bel tiles over the connections with a timed sink), from solver positions before legalisation and from bels after
+    std::vector<std::vector<char>> conn_timed; // per nets[] entry, per user index
+    void build_timed_set()
+    {
+        if (!conn_timed.empty())
+            return;
+        if (!cfg.timing_driven) {
+            for (auto &net : nets) {
+                NetInfo *ni = net.ni;
+                if (ni->driver.cell == nullptr)
+                    continue;
+                for (auto &usr : ni->users)
+                    tmg.set_route_delay(CellPortKey(usr), DelayPair(0));
+            }
+            tmg.run(false);
+        }
+        conn_timed.resize(nets.size());
+        for (int i = 0; i < int(nets.size()); i++) {
+            NetInfo *ni = nets.at(i).ni;
+            conn_timed.at(i).resize(ni->users.capacity(), 0);
+            if (ni->driver.cell == nullptr)
+                continue;
+            for (auto usr : ni->users.enumerate()) {
+                delay_t arr, slack;
+                conn_timed.at(i).at(usr.index.idx()) = tmg.get_arrival_slack(CellPortKey(usr.value), arr, slack);
+            }
+        }
+    }
+
+    Loc stage_loc(const CellInfo *ci, bool from_bels)
+    {
+        if (from_bels || ci->udata == -1) {
+            if (ci->bel == BelId()) // a zero-area cell of a macro: where its root is meant to go
+                return ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->udata != -1
+                               ? stage_loc(ctx->getClusterRootCell(ci->cluster), false)
+                               : Loc(0, 0, 0);
+            return ctx->getBelLocation(ci->bel);
+        }
+        const auto &p = mcells.at(ci->udata).pos;
+        return get_bel_loc(Loc(int(p.x), int(p.y), 0));
+    }
+
+    void log_stage(const char *stage, bool from_bels)
+    {
+        if (!cfg.stage_metrics)
+            return;
+        build_timed_set();
+        long total = 0;
+        int count = 0;
+        double hpwl = 0;
+        for (int i = 0; i < int(nets.size()); i++) {
+            NetInfo *ni = nets.at(i).ni;
+            if (ni->driver.cell == nullptr)
+                continue;
+            Loc d = stage_loc(ni->driver.cell, from_bels);
+            int x0 = d.x, x1 = d.x, y0 = d.y, y1 = d.y;
+            for (auto usr : ni->users.enumerate()) {
+                Loc u = stage_loc(usr.value.cell, from_bels);
+                x0 = std::min(x0, u.x);
+                x1 = std::max(x1, u.x);
+                y0 = std::min(y0, u.y);
+                y1 = std::max(y1, u.y);
+                if (!conn_timed.at(i).at(usr.index.idx()))
+                    continue;
+                total += std::abs(u.x - d.x) + std::abs(u.y - d.y);
+                count++;
+            }
+            if (!nets.at(i).skip)
+                hpwl += cfg.hpwl_scale_x * (x1 - x0) + cfg.hpwl_scale_y * (y1 - y0);
+        }
+        log_info("stage-metrics %s: placer HPWL %.0f, bel-grid HPWL %.0f, timed connections %d mean %.2f tiles\n",
+                 stage, from_bels ? bel_hpwl() : system_hpwl(), hpwl, count, double(total) / std::max(1, count));
+    }
+
+    // HPWL in placer coordinates from the bound bels (comparable with system_hpwl)
+    float bel_hpwl()
+    {
+        float hpwl = 0;
+        for (auto &net : nets) {
+            if (net.skip)
+                continue;
+            NetInfo *ni = net.ni;
+            Loc d = get_place_loc(ctx->getBelLocation(ni->driver.cell->bel));
+            int x0 = d.x, x1 = d.x, y0 = d.y, y1 = d.y;
+            for (auto &usr : ni->users) {
+                Loc u = get_place_loc(ctx->getBelLocation(usr.cell->bel));
+                x0 = std::min(x0, u.x);
+                x1 = std::max(x1, u.x);
+                y0 = std::min(y0, u.y);
+                y1 = std::max(y1, u.y);
+            }
+            hpwl += cfg.hpwl_scale_x * (x1 - x0) + cfg.hpwl_scale_y * (y1 - y0);
+        }
+        return hpwl;
+    }
+
+    // displacement from solver position (in bel tiles) of the cells legalised in the last step
+    void log_displacement(bool dsp_bram)
+    {
+        if (!cfg.stage_metrics)
+            return;
+        std::vector<int> disp;
+        for (int i = 0; i < int(ccells.size()); i++) {
+            auto &mc = mcells.at(i);
+            if (dsp_bram != (mc.group >= cfg.logic_groups))
+                continue;
+            for (CellInfo *ci : cells_of_mcell(i)) {
+                if (ci->bel == BelId())
+                    continue;
+                Loc s = get_bel_loc(Loc(int(mc.solver_pos.x), int(mc.solver_pos.y), 0));
+                Loc b = ctx->getBelLocation(ci->bel);
+                disp.push_back(std::abs(s.x - b.x) + std::abs(s.y - b.y));
+            }
+        }
+        if (disp.empty())
+            return;
+        std::sort(disp.begin(), disp.end());
+        long sum = 0;
+        int over2 = 0, over5 = 0, over10 = 0, moved = 0;
+        for (int d : disp) {
+            sum += d;
+            moved += (d > 0);
+            over2 += (d > 2);
+            over5 += (d > 5);
+            over10 += (d > 10);
+        }
+        auto pct = [&](double q) { return disp.at(std::min<size_t>(disp.size() - 1, size_t(q * disp.size()))); };
+        log_info("displacement (bel tiles) of %d cells: mean %.2f, median %d, p90 %d, p99 %d, max %d; moved %.1f%%, "
+                 ">2 %.1f%%, >5 %.1f%%, >10 %.1f%%\n",
+                 int(disp.size()), double(sum) / disp.size(), pct(0.5), pct(0.9), pct(0.99), disp.back(),
+                 100.0 * moved / disp.size(), 100.0 * over2 / disp.size(), 100.0 * over5 / disp.size(),
+                 100.0 * over10 / disp.size());
+    }
+
+    // the netlist cells a concrete placer cell stands for (one, or a chunk of a macro)
+    std::vector<CellInfo *> cells_of_mcell(int i)
+    {
+        auto &cc = ccells.at(i);
+        if (cc.macro_idx == -1)
+            return {cc.base_cell};
+        auto &m = macros.at(cc.macro_idx);
+        std::vector<CellInfo *> result;
+        for (auto &kv : m.cells)
+            if (kv.first.dx == cc.chunk_dx && kv.first.dy == cc.chunk_dy && kv.second.front()->udata == i)
+                for (auto ci : kv.second)
+                    result.push_back(ci);
+        return result;
+    }
+
     void legalise_step(bool dsp_bram)
     {
         for (int i = 0; i < int(ccells.size()); i++) {
@@ -1327,12 +1477,21 @@ class StaticPlacer
             if (cell.second->udata == -1)
                 enqueue_legalise(cell.second.get());
         }
-        log_info("Strict legalising %d cells...\n", int(to_legalise.size()));
         float pre_hpwl = system_hpwl();
-        legalise_placement_strict(true);
+        auto leg_start = std::chrono::high_resolution_clock::now();
+        if (!dsp_bram && cfg.legaliser == "window") {
+            log_info("Window legalising %d cells...\n", int(to_legalise.size()));
+            legalise_placement_window();
+        } else {
+            log_info("Strict legalising %d cells...\n", int(to_legalise.size()));
+            legalise_placement_strict(true);
+        }
+        auto leg_end = std::chrono::high_resolution_clock::now();
         update_nets(true);
         float post_hpwl = system_hpwl();
-        log_info("HPWL after legalise: %f (delta: %f)\n", post_hpwl, post_hpwl - pre_hpwl);
+        log_info("HPWL after legalise: %f (delta: %f), %.2fs\n", post_hpwl, post_hpwl - pre_hpwl,
+                 std::chrono::duration<double>(leg_end - leg_start).count());
+        log_displacement(dsp_bram);
         if (ctx->verbose) {
             std::vector<float> disp_by_group(cfg.cell_groups.size());
             for (int i = 0; i < int(ccells.size()); i++) {
@@ -1635,6 +1794,655 @@ class StaticPlacer
         }
     }
 
+    // ---- window legaliser ----
+    // Every cell goes to the nearest site (in the arch's predicted-delay metric, from its solver position) where the
+    // arch says the tile is still valid with it there: macros first, largest first, then the cells that only fit a
+    // few site types (e.g. LUT RAM/SRL in SLICEMs), then the others in order of how near their solver position is to
+    // the middle of a tile (those on a tile boundary are the cheapest to push to the next tile). Candidate sites are
+    // tried strictly in order of cost from the solver position; nothing placed is ripped up. Cells that find no free
+    // site within the search radius go to the strict legaliser at the end.
+    FastBels all_bels{ctx, false, -1};
+    std::vector<std::pair<int, int>> leg_offsets; // (dx, dy) in bel tiles, by increasing cost
+
+    void init_leg_offsets(int radius)
+    {
+        if (!leg_offsets.empty())
+            return;
+        std::vector<std::tuple<delay_t, int, int, int>> offs;
+        for (int dy = -radius; dy <= radius; dy++)
+            for (int dx = -radius; dx <= radius; dx++) {
+                delay_t d = cfg.predict_delay(ctx, cfg, Loc(0, 0, 0), IdString(), Loc(dx, dy, 0), IdString());
+                offs.emplace_back(d, std::abs(dx) + std::abs(dy), dx, dy);
+            }
+        std::sort(offs.begin(), offs.end());
+        for (auto &o : offs)
+            leg_offsets.emplace_back(std::get<2>(o), std::get<3>(o));
+    }
+
+    // solver position of a cell in (fractional) bel coordinates
+    std::pair<float, float> solver_bel_pos(const CellInfo *ci)
+    {
+        const auto &p = mcells.at(ci->udata).pos;
+        auto interp = [](const std::vector<int> &map, float v) {
+            int n = int(map.size());
+            float c = std::max(0.f, std::min(float(n) - 1.001f, v - 0.5f));
+            int i = int(c);
+            float f = c - i;
+            return map.at(i) * (1 - f) + map.at(std::min(i + 1, n - 1)) * f + 0.5f;
+        };
+        return {interp(place_x_to_bel_x, p.x), interp(place_y_to_bel_y, p.y)};
+    }
+
+    void mark_placed(CellInfo *ci)
+    {
+        if (ci->udata == -1)
+            return;
+        auto &mc = mcells.at(ci->udata);
+        mc.pos = mc.ref_pos = RealPair(get_place_loc(ctx->getBelLocation(ci->bel)), 0.5);
+        mc.is_fixed = true;
+    }
+
+    bool try_place_macro_at(CellInfo *root, BelId root_bel)
+    {
+        std::vector<std::pair<CellInfo *, BelId>> targets;
+        if (!ctx->getClusterPlacement(root->cluster, root_bel, targets))
+            return false;
+        for (auto &t : targets)
+            if (!ctx->checkBelAvail(t.second) || !t.first->testRegion(t.second))
+                return false;
+        for (auto &t : targets)
+            ctx->bindBel(t.second, t.first, STRENGTH_STRONG);
+        bool ok = true;
+        for (auto &t : targets)
+            if (!ctx->isBelLocationValid(t.second)) {
+                ok = false;
+                break;
+            }
+        if (!ok) {
+            for (auto &t : targets)
+                ctx->unbindBel(t.second);
+            return false;
+        }
+        for (auto &t : targets)
+            mark_placed(t.first);
+        return true;
+    }
+
+    bool try_place_single_at(CellInfo *ci, BelId bel)
+    {
+        if (!ctx->checkBelAvail(bel) || !ci->testRegion(bel))
+            return false;
+        ctx->bindBel(bel, ci, STRENGTH_WEAK);
+        if (!ctx->isBelLocationValid(bel)) {
+            ctx->unbindBel(bel);
+            return false;
+        }
+        mark_placed(ci);
+        return true;
+    }
+
+    // nearest valid free site, trying tiles in order of cost from the solver position
+    bool place_nearest(CellInfo *ci, int max_tiles)
+    {
+        FastBels::FastBelsData *fb;
+        all_bels.getBelsForCellType(ci->type, &fb);
+        auto sp = solver_bel_pos(ci);
+        int cx = int(sp.first), cy = int(sp.second);
+        BoundingBox rb{0, 0, bel_width - 1, bel_height - 1};
+        if (ci->region != nullptr)
+            rb = constraint_region_bounds_bel.at(ci->region->name);
+        int tiles_tried = 0;
+        for (auto &off : leg_offsets) {
+            int x = cx + off.first, y = cy + off.second;
+            if (x < rb.x0 || y < rb.y0 || x > rb.x1 || y > rb.y1)
+                continue;
+            if (x >= int(fb->size()) || y >= int(fb->at(x).size()) || fb->at(x).at(y).empty())
+                continue;
+            if (++tiles_tried > max_tiles)
+                return false;
+            for (BelId bel : fb->at(x).at(y)) {
+                bool ok = (ci->cluster == ClusterId()) ? try_place_single_at(ci, bel) : try_place_macro_at(ci, bel);
+                if (ok)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    void legalise_placement_window()
+    {
+        init_leg_offsets(std::max(bel_width, bel_height) / 3);
+        std::vector<CellInfo *> macro_roots, singles;
+        while (!to_legalise.empty()) {
+            CellInfo *ci = ctx->cells.at(to_legalise.top().second).get();
+            to_legalise.pop();
+            if (ci->bel != BelId())
+                continue;
+            if (ci->udata == -1) {
+                enqueue_legalise(ci); // not managed by the solver: leave it to the strict legaliser
+                continue;
+            }
+            (ci->cluster != ClusterId() ? macro_roots : singles).push_back(ci);
+        }
+        // macros, largest first (stable in solver x so the order is reproducible)
+        auto macro_size = [&](CellInfo *ci) { return int(macros.at(ccells.at(ci->udata).macro_idx).cells.size()); };
+        std::stable_sort(macro_roots.begin(), macro_roots.end(),
+                         [&](CellInfo *a, CellInfo *b) { return macro_size(a) > macro_size(b); });
+        // singles: the ones with few candidate bels first, then by distance of the solver position from the middle
+        // of its tile
+        dict<IdString, int> type_bels;
+        auto restricted = [&](CellInfo *ci) { return cfg.is_restricted_cell && cfg.is_restricted_cell(ctx, ci); };
+        auto centre_dist = [&](CellInfo *ci) {
+            auto &p = mcells.at(ci->udata).pos;
+            return std::abs(p.x - std::floor(p.x) - 0.5f) * cfg.hpwl_scale_x +
+                   std::abs(p.y - std::floor(p.y) - 0.5f) * cfg.hpwl_scale_y;
+        };
+        std::vector<std::tuple<int, float, int>> order;
+        for (int i = 0; i < int(singles.size()); i++)
+            order.emplace_back(restricted(singles.at(i)) ? 0 : 1, centre_dist(singles.at(i)), i);
+        std::sort(order.begin(), order.end());
+
+        int macro_ok = 0, single_ok = 0, failed = 0;
+        for (CellInfo *ci : macro_roots) {
+            if (place_nearest(ci, 4000))
+                macro_ok++;
+            else {
+                failed++;
+                enqueue_legalise(ci);
+            }
+        }
+        for (auto &o : order) {
+            CellInfo *ci = singles.at(std::get<2>(o));
+            if (place_nearest(ci, 400))
+                single_ok++;
+            else {
+                failed++;
+                enqueue_legalise(ci);
+            }
+        }
+        log_info("window legaliser: %d macros and %d cells placed, %d left to the strict legaliser\n", macro_ok,
+                 single_ok, failed);
+        if (!to_legalise.empty())
+            legalise_placement_strict(true);
+    }
+    // ---- detailed optimiser ----
+    // Global swap in the manner of FastPlace-DP / OpenROAD's DPO: each movable unit (a cell, or a whole cluster such
+    // as a LUT with its flip-flop, a MUXF tree or a carry chain) is tried at the sites in and around its optimal
+    // region (the median of the bounding boxes of its nets without it) and around the criticality-weighted centre of
+    // its critical connections: a move to free bels, or one that displaces the single cells there to the bels at the
+    // same offset from where the unit was (a swap, for a single cell). The best improving change of wirelength plus
+    // criticality-weighted predicted delay is kept if the arch says every tile touched is still valid. Never
+    // illegal; a few passes, re-timing between them.
+    struct DpCtx
+    {
+        FastBels *fb;
+        TimingAnalyser *tmg;
+        delay_t delay_unit;
+        int max_fanout = 400;
+        double tweight = 0; // wirelength units per (crit^e * delay unit), set each pass
+    };
+    typedef std::vector<std::pair<CellInfo *, BelId>> DpMove;
+
+    // the cells moved with a cell: itself, or (from its root) its whole cluster if none of it is fixed
+    bool dp_unit(CellInfo *ci, std::vector<CellInfo *> &unit)
+    {
+        unit.clear();
+        if (ci->bel == BelId() || ci->belStrength > STRENGTH_STRONG)
+            return false;
+        if (ci->cluster == ClusterId()) {
+            if (ci->belStrength > STRENGTH_WEAK)
+                return false;
+            unit.push_back(ci);
+            return true;
+        }
+        CellInfo *root = ctx->getClusterRootCell(ci->cluster);
+        if (root != ci)
+            return false;
+        unit.push_back(root);
+        for (auto &cell : cluster_cells.at(root->cluster)) {
+            if (cell == root)
+                continue;
+            if (cell->bel == BelId() || cell->belStrength > STRENGTH_STRONG)
+                return false;
+            unit.push_back(cell);
+        }
+        return true;
+    }
+    dict<ClusterId, std::vector<CellInfo *>> cluster_cells;
+
+    // Cost of a net with some cells at overridden bels: scaled HPWL in bel tiles, plus the weighted delay of the
+    // connections touching the overridden cells (only those differ between before and after)
+    double dp_net_cost(DpCtx &d, const NetInfo *ni, const DpMove &ov)
+    {
+        if (ni->driver.cell == nullptr || cfg.glbBufTypes.count(ni->driver.cell->type))
+            return 0;
+        auto moved = [&](const CellInfo *ci) {
+            for (auto &o : ov)
+                if (o.first == ci)
+                    return true;
+            return false;
+        };
+        auto bel_of = [&](const CellInfo *ci) {
+            for (auto &o : ov)
+                if (o.first == ci)
+                    return o.second;
+            return ci->bel;
+        };
+        BelId db = bel_of(ni->driver.cell);
+        if (db == BelId())
+            return 0;
+        double cost = 0;
+        if (int(ni->users.entries()) <= d.max_fanout) {
+            Loc dl = ctx->getBelLocation(db);
+            int x0 = dl.x, x1 = dl.x, y0 = dl.y, y1 = dl.y;
+            for (auto &usr : ni->users) {
+                BelId ub = bel_of(usr.cell);
+                if (ub == BelId())
+                    continue;
+                Loc ul = ctx->getBelLocation(ub);
+                x0 = std::min(x0, ul.x);
+                x1 = std::max(x1, ul.x);
+                y0 = std::min(y0, ul.y);
+                y1 = std::max(y1, ul.y);
+            }
+            cost += cfg.hpwl_scale_x * (x1 - x0) + cfg.hpwl_scale_y * (y1 - y0);
+        }
+        if (d.tweight > 0) {
+            bool drv_moved = moved(ni->driver.cell);
+            for (auto &usr : ni->users) {
+                if (!drv_moved && !moved(usr.cell))
+                    continue;
+                BelId ub = bel_of(usr.cell);
+                if (ub == BelId())
+                    continue;
+                float crit = d.tmg->get_criticality(CellPortKey(usr));
+                if (crit <= 0)
+                    continue;
+                delay_t dly = ctx->predictDelay(db, ni->driver.port, ub, usr.port);
+                cost += d.tweight * std::pow(crit, cfg.dp_crit_exp) * double(dly) / d.delay_unit;
+            }
+        }
+        return cost;
+    }
+
+    double dp_delta(DpCtx &d, const DpMove &mv)
+    {
+        std::vector<const NetInfo *> nets_touched;
+        for (auto &m : mv)
+            for (auto &port : m.first->ports) {
+                NetInfo *ni = port.second.net;
+                if (ni == nullptr)
+                    continue;
+                if (std::find(nets_touched.begin(), nets_touched.end(), ni) == nets_touched.end())
+                    nets_touched.push_back(ni);
+            }
+        static const DpMove none;
+        double delta = 0;
+        for (auto ni : nets_touched)
+            delta += dp_net_cost(d, ni, mv) - dp_net_cost(d, ni, none);
+        return delta;
+    }
+
+    // median of the bounding-box bounds of the unit's nets, the unit itself left out
+    bool dp_optimal_point(DpCtx &d, const std::vector<CellInfo *> &unit, int &tx, int &ty)
+    {
+        std::vector<int> xs, ys;
+        auto in_unit = [&](const CellInfo *c) { return std::find(unit.begin(), unit.end(), c) != unit.end(); };
+        for (CellInfo *ci : unit)
+            for (auto &port : ci->ports) {
+                NetInfo *ni = port.second.net;
+                if (ni == nullptr || ni->driver.cell == nullptr || cfg.glbBufTypes.count(ni->driver.cell->type) ||
+                    int(ni->users.entries()) > d.max_fanout)
+                    continue;
+                int x0 = std::numeric_limits<int>::max(), x1 = std::numeric_limits<int>::min(), y0 = x0, y1 = x1;
+                auto add = [&](const CellInfo *other) {
+                    if (in_unit(other) || other->bel == BelId())
+                        return;
+                    Loc l = ctx->getBelLocation(other->bel);
+                    x0 = std::min(x0, l.x);
+                    x1 = std::max(x1, l.x);
+                    y0 = std::min(y0, l.y);
+                    y1 = std::max(y1, l.y);
+                };
+                add(ni->driver.cell);
+                for (auto &usr : ni->users)
+                    add(usr.cell);
+                if (x0 > x1)
+                    continue;
+                xs.push_back(x0);
+                xs.push_back(x1);
+                ys.push_back(y0);
+                ys.push_back(y1);
+            }
+        if (xs.empty())
+            return false;
+        std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
+        std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
+        tx = xs.at(xs.size() / 2);
+        ty = ys.at(ys.size() / 2);
+        return true;
+    }
+
+    // the bels of a unit with its root at root_bel (no availability check)
+    bool dp_targets(const std::vector<CellInfo *> &unit, BelId root_bel, DpMove &mv)
+    {
+        mv.clear();
+        CellInfo *root = unit.front();
+        if (!root->testRegion(root_bel))
+            return false;
+        if (root->cluster == ClusterId()) {
+            mv.emplace_back(root, root_bel);
+            return true;
+        }
+        if (!ctx->getClusterPlacement(root->cluster, root_bel, mv))
+            return false;
+        for (auto &m : mv)
+            if (!m.first->testRegion(m.second))
+                return false;
+        return mv.size() == unit.size();
+    }
+
+    // apply a set of (cell, bel) bindings, all old bels unbound first; returns the old bindings
+    DpMove dp_apply(const DpMove &mv)
+    {
+        DpMove old;
+        for (auto &m : mv) {
+            old.emplace_back(m.first, m.first->bel);
+        }
+        std::vector<PlaceStrength> strength;
+        for (auto &m : mv)
+            strength.push_back(m.first->belStrength);
+        for (auto &m : mv)
+            if (m.first->bel != BelId())
+                ctx->unbindBel(m.first->bel);
+        for (int i = 0; i < int(mv.size()); i++)
+            if (mv.at(i).second != BelId())
+                ctx->bindBel(mv.at(i).second, mv.at(i).first, strength.at(i));
+        return old;
+    }
+
+    bool dp_legal(const DpMove &mv, const DpMove &old)
+    {
+        for (auto &m : mv)
+            if (!ctx->isBelLocationValid(m.second))
+                return false;
+        for (auto &m : old)
+            if (!ctx->isBelLocationValid(m.second))
+                return false;
+        return true;
+    }
+
+    // try to move a unit to a better place, returns true if it moved
+    // criticality-weighted centre of the other ends of the unit's critical connections
+    bool dp_timing_point(DpCtx &d, const std::vector<CellInfo *> &unit, int &tx, int &ty)
+    {
+        if (d.tweight <= 0)
+            return false;
+        auto in_unit = [&](const CellInfo *c) { return std::find(unit.begin(), unit.end(), c) != unit.end(); };
+        double wx = 0, wy = 0, w = 0;
+        auto add = [&](const CellInfo *other, float crit) {
+            if (crit < 0.8f || in_unit(other) || other->bel == BelId())
+                return;
+            double cw = std::pow(crit, cfg.dp_crit_exp);
+            Loc l = ctx->getBelLocation(other->bel);
+            wx += cw * l.x;
+            wy += cw * l.y;
+            w += cw;
+        };
+        for (CellInfo *ci : unit)
+            for (auto &port : ci->ports) {
+                NetInfo *ni = port.second.net;
+                if (ni == nullptr || ni->driver.cell == nullptr || cfg.glbBufTypes.count(ni->driver.cell->type))
+                    continue;
+                if (port.second.type == PORT_IN) {
+                    add(ni->driver.cell, d.tmg->get_criticality(CellPortKey(ci->name, port.first)));
+                } else if (port.second.type == PORT_OUT && int(ni->users.entries()) <= d.max_fanout) {
+                    for (auto &usr : ni->users)
+                        add(usr.cell, d.tmg->get_criticality(CellPortKey(usr)));
+                }
+            }
+        if (w <= 0)
+            return false;
+        tx = int(std::lround(wx / w));
+        ty = int(std::lround(wy / w));
+        return true;
+    }
+
+    // try to move a unit to a better place, returns true if it moved
+    bool dp_improve(DpCtx &d, const std::vector<CellInfo *> &unit)
+    {
+        // candidate windows: around the wirelength-optimal point, and the timing one; both moved so that the unit's
+        // centre (not its root) lands there
+        std::vector<std::pair<int, int>> centres;
+        int tx, ty;
+        if (dp_optimal_point(d, unit, tx, ty))
+            centres.emplace_back(tx, ty);
+        if (dp_timing_point(d, unit, tx, ty))
+            centres.emplace_back(tx, ty);
+        static const char *dbg_name = getenv("NPNR_DP_DEBUG");
+        const bool dbg = dbg_name != nullptr && std::any_of(unit.begin(), unit.end(), [&](CellInfo *c) {
+                             return c->name.str(ctx) == dbg_name;
+                         });
+        if (dbg) {
+            log_info("dp debug: unit of %d cells rooted at %s (%s), centres:", int(unit.size()),
+                     unit.front()->name.c_str(ctx), ctx->nameOfBel(unit.front()->bel));
+            for (auto &c : centres)
+                log(" (%d,%d)", c.first, c.second);
+            log("\n");
+        }
+        if (centres.empty())
+            return false;
+        CellInfo *root = unit.front();
+        Loc cur = ctx->getBelLocation(root->bel);
+        if (unit.size() > 1) {
+            double sx = 0, sy = 0;
+            for (auto ci : unit) {
+                Loc l = ctx->getBelLocation(ci->bel);
+                sx += l.x;
+                sy += l.y;
+            }
+            int ox = int(std::lround(sx / unit.size())) - cur.x, oy = int(std::lround(sy / unit.size())) - cur.y;
+            for (auto &c : centres) {
+                c.first -= ox;
+                c.second -= oy;
+            }
+        }
+        FastBels::FastBelsData *fb;
+        d.fb->getBelsForCellType(root->type, &fb);
+        struct Cand
+        {
+            double delta;
+            int x, y;
+        };
+        std::vector<Cand> cands;
+        const int r = cfg.dp_radius;
+        DpMove mv;
+        std::vector<std::pair<int, int>> seen;
+        for (auto &centre : centres)
+            for (int y = centre.second - r; y <= centre.second + r; y++)
+                for (int x = centre.first - r; x <= centre.first + r; x++) {
+                    if (x < 0 || y < 0 || x >= int(fb->size()) || y >= int(fb->at(x).size()) ||
+                        fb->at(x).at(y).empty())
+                        continue;
+                    if (x == cur.x && y == cur.y)
+                        continue;
+                    if (centres.size() > 1) {
+                        if (std::find(seen.begin(), seen.end(), std::make_pair(x, y)) != seen.end())
+                            continue;
+                        seen.emplace_back(x, y);
+                    }
+                    // the unit's own change, with the first fitting root bel of the tile standing for the tile
+                    bool found = false;
+                    for (BelId bel : fb->at(x).at(y))
+                        if (dp_targets(unit, bel, mv)) {
+                            found = true;
+                            break;
+                        }
+                    if (!found)
+                        continue;
+                    double delta = dp_delta(d, mv);
+                    if (delta < -1e-3)
+                        cands.push_back(Cand{delta, x, y});
+                }
+        std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.delta < b.delta; });
+        if (dbg) {
+            log_info("dp debug: %d improving tiles", int(cands.size()));
+            for (int i = 0; i < std::min<int>(6, cands.size()); i++)
+                log(" (%d,%d %.1f)", cands.at(i).x, cands.at(i).y, cands.at(i).delta);
+            log("\n");
+        }
+        if (cands.size() > 4)
+            cands.resize(4);
+        BelId old_root = root->bel;
+        for (auto &c : cands) {
+            double best = -1e-3;
+            DpMove best_mv;
+            for (BelId bel : fb->at(c.x).at(c.y)) {
+                if (!dp_targets(unit, bel, mv))
+                    continue;
+                // every target bel free, or held by a movable single cell, which goes to the bel at the same
+                // offset from the unit's old root (as placer1 does with the cells a chain displaces)
+                DpMove displaced;
+                bool ok = true;
+                Loc new_root = ctx->getBelLocation(bel), old_root_loc = ctx->getBelLocation(old_root);
+                for (auto &m : mv) {
+                    CellInfo *b = ctx->getBoundBelCell(m.second);
+                    if (b == nullptr || std::find(unit.begin(), unit.end(), b) != unit.end())
+                        continue;
+                    if (b->cluster != ClusterId() || b->belStrength > STRENGTH_WEAK) {
+                        ok = false;
+                        break;
+                    }
+                    Loc tl = ctx->getBelLocation(m.second);
+                    BelId dest = ctx->getBelByLocation(Loc(old_root_loc.x + tl.x - new_root.x,
+                                                           old_root_loc.y + tl.y - new_root.y, tl.z));
+                    if (dest == BelId() || !ctx->isValidBelForCellType(b->type, dest) || !b->testRegion(dest)) {
+                        ok = false;
+                        break;
+                    }
+                    // the destination must be left by the unit, or free
+                    CellInfo *at_dest = ctx->getBoundBelCell(dest);
+                    bool dest_freed = at_dest == nullptr;
+                    if (!dest_freed && std::find(unit.begin(), unit.end(), at_dest) != unit.end()) {
+                        dest_freed = true;
+                        for (auto &m2 : mv)
+                            if (m2.second == dest)
+                                dest_freed = false; // taken again by the unit itself
+                    }
+                    for (auto &dsp : displaced)
+                        if (dsp.second == dest)
+                            dest_freed = false;
+                    if (!dest_freed) {
+                        ok = false;
+                        break;
+                    }
+                    displaced.emplace_back(b, dest);
+                }
+                if (!ok)
+                    continue;
+                DpMove full = mv;
+                for (auto &dsp : displaced)
+                    full.push_back(dsp);
+                double delta = dp_delta(d, full);
+                if (delta >= best)
+                    continue;
+                DpMove old = dp_apply(full);
+                // the bels the unit left (for the validity check of the old tile)
+                DpMove left;
+                for (auto &o : old)
+                    left.emplace_back(o.first, o.second);
+                bool legal = dp_legal(full, left);
+                dp_apply(old);
+                if (legal) {
+                    best = delta;
+                    best_mv = full;
+                }
+            }
+            if (!best_mv.empty()) {
+                dp_apply(best_mv);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void detail_place()
+    {
+        FastBels fb(ctx, false, -1);
+        TimingAnalyser dtmg(ctx);
+        dtmg.setup_only = true;
+        dtmg.setup();
+        DpCtx d;
+        d.fb = &fb;
+        d.tmg = &dtmg;
+        d.delay_unit = std::max<delay_t>(
+                1, cfg.predict_delay(ctx, cfg, Loc(0, 0, 0), IdString(), Loc(1, 0, 0), IdString()) -
+                           cfg.predict_delay(ctx, cfg, Loc(0, 0, 0), IdString(), Loc(0, 0, 0), IdString()));
+        cluster_cells.clear();
+        for (auto &cell : ctx->cells)
+            if (cell.second->cluster != ClusterId())
+                cluster_cells[cell.second->cluster].push_back(cell.second.get());
+        std::vector<CellInfo *> movable, unit;
+        int clusters = 0;
+        for (auto &cell : ctx->cells)
+            if (dp_unit(cell.second.get(), unit)) {
+                movable.push_back(cell.second.get());
+                clusters += (unit.size() > 1);
+            }
+        log_info("  dp: %d movable units, %d of them clusters\n", int(movable.size()), clusters);
+        if (const char *dn = getenv("NPNR_DP_DEBUG")) {
+            CellInfo *ci = ctx->cells.count(ctx->id(dn)) ? ctx->cells.at(ctx->id(dn)).get() : nullptr;
+            if (ci != nullptr) {
+                CellInfo *root = ci->cluster != ClusterId() ? ctx->getClusterRootCell(ci->cluster) : ci;
+                bool ok = dp_unit(root, unit);
+                log_info("dp debug: %s at %s strength %d, root %s, movable unit %d (%d cells)\n", dn,
+                         ctx->nameOfBel(ci->bel), int(ci->belStrength), root->name.c_str(ctx), ok, int(unit.size()));
+                for (auto c : cluster_cells[root->cluster])
+                    if (c->bel == BelId() || c->belStrength > STRENGTH_STRONG)
+                        log_info("   blocking: %s strength %d\n", c->name.c_str(ctx), int(c->belStrength));
+            }
+        }
+        double last_wl = bel_hpwl();
+        for (int pass = 0; pass < cfg.dp_passes; pass++) {
+            dtmg.run(true);
+            // as in placer1: timing and wirelength weighted by their totals, dp_timing_weight = 1 being lambda 0.5
+            {
+                double twl = 0, tt = 0;
+                static const DpMove none;
+                DpCtx d0 = d;
+                d0.tweight = 0;
+                for (auto &net : ctx->nets) {
+                    NetInfo *ni = net.second.get();
+                    twl += dp_net_cost(d0, ni, none);
+                    if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId() ||
+                        cfg.glbBufTypes.count(ni->driver.cell->type))
+                        continue;
+                    for (auto &usr : ni->users) {
+                        if (usr.cell->bel == BelId())
+                            continue;
+                        float crit = dtmg.get_criticality(CellPortKey(usr));
+                        tt += std::pow(crit, cfg.dp_crit_exp) *
+                              double(ctx->predictDelay(ni->driver.cell->bel, ni->driver.port, usr.cell->bel,
+                                                       usr.port)) /
+                              d.delay_unit;
+                    }
+                }
+                d.tweight = cfg.dp_timing_weight * twl / std::max(1e-9, tt);
+            }
+            ctx->shuffle(movable);
+            int moved = 0;
+            for (CellInfo *ci : movable)
+                if (dp_unit(ci, unit) && dp_improve(d, unit))
+                    moved++;
+            double wl = bel_hpwl();
+            log_info("  dp pass %d: %d of %d units moved, placer HPWL %.0f\n", pass + 1, moved, int(movable.size()),
+                     wl);
+            if (wl > last_wl * 0.998 && moved < int(movable.size()) / 200)
+                break;
+            last_wl = wl;
+        }
+    }
+
   public:
     StaticPlacer(Context *ctx, PlacerStaticCfg cfg)
             : ctx(ctx), cfg(cfg), fast_bels(ctx, true, 8), tmg(ctx), pool(ctx->setting<int>("threads", 8))
@@ -1659,6 +2467,7 @@ class StaticPlacer
         if (ccells.empty()) {
             log_info("No cells available for static to place\n");
         } else {
+            auto gp_start = std::chrono::high_resolution_clock::now();
             initialise();
             bool legalised_ip = false;
             float best_overlap = 1.0;
@@ -1692,19 +2501,46 @@ class StaticPlacer
                         best_overlap = logic_overlap;
                         best_overlap_iter = iter;
                     }
-                    if (logic_overlap < 0.1 || (logic_overlap < 0.2 && iter > (best_overlap_iter + 50))) {
+                    if (logic_overlap < cfg.stop_overlap ||
+                        (logic_overlap < cfg.stall_overlap && iter > (best_overlap_iter + cfg.stall_iters))) {
+                        auto gp_end = std::chrono::high_resolution_clock::now();
+                        log_info("global placement: %d iterations, logic overlap %.1f%%, %.2fs\n", iter,
+                                 logic_overlap * 100, std::chrono::duration<double>(gp_end - gp_start).count());
+                        log_stage("global placement", false);
                         legalise_step(false);
+                        log_stage("legalised", true);
                         break;
                     }
                 }
                 ++iter;
             }
         }
-        {
+        auto run_sa = [&]() {
             auto placer1_cfg = Placer1Cfg(ctx);
             placer1_cfg.hpwl_scale_x = cfg.hpwl_scale_x;
             placer1_cfg.hpwl_scale_y = cfg.hpwl_scale_y;
             placer1_refine(ctx, placer1_cfg);
+        };
+        auto timed = [&](const char *what, std::function<void()> f) {
+            auto t0 = std::chrono::high_resolution_clock::now();
+            f();
+            auto t1 = std::chrono::high_resolution_clock::now();
+            log_info("%s: %.2fs\n", what, std::chrono::duration<double>(t1 - t0).count());
+            if (!ccells.empty())
+                log_stage(what, true);
+        };
+        if (cfg.refine == "sa") {
+            timed("refine sa", run_sa);
+        } else if (cfg.refine == "dp") {
+            timed("refine dp", [&]() { detail_place(); });
+        } else if (cfg.refine == "dp+sa") {
+            timed("refine dp", [&]() { detail_place(); });
+            timed("refine sa", run_sa);
+        } else if (cfg.refine == "sa+dp") {
+            timed("refine sa", run_sa);
+            timed("refine dp", [&]() { detail_place(); });
+        } else if (cfg.refine != "none") {
+            log_error("unknown static placer refinement '%s'\n", cfg.refine.c_str());
         }
     }
 };
