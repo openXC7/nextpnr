@@ -1448,7 +1448,7 @@ TEST_F(XilinxPackTest, carry_di_from_fabric_takes_the_bypass_pin)
     CellInfo *c4 = packed_carry4(ctx);
     ASSERT_NE(c4, nullptr);
     // positions 1 and 2 bypass; the constant positions keep a LUT (an INIT, not a route)
-    EXPECT_EQ(int_or_default(c4->params, id_DI_BYPASS, 0), (1 << 1) | (1 << 2));
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), (1 << 1) | (1 << 2));
     EXPECT_EQ(c4->getPort(ctx->id("DI1")), di[1]); // ports carry the bel pin names once packed
     EXPECT_EQ(c4->getPort(ctx->id("DI2")), di[2]);
     EXPECT_EQ(di_lut_count(ctx), 2);
@@ -1480,7 +1480,7 @@ TEST_F(XilinxPackTest, carry_di_from_a_single_load_lut_packs_the_lut)
 
     CellInfo *c4 = packed_carry4(ctx);
     ASSERT_NE(c4, nullptr);
-    EXPECT_EQ(int_or_default(c4->params, id_DI_BYPASS, 0), 0);
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), 0);
     EXPECT_EQ(lut->cluster, c4->cluster);
     EXPECT_TRUE(lut->constr_abs_z);
     EXPECT_EQ(lut->constr_z, (1 << 4) | BEL_5LUT);
@@ -1499,7 +1499,7 @@ TEST_F(XilinxPackTest, carry_di0_keeps_a_lut_when_cyinit_has_the_pin)
 
     CellInfo *c4 = packed_carry4(ctx);
     ASSERT_NE(c4, nullptr);
-    EXPECT_EQ(int_or_default(c4->params, id_DI_BYPASS, 0), 0);
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), 0);
     EXPECT_EQ(di_lut_count(ctx), 4);
 }
 
@@ -1517,7 +1517,7 @@ TEST_F(XilinxPackTest, carry_di_bypass_can_be_switched_off)
 
     CellInfo *c4 = packed_carry4(ctx);
     ASSERT_NE(c4, nullptr);
-    EXPECT_EQ(int_or_default(c4->params, id_DI_BYPASS, 0), 0);
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), 0);
     EXPECT_EQ(di_lut_count(ctx), 4);
 }
 
@@ -1661,7 +1661,7 @@ TEST_F(XilinxRouteThruTest, carry_di_bypass_pips_stay_available_with_the_carry_p
     c4->addInput(id_CI);
     c4->addInput(ctx->id("DI2"));
     c4->connectPort(ctx->id("DI2"), n2);
-    c4->params[id_DI_BYPASS] = Property(4, 4);
+    c4->params[ctx->id("DI_BYPASS")] = Property(4, 4);
     ctx->assignArchInfo();
     xil->assign_cell_tags();
     xil->cell_tags_set = true; // bel changes update the tile status only once the tags exist
@@ -1703,7 +1703,7 @@ TEST_F(XilinxRouteThruTest, carry_di_bypass_pips_in_a_slicem)
     c4->addInput(id_CYINIT);
     c4->addInput(id_CIN);
     c4->connectPort(ctx->id("DI2"), n2);
-    c4->params[id_DI_BYPASS] = Property(4, 4);
+    c4->params[ctx->id("DI_BYPASS")] = Property(4, 4);
     ctx->assignArchInfo();
     xil->assign_cell_tags();
     xil->cell_tags_set = true;

@@ -31,6 +31,15 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// The IdString of s if one exists, else the empty IdString: for reading a name only some runs have made (a
+// parameter an optional pass sets), without making it on every run.  A new IdString renumbers every one made
+// after it, which moves placements of designs the pass never touched.
+inline IdString existing_id(const Context *ctx, const std::string &s)
+{
+    auto found = ctx->idstring_str_to_idx->find(s);
+    return found == ctx->idstring_str_to_idx->end() ? IdString() : IdString(found->second);
+}
+
 struct XilinxCellTags
 {
     union

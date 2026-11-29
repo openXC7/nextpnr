@@ -441,8 +441,10 @@ void XC7Packer::pack_carries()
                 NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
                 const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
                 if (di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit) {
-                    int mask = int_or_default(c4->params, id_DI_BYPASS, 0) | (1 << z);
-                    c4->params[id_DI_BYPASS] = Property(mask, 4);
+                    // named here, when first used: not a constid, which would renumber every IdString after it
+                    const IdString id_di_bypass = ctx->id("DI_BYPASS");
+                    int mask = int_or_default(c4->params, id_di_bypass, 0) | (1 << z);
+                    c4->params[id_di_bypass] = Property(mask, 4);
                     ++bypassed;
                 } else {
                     PortRef pr;

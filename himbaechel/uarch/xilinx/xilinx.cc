@@ -2144,7 +2144,8 @@ void XilinxImpl::assign_cell_tags()
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
             // DI inputs on the bypass pin (pack_carry): the pin is then this
             // net's for the whole position
-            const int di_bypass = int_or_default(ci->params, id_DI_BYPASS, 0);
+            const IdString id_di_bypass = existing_id(ctx, "DI_BYPASS");
+            const int di_bypass = id_di_bypass == IdString() ? 0 : int_or_default(ci->params, id_di_bypass, 0);
             for (int i = 0; i < 4; i++)
                 if (di_bypass & (1 << i))
                     ct.carry.x_sigs[i] = ci->getPort(ctx->idf("DI%d", i)); // the bel pin name by now
