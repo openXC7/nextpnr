@@ -103,6 +103,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("timing-opt", po::value<std::string>(),
                            "after placing, the timing-driven placement optimisation on the critical paths: R[,N] moves a "
                            "cell up to R tiles, N rounds (default 30); off unless given");
+    specific.add_options()("join-rule", po::value<std::string>(),
+                           "on/off: router2's join rule, a critical arc joins its net's tree only within a delay "
+                           "budget (off by default)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
@@ -1198,6 +1201,17 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    // -o join-rule=on: router2's join rule (router2/seedDelayWeight 1.0, see router2.cc), unless the weight is set
+    // explicitly (the setting or NPNR_SEED_DELAY).  Set on the configuration, not as a setting, so that a run
+    // without the option makes no IdString for it.
+    if (ctx->args.options.count("join-rule") && getenv("NPNR_SEED_DELAY") == nullptr) {
+        const std::string v = ctx->args.options.at("join-rule").as<std::string>();
+        bool explicit_weight = false;
+        for (auto &s : ctx->settings)
+            explicit_weight |= s.first.str(ctx) == "router2/seedDelayWeight";
+        if (!explicit_weight)
+            cfg.seed_delay_weight = (v == "off" || v == "0") ? 0.0f : 1.0f;
+    }
 }
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
