@@ -192,6 +192,30 @@ void TimingAnalyser::get_route_delays()
     }
 }
 
+bool TimingAnalyser::get_arrival_slack(CellPortKey port, delay_t &arrival, delay_t &slack) const
+{
+    auto found = ports.find(port);
+    if (found == ports.end())
+        return false;
+    const PerPort &pd = found->second;
+    bool timed = false;
+    for (auto &pdp : pd.domain_pairs) {
+        const PerDomainPair &dp = domain_pairs.at(pdp.first);
+        // within one clock domain only: these are the paths the Fmax of a clock is reported for
+        if (dp.key.launch == async_clock_id || dp.key.launch != dp.key.capture)
+            continue;
+        if (pdp.second.setup_slack == std::numeric_limits<delay_t>::max() || !pd.arrival.count(dp.key.launch))
+            continue;
+        delay_t s = dp.period.minDelay() + pdp.second.setup_slack;
+        if (!timed || s < slack) {
+            slack = s;
+            arrival = pd.arrival.at(dp.key.launch).value.maxDelay();
+            timed = true;
+        }
+    }
+    return timed;
+}
+
 void TimingAnalyser::set_route_delay(CellPortKey port, DelayPair value) { ports.at(port).route_delay = value; }
 
 void TimingAnalyser::topo_sort()
