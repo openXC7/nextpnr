@@ -581,8 +581,10 @@ void XC7Packer::pack_carries()
                     ++di_shared;
                 } else if (di_bypass_allowed && !bypass_pin_is_cyinit &&
                            (!di_is_constant || (s_keep && s_lut_is_real && s_inputs >= 6))) {
-                    int mask = int_or_default(c4->params, id_DI_BYPASS, 0) | (1 << z);
-                    c4->params[id_DI_BYPASS] = Property(mask, 4);
+                    // named here, when first used: not a constid, which would renumber every IdString after it
+                    const IdString id_di_bypass = ctx->id("DI_BYPASS");
+                    int mask = int_or_default(c4->params, id_di_bypass, 0) | (1 << z);
+                    c4->params[id_di_bypass] = Property(mask, 4);
                     ++bypassed;
                 } else {
                     PortRef pr;
