@@ -87,6 +87,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("replicate", po::value<std::string>(),
                            "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
                            "group of sinks, where that saves enough wire (replicate.cc; off by default)");
+    specific.add_options()("carry-di-share", po::value<std::string>(),
+                           "1: a carry DI net already on a pin of the S LUT passes through the 5LUT, leaving the bypass "
+                           "pin to the flip-flop (on with preplaced-share)");
     specific.add_options()("carry-di-bypass", po::value<std::string>(),
                            "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
     specific.add_options()("ff-routethru", po::value<std::string>(),
