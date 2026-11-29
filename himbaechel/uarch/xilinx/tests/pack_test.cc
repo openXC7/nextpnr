@@ -955,6 +955,66 @@ TEST_F(XilinxPackTest, carry_di_bypass_can_be_switched_off)
     EXPECT_EQ(di_lut_count(ctx), 4);
 }
 
+// The most distinct nets the 6LUT and 5LUT of one position of the packed carry read: the slice holds five
+static int max_position_nets(Context *ctx, CellInfo *c4)
+{
+    int worst = 0;
+    for (int pos = 0; pos < 4; pos++) {
+        std::set<const NetInfo *> nets;
+        for (CellInfo *child : c4->constr_children) {
+            if (!child->constr_abs_z || (child->constr_z >> 4) != pos)
+                continue;
+            const int bel = child->constr_z & 0xf;
+            if (bel != BEL_6LUT && bel != BEL_5LUT)
+                continue;
+            for (int j = 0; j < 6; j++)
+                if (NetInfo *n = child->getPort(ctx->idf("I%d", j)))
+                    nets.insert(n);
+        }
+        worst = std::max(worst, int(nets.size()));
+    }
+    return worst;
+}
+
+static void set_option(Context *ctx, const char *name, const char *value)
+{
+    ctx->args.options.insert(
+            std::make_pair(std::string(name), po::variable_value(boost::any(std::string(value)), false)));
+}
+
+TEST_F(XilinxPackTest, carry_s_keep_sends_a_constant_di_beside_a_five_input_s_lut_to_the_bypass_pin)
+{
+    // Review of #252, bug 1: with carry-s-keep a five-input S LUT keeps its position and a constant DI was
+    // left to a feed-through 5LUT, a sixth net beside the S LUT's five, which no slice holds (picosoc_s7:
+    // the placer tried 4.1M times and gave up).  The constant has to take the bypass pin.
+    set_option(ctx, "carry-s-keep", "1");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di[4] = {gnd, gnd, gnd, gnd};
+    CellInfo *c4_in = create_carry4(ctx, "add", di, gnd);
+    // S[1] from a LUT5 on five distinct fabric nets
+    CellInfo *s1_lut = ctx->cells.at(ctx->id("add_s1")).get();
+    NetInfo *s1 = c4_in->getPort(ctx->id("S[1]"));
+    s1_lut->disconnectPort(id_O);
+    CellInfo *lut = ctx->createCell(ctx->id("s1lut5"), id_LUT5);
+    for (int j = 0; j < 5; j++) {
+        lut->addInput(ctx->idf("I%d", j));
+        lut->connectPort(ctx->idf("I%d", j), fabric_net(ctx, stringf("s1in%d", j).c_str()));
+    }
+    lut->addOutput(id_O);
+    lut->params[id_INIT] = Property(0x96696996, 32);
+    lut->connectPort(id_O, s1);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(lut->cluster, c4->cluster); // the S LUT kept its position
+    EXPECT_LE(max_position_nets(ctx, c4), 5);
+    EXPECT_NE(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0) & (1 << 1), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Two fabric-fed flip-flops in one position: the 5FF on the bypass pin, the
 // main FF through the idle LUT as a route-through (xilinx_place.cc)

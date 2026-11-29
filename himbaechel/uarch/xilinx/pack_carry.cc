@@ -555,6 +555,10 @@ void XC7Packer::pack_carries()
                     for (NetInfo *sn : s_nets)
                         di_on_s_pin |= (sn == c4_di);
                 const bool di_is_s = c4_di == c4_s;
+                // A constant DI keeps its LUT only if a feed-through of it fits beside the kept S LUT: a six-input
+                // S LUT leaves no 5LUT, and a five-input one leaves room only when the constant is one of its
+                // nets.  Otherwise it takes the bypass pin, as carry-s-keep expected when it kept the S LUT.
+                auto const_di_fits_5lut = [&]() { return s_inputs < 6 && pins_fit(s_nets, {c4_di}); };
                 if (di_share && !di_is_constant && di_is_s && s_lut_is_real && s_inputs <= 5) {
                     // The 5LUT repeats the S function on the same pins
                     CellInfo *dup = ctx->createCell(ctx->idf("%s$DI%d_DUP", c4->name.c_str(ctx), z), s_lut->type);
@@ -580,7 +584,7 @@ void XC7Packer::pack_carries()
                     di_lut = feed_through_lut(c4_di, {pr});
                     ++di_shared;
                 } else if (di_bypass_allowed && !bypass_pin_is_cyinit &&
-                           (!di_is_constant || (s_keep && s_lut_is_real && s_inputs >= 6))) {
+                           (!di_is_constant || (s_keep && s_lut_is_real && !const_di_fits_5lut()))) {
                     // named here, when first used: not a constid, which would renumber every IdString after it
                     const IdString id_di_bypass = ctx->id("DI_BYPASS");
                     int mask = int_or_default(c4->params, id_di_bypass, 0) | (1 << z);
