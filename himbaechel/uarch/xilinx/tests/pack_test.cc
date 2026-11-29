@@ -961,6 +961,55 @@ TEST_F(XilinxPackTest, carry_s_keep_sends_a_constant_di_beside_a_five_input_s_lu
     EXPECT_NE(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0) & (1 << 1), 0);
 }
 
+TEST_F(XilinxPackTest, carry_co_out_leaves_a_position_whose_sum_is_read_to_the_feed_out)
+{
+    // Review of #252, bug 2: with carry-co-out a carry net with fabric loads leaves through its position's CO
+    // output mux, but at an intermediate position (z = 0..2) the sum O[z] needs that mux too when the fabric
+    // reads it, and both claimed it (picosoc_s7: replace_alu$9137, z = 1; litex_k7 timed out placing).
+    // Such a carry net must break the chain as it does without the option.
+    set_option(ctx, "carry-co-out", "1");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di[4] = {gnd, gnd, gnd, gnd};
+    CellInfo *c4_in = create_carry4(ctx, "add", di, gnd);
+    auto fabric_lut = [&](const char *name, NetInfo *in) {
+        CellInfo *l = ctx->createCell(ctx->id(name), id_LUT1);
+        l->addInput(id_I0);
+        l->addOutput(id_O);
+        l->params[id_INIT] = Property(1, 2);
+        l->connectPort(id_I0, in);
+        l->connectPort(id_O, ctx->createNet(ctx->idf("%s_o", name)));
+        return l;
+    };
+    // CO[1] and O[1] both read by fabric LUTs (O[1] also by its flip-flop, from the helper)
+    NetInfo *co1 = ctx->createNet(ctx->id("co1"));
+    c4_in->connectPort(ctx->id("CO[1]"), co1);
+    fabric_lut("co1_reader", co1);
+    fabric_lut("o1_reader", c4_in->getPort(ctx->id("O[1]")));
+
+    p.pack_carries();
+
+    // in every packed CARRY4, no position has both its carry-out leaving for the fabric and its sum read
+    int carry4s = 0;
+    for (auto &cell : ctx->cells) {
+        CellInfo *c4 = cell.second.get();
+        if (c4->type != id_CARRY4)
+            continue;
+        ++carry4s;
+        for (int z = 0; z < 4; z++) {
+            NetInfo *co = c4->getPort(ctx->idf("CO%d", z)), *o = c4->getPort(ctx->idf("O%d", z));
+            bool co_to_fabric = false;
+            if (co != nullptr)
+                for (auto &usr : co->users)
+                    co_to_fabric |= !(usr.cell->type == id_CARRY4 && usr.port == id_CIN);
+            const bool sum_read = o != nullptr && !o->users.empty();
+            EXPECT_FALSE(co_to_fabric && sum_read && z < 3) << ctx->nameOf(c4) << " position " << z;
+        }
+    }
+    EXPECT_GE(carry4s, 1);
+}
+
 // ---------------------------------------------------------------------------
 // Two fabric-fed flip-flops in one position: the 5FF on the bypass pin, the
 // main FF through the idle LUT as a route-through (xilinx_place.cc)
