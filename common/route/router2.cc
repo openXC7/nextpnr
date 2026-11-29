@@ -1070,6 +1070,9 @@ struct Router2
                     if (fnd == t.wire_by_loc.end())
                         continue;
                     for (WireId wire : fnd->second) {
+                        // (a wire left in the list that the net no longer has is no place to start)
+                        if (!nd.wires.count(wire))
+                            continue;
                         ROUTE_LOG_DBG("   seeding with %s\n", ctx->nameOfWire(wire));
                         seed_queue_fwd(wire);
                     }
@@ -1114,6 +1117,37 @@ struct Router2
                     log_warning("route_arc: net %s, %s -> %s: %d iterations (fwd %zu, bwd %zu, bb %d)\n", ctx->nameOf(net),
                                 ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire), iter, t.fwd_queue.size(),
                                 t.bwd_queue.size(), int(is_bb));
+                if (time_to_report_progress && iter == 5000000 && getenv("NPNR_ARC_DBG") != nullptr && !const_mode) {
+                    // diagnostic: what shares the source's tile, and where its wire may go
+                    Loc l = ctx->getBelLocation(net->driver.cell->bel);
+                    for (BelId b : ctx->getBelsByTile(l.x, l.y)) {
+                        CellInfo *o = ctx->getBoundBelCell(b);
+                        if (o == nullptr)
+                            continue;
+                        std::string ports;
+                        for (auto &pp : o->ports)
+                            if (pp.second.net != nullptr)
+                                ports += stringf(" %s=%s", pp.first.c_str(ctx), ctx->nameOf(pp.second.net));
+                        log_info("   src tile: %s %s %s%s\n", ctx->nameOfBel(b), o->type.c_str(ctx), ctx->nameOf(o),
+                                 ports.substr(0, 500).c_str());
+                    }
+                    std::vector<WireId> frontier{src_wire};
+                    for (int depth = 0; depth < 3; depth++) {
+                        std::vector<WireId> next_frontier;
+                        for (WireId w : frontier)
+                            for (PipId dh : ctx->getPipsDownhill(w)) {
+                                WireId nw = ctx->getPipDstWire(dh);
+                                auto &nwd = flat_wires.at(widx(nw));
+                                log_info("   %*spip %s -> %s: avail-for-net %d, reserved %d, bound-to-net-with-other-pip %d\n",
+                                         depth * 2, "", ctx->nameOfPip(dh), ctx->nameOfWire(nw),
+                                         int(ctx->checkPipAvailForNet(dh, net)), nwd.reserved_net,
+                                         int(nd.wires.count(nw) && nd.wires.at(nw).first != dh));
+                                if (ctx->checkPipAvailForNet(dh, net))
+                                    next_frontier.push_back(nw);
+                            }
+                        frontier = next_frontier;
+                    }
+                }
                 if (!t.fwd_queue.empty() && !const_mode) {
                     // Explore forwards
                     auto curr = t.fwd_queue.top();
