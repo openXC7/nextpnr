@@ -135,6 +135,9 @@ po::options_description XilinxImpl::getUArchOptions()
                            "iterations (default 50)");
     specific.add_options()("static-legaliser", po::value<std::string>(),
                            "--placer static: logic legaliser, 'strict' (default) or 'window'");
+    specific.add_options()("static-window-macros-first", po::value<std::string>(),
+                           "--placer static, window legaliser: 1 places every macro before the single cells; 0 "
+                           "(default) only the macros spanning tiles");
     specific.add_options()("static-refine", po::value<std::string>(),
                            "--placer static: after legalisation 'sa' (default), 'dp', 'dp+sa', 'sa+dp' or 'none'");
     specific.add_options()("static-dp-passes", po::value<std::string>(),
@@ -1438,6 +1441,8 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
             cfg.stall_iters = std::stoi(*v);
         if (auto v = opt("static-legaliser"))
             cfg.legaliser = *v;
+        if (auto v = opt("static-window-macros-first"))
+            cfg.window_small_macros_with_cells = (*v == "0");
         if (auto v = opt("static-refine"))
             cfg.refine = *v;
         if (auto v = opt("static-dp-passes"))

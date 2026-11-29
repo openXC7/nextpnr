@@ -88,6 +88,8 @@ struct PlacerStaticCfg
     // Legaliser for the logic groups: "strict" (randomised search with ripup, the original) or "window"
     // (deterministic nearest-site search in order of displacement cost; macros first, then cells in solver order).
     std::string legaliser = "strict";
+    // window legaliser: macros within one placer cell are ordered with the single cells (rather than all first)
+    bool window_small_macros_with_cells = true;
     // What follows legalisation: "sa" (placer1's annealer refinement, the original), "dp" (the windowed detailed
     // optimiser below), "dp+sa", "sa+dp" or "none".
     std::string refine = "sa";

@@ -1922,7 +1922,15 @@ class StaticPlacer
                 enqueue_legalise(ci); // not managed by the solver: leave it to the strict legaliser
                 continue;
             }
-            (ci->cluster != ClusterId() ? macro_roots : singles).push_back(ci);
+            // macros that span tiles (carry chains) go first; those in one placer cell (a LUT and its flip-flop,
+            // LUT pairs, MUXF trees, LUT RAM) are ordered with the single cells
+            bool multi = false;
+            if (ci->cluster != ClusterId()) {
+                multi = !cfg.window_small_macros_with_cells;
+                for (auto &kv : macros.at(ccells.at(ci->udata).macro_idx).cells)
+                    multi |= (kv.first.dx != 0 || kv.first.dy != 0);
+            }
+            (multi ? macro_roots : singles).push_back(ci);
         }
         // macros, largest first (stable in solver x so the order is reproducible)
         auto macro_size = [&](CellInfo *ci) { return int(macros.at(ccells.at(ci->udata).macro_idx).cells.size()); };
@@ -1953,14 +1961,14 @@ class StaticPlacer
         }
         for (auto &o : order) {
             CellInfo *ci = singles.at(std::get<2>(o));
-            if (place_nearest(ci, 400))
+            if (place_nearest(ci, ci->cluster != ClusterId() ? 1000 : 400))
                 single_ok++;
             else {
                 failed++;
                 enqueue_legalise(ci);
             }
         }
-        log_info("window legaliser: %d macros and %d cells placed, %d left to the strict legaliser\n", macro_ok,
+        log_info("window legaliser: %d multi-tile macros and %d cells/small macros placed, %d left to the strict legaliser\n", macro_ok,
                  single_ok, failed);
         if (!to_legalise.empty())
             legalise_placement_strict(true);
