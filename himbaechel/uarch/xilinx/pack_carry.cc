@@ -35,6 +35,24 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// Whether the sum of the position whose carry-out is this net is read: the XORCY beside the MUXCY that drives it
+// (same S, same carry-in) has loads on its O
+static bool sum_used_beside(NetInfo *carry)
+{
+    CellInfo *muxcy = carry->driver.cell;
+    if (muxcy == nullptr || muxcy->type != id_MUXCY)
+        return false;
+    NetInfo *s = muxcy->getPort(id_S), *ci = muxcy->getPort(id_CI);
+    if (s == nullptr)
+        return false;
+    for (auto &usr : s->users)
+        if (usr.cell->type == id_XORCY && usr.port == id_LI && usr.cell->getPort(id_CI) == ci) {
+            NetInfo *o = usr.cell->getPort(id_O);
+            return o != nullptr && !o->users.empty();
+        }
+    return false;
+}
+
 bool XC7Packer::has_illegal_fanout(NetInfo *carry)
 {
     // FIXME: sometimes we can feed out of the chain
@@ -59,6 +77,10 @@ bool XC7Packer::has_illegal_fanout(NetInfo *carry)
             else
                 xorcy = usr.cell;
         } else if (!carry_co_out) {
+            return true;
+        } else if (sum_used_beside(carry)) {
+            // carry_co_out: a fabric load leaves through the position's CO output mux, which the position's sum
+            // needs as well when anything reads it -- both cannot have it, so the chain is broken here as before
             return true;
         }
     }
