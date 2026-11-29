@@ -266,6 +266,12 @@ void XC7Packer::pack_carries()
     const bool s_keep = opt_on("carry-s-keep") ||
                         (opt_on("preplaced-share") && !ctx->args.options.count("carry-s-keep"));
     int s_kept = 0;
+    // -o carry-s-dup=off: an S LUT the carry position cannot take is fed through, never copied in, the way
+    // Vivado routes it (a route-through LUT): with a route imported from Vivado the S net then arrives where
+    // the route ends
+    const bool s_dup_allowed = !(ctx->args.options.count("carry-s-dup") &&
+                                 (ctx->args.options.at("carry-s-dup").as<std::string>() == "off" ||
+                                  ctx->args.options.at("carry-s-dup").as<std::string>() == "0"));
     const bool cyinit_const = opt_on("carry-cyinit-const") ||
                               (opt_on("preplaced-share") && !ctx->args.options.count("carry-cyinit-const"));
     int cyinit_consts = 0, ref_elsewhere = 0;
@@ -456,7 +462,7 @@ void XC7Packer::pack_carries()
                     s_nets = s_dup_nets;
                     unique_lut_inputs = shared_inputs;
                     ++moved;
-                } else if (duplicate_fits) {
+                } else if (duplicate_fits && s_dup_allowed) {
                     // Named after the carry and the S input it feeds (at most one
                     // duplicate each), not a counter over the design: a block
                     // instantiated many times from one mapped netlist then gets the
