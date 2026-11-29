@@ -712,8 +712,11 @@ struct Router2
             return true; // reserved for another net
         if (sink_wires.count(wire))
             return false;
+        // checkPipAvailForNet, not checkPipAvail: a pip this net has bound already (a pre-routed piece of it)
+        // is its way on, and checkPipAvail calls any bound pip unavailable -- which made the net's own exit
+        // from its site look unusable and reserved another output pin for it, one a neighbour needed
         for (auto p : ctx->getPipsDownhill(wire))
-            if (ctx->checkPipAvail(p)) {
+            if (ctx->checkPipAvailForNet(p, net)) {
                 if (!is_wire_unusable(ctx->getPipDstWire(p), net, sink_wires, iter_count + 1))
                     return false;
             }
@@ -741,7 +744,7 @@ struct Router2
                 ctx->getBelPinType(bp.bel, bp.pin) != PORT_IN)
                 return false;
         for (auto p : ctx->getPipsUphill(wire))
-            if (ctx->checkPipAvail(p)) {
+            if (ctx->checkPipAvailForNet(p, net)) {
                 if (!is_wire_undriveable(ctx->getPipSrcWire(p), net, iter_count + 1))
                     return false;
             }
