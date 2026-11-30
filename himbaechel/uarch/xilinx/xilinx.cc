@@ -816,7 +816,8 @@ void XilinxImpl::apply_loc_constraints(const pool<IdString> &only_types)
 // no prefix (X<x>Y<y>), so a first part with "_X<x>Y<y>" is a site; the bel
 // part may have dots of its own. Names are compared as strings: this interns
 // no id.
-std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name) const
+std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name,
+                                                bool absent_is_error) const
 {
     const size_t slash = name.find('/');
     const bool name_has_one_slash = slash != std::string::npos && name.find('/', slash + 1) == std::string::npos;
@@ -857,6 +858,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool device_has_no_such_site = site.tile < 0;
+    if (device_has_no_such_site && !absent_is_error)
+        return name;
     if (device_has_no_such_site)
         log_error("cell '%s' has BEL '%s', but this device has no site '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str());
@@ -872,6 +875,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool site_has_no_such_bel = bel == BelId();
+    if (site_has_no_such_bel && !absent_is_error)
+        return name;
     if (site_has_no_such_bel)
         log_error("cell '%s' has BEL '%s', but site '%s' has no bel '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str(), bel_part.c_str());
@@ -951,7 +956,9 @@ void XilinxImpl::apply_preplaced(bool verbose)
     }
     // -o preplaced-share=1: cells the file does not name may be placed beside those it does (a placement taken
     // from another tool, with no routes to protect)
-    const bool share_tiles = args.options.count("preplaced-share") != 0;
+    const bool share_tiles = args.options.count("preplaced-share") &&
+                             args.options.at("preplaced-share").as<std::string>() != "0" &&
+                             args.options.at("preplaced-share").as<std::string>() != "off";
     if (share_tiles)
         ctx->settings[ctx->id("placer/dropBadConstraints")] = Property(1);
     dict<std::string, BelId> by_site_name;
@@ -974,7 +981,8 @@ void XilinxImpl::apply_preplaced(bool verbose)
         // A routed JSON names a site's bel "<site>/<bel>" (NEXTPNR_BEL, which
         // routing_dump.py copies): it is a BEL attribute like any other, resolved
         // and checked after placement.
-        std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel);
+        // (with preplaced-share a site or bel this device lacks is not an error: it is looked up below, then skipped)
+        std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel, !share_tiles);
         // With preplaced-share, a name no bel has (another tool's placement may name sites this chipdb does not
         // resolve by coordinates) is looked up among every site bel by "<site>/<bel>", and skipped if not found
         if (share_tiles && ctx->getBelByNameStr(bel_name) == BelId()) {
