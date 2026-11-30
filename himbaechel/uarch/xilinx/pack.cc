@@ -617,13 +617,16 @@ void XilinxPacker::pair_luts()
         eligible.insert(ci->name);
     for (auto a : luts) {
         lut_inputs(a, ia);
+        // the distinct nets each candidate shares with a: a net on two pins of b is one shared net, as
+        // lut_inputs counts it once (counting user ports subtracted it twice and passed six nets as five)
         dict<IdString, int> seen;
         for (NetInfo *n : ia) {
             if (n->users.entries() > max_fanout || n->driver.cell == nullptr)
                 continue;
+            pool<IdString> counted;
             for (auto &u : n->users) {
                 CellInfo *b = u.cell;
-                if (b == a || !eligible.count(b->name) || b->name < a->name)
+                if (b == a || !eligible.count(b->name) || b->name < a->name || !counted.insert(b->name).second)
                     continue;
                 seen[b->name]++;
             }
