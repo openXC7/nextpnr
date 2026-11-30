@@ -387,6 +387,9 @@ void XC7Packer::pack_carries()
             // counts pins, and a net on two pins of one LUT is two pins.
             std::vector<NetInfo *> s_nets, s_dup_nets, di_nets;
             int s_inputs = 0, di_inputs = 0;
+            // the kept S LUT's connected pins: s_inputs counts its distinct nets on the moved and duplicated paths,
+            // but the slice model counts pins, and six pins leave no 5LUT whatever nets they carry
+            int s_pins = 0;
             // Check that S and DI are validy and unqiuely driven by LUTs
             CellInfo *s_lut = nullptr, *di_lut = nullptr;
             // A LUT that drives S and other loads is moved into the carry site when it
@@ -407,6 +410,7 @@ void XC7Packer::pack_carries()
                             unique_lut_inputs.insert(ix->name);
                             s_nets.push_back(ix);
                             s_inputs++;
+                            s_pins++;
                         }
                     }
                 } else if (s_driven_by_lut) {
@@ -481,6 +485,7 @@ void XC7Packer::pack_carries()
                 if (duplicate_fits && source_is_free) {
                     s_lut = s_dup_source;
                     s_inputs = int(s_dup_inputs.size());
+                    s_pins = int(s_dup_nets.size());
                     s_nets = s_dup_nets;
                     unique_lut_inputs = shared_inputs;
                     ++moved;
@@ -507,6 +512,7 @@ void XC7Packer::pack_carries()
                     c4->connectPort(ctx->idf("S[%d]", z), dup_out);
                     s_lut = dup;
                     s_inputs = int(s_dup_inputs.size());
+                    s_pins = int(s_dup_nets.size());
                     s_nets = s_dup_nets;
                     unique_lut_inputs = shared_inputs;
                     ++duplicated;
@@ -520,7 +526,7 @@ void XC7Packer::pack_carries()
             NetInfo *cyinit_z = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
             const bool di_can_bypass =
                     c4_di == nullptr || (di_bypass_allowed && (cyinit_z == nullptr || cyinit_z == c4_di));
-            if (lut_inp_count > 5 && s_keep && s_lut != nullptr && s_inputs <= 6 && di_can_bypass) {
+            if (lut_inp_count > 5 && s_keep && s_lut != nullptr && s_pins <= 6 && di_can_bypass) {
                 // keep the S LUT; the DI takes the bypass pin
                 di_lut = nullptr;
                 ++s_kept;
@@ -551,7 +557,7 @@ void XC7Packer::pack_carries()
                     s_side = s_nets;
                 else if (c4_s != nullptr)
                     s_side.push_back(c4_s);
-                const bool six_input_s = s_lut != nullptr && s_inputs >= 6;
+                const bool six_input_s = s_lut != nullptr && s_pins >= 6;
                 if (six_input_s || !pins_fit(s_side, di_nets))
                     di_lut = nullptr; // DI takes the bypass pin or a feed-through of its own
             }
@@ -579,15 +585,18 @@ void XC7Packer::pack_carries()
                 NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
                 const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
                 bool di_on_s_pin = false;
-                if (s_lut_is_real && s_inputs <= 5)
+                if (s_lut_is_real && s_pins <= 5)
                     for (NetInfo *sn : s_nets)
                         di_on_s_pin |= (sn == c4_di);
                 const bool di_is_s = c4_di == c4_s;
                 // A constant DI keeps its LUT only if a feed-through of it fits beside the kept S LUT: a six-input
                 // S LUT leaves no 5LUT, and a five-input one leaves room only when the constant is one of its
                 // nets.  Otherwise it takes the bypass pin, as carry-s-keep expected when it kept the S LUT.
-                auto const_di_fits_5lut = [&]() { return s_inputs < 6 && pins_fit(s_nets, {c4_di}); };
-                if (di_share && !di_is_constant && di_is_s && s_lut_is_real && s_inputs <= 5) {
+                auto const_di_fits_5lut = [&]() { return s_pins < 6 && pins_fit(s_nets, {c4_di}); };
+                // the repeat goes into the 5LUT, which has no I5 (A6): only an S LUT of five inputs or fewer, not a
+                // LUT6 that carry-s-keep kept, whose I5 and 64-bit INIT the copy could not take there
+                const bool s_fits_5lut = s_lut_is_real && s_pins <= 5 && s_lut->type != id_LUT6;
+                if (di_share && !di_is_constant && di_is_s && s_fits_5lut) {
                     // The 5LUT repeats the S function on the same pins
                     CellInfo *dup = ctx->createCell(ctx->idf("%s$DI%d_DUP", c4->name.c_str(ctx), z), s_lut->type);
                     NetInfo *dup_out = ctx->createNet(ctx->idf("%s$DI%d_DUP_O", c4->name.c_str(ctx), z));
