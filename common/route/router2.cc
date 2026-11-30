@@ -3020,7 +3020,8 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
     }
-    // The join rule (route_arc): off unless asked for, with router2/seedDelayWeight > 0 or NPNR_SEED_DELAY.  It is
+    // The join rule (route_arc): off unless asked for, with router2/seedDelayWeight > 0 or NPNR_SEED_DELAY (the
+    // xilinx uarch asks for it by default, see XilinxImpl::configureRouter2).  It is
     // worth some Fmax where the route converges (legend64, four seeds: 68.6 MHz mean without it, 71.0 with), but a
     // critical arc that may not join its net's tree takes wires of its own, and on a congested placement the route
     // can stop converging.  Read without ctx->setting(), which would make the IdString on every run: a new IdString
