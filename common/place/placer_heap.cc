@@ -539,47 +539,6 @@ class HeAPPlacer
     {
         size_t placed_cells = 0;
         std::vector<BelId> constrained;
-        // Initial constraints placer
-        for (auto &cell_entry : ctx->cells) {
-            CellInfo *cell = cell_entry.second.get();
-            if (cell->isPseudo())
-                continue;
-            auto loc = cell->attrs.find(ctx->id("BEL"));
-            if (loc != cell->attrs.end()) {
-                std::string loc_name = loc->second.as_string();
-                BelId bel = ctx->getBelByNameStr(loc_name);
-                if (bel == BelId()) {
-                    log_error("No Bel named \'%s\' located for "
-                              "this chip (processing BEL attribute on \'%s\')\n",
-                              loc_name.c_str(), cell->name.c_str(ctx));
-                }
-
-                if (!ctx->isValidBelForCellType(cell->type, bel)) {
-                    IdString bel_type = ctx->getBelType(bel);
-                    log_error("Bel \'%s\' of type \'%s\' does not match cell "
-                              "\'%s\' of type \'%s\'\n",
-                              loc_name.c_str(), bel_type.c_str(ctx), cell->name.c_str(ctx), cell->type.c_str(ctx));
-                }
-                auto bound_cell = ctx->getBoundBelCell(bel);
-                const bool packing_already_put_it_there = (bound_cell == cell);
-                if (packing_already_put_it_there) {
-                    // packing put it there already (a clock buffer on its
-                    // dedicated route, say); the constraint just agrees
-                    constrained.push_back(bel);
-                    placed_cells++;
-                    continue;
-                }
-                const bool bel_is_taken_by_another_cell = (bound_cell != nullptr);
-                if (bel_is_taken_by_another_cell) {
-                    log_error("Cell \'%s\' cannot be bound to bel \'%s\' since it is already bound to cell \'%s\'\n",
-                              cell->name.c_str(ctx), loc_name.c_str(), bound_cell->name.c_str(ctx));
-                }
-
-                ctx->bindBel(bel, cell, STRENGTH_USER);
-                constrained.push_back(bel);
-                placed_cells++;
-            }
-        }
         // placer/dropBadConstraints: the constraints are another tool's placement.  A cluster is
         // kept where it was asked to be only if it fits there whole; otherwise it is placed freely
         // as a unit.  So is a cell this architecture's rules do not accept where it was put.
@@ -594,7 +553,7 @@ class HeAPPlacer
             else if (key == "placer/preplacedWhy")
                 why_out = std::make_unique<std::ofstream>(setting.second.as_string(), std::ios::app);
         }
-        int dropped = 0, dropped_clusters = 0, evicted = 0, spared = 0;
+        int dropped = 0, dropped_clusters = 0, evicted = 0, spared = 0, refused_at_bind = 0;
         auto tile_contents = [&](BelId bel) {
             std::string r;
             if (bel == BelId())
@@ -618,6 +577,62 @@ class HeAPPlacer
                                                    : std::string("-"))
                      << "\t" << tile_contents(at) << "\n";
         };
+        // With placer/dropBadConstraints a constraint whose bel cannot take the cell (another cell holds it, or it
+        // is of another type) is refused and the cell placed freely, rather than stopping the run
+        auto refuse_at_bind = [&](CellInfo *cell, BelId bel, const std::string &reason) {
+            note_why(cell, reason, bel);
+            cell->attrs.erase(ctx->id("BEL"));
+            ++refused_at_bind;
+        };
+        // Initial constraints placer
+        for (auto &cell_entry : ctx->cells) {
+            CellInfo *cell = cell_entry.second.get();
+            if (cell->isPseudo())
+                continue;
+            auto loc = cell->attrs.find(ctx->id("BEL"));
+            if (loc != cell->attrs.end()) {
+                std::string loc_name = loc->second.as_string();
+                BelId bel = ctx->getBelByNameStr(loc_name);
+                if (bel == BelId()) {
+                    log_error("No Bel named \'%s\' located for "
+                              "this chip (processing BEL attribute on \'%s\')\n",
+                              loc_name.c_str(), cell->name.c_str(ctx));
+                }
+
+                if (!ctx->isValidBelForCellType(cell->type, bel)) {
+                    IdString bel_type = ctx->getBelType(bel);
+                    if (drop_bad) {
+                        refuse_at_bind(cell, bel, stringf("bel of type %s", bel_type.c_str(ctx)));
+                        continue;
+                    }
+                    log_error("Bel \'%s\' of type \'%s\' does not match cell "
+                              "\'%s\' of type \'%s\'\n",
+                              loc_name.c_str(), bel_type.c_str(ctx), cell->name.c_str(ctx), cell->type.c_str(ctx));
+                }
+                auto bound_cell = ctx->getBoundBelCell(bel);
+                const bool packing_already_put_it_there = (bound_cell == cell);
+                if (packing_already_put_it_there) {
+                    // packing put it there already (a clock buffer on its
+                    // dedicated route, say); the constraint just agrees
+                    constrained.push_back(bel);
+                    placed_cells++;
+                    continue;
+                }
+                const bool bel_is_taken_by_another_cell = (bound_cell != nullptr);
+                if (bel_is_taken_by_another_cell && drop_bad) {
+                    refuse_at_bind(cell, bel, stringf("bel asked for by %s too", bound_cell->name.c_str(ctx)));
+                    continue;
+                }
+                if (bel_is_taken_by_another_cell) {
+                    log_error("Cell \'%s\' cannot be bound to bel \'%s\' since it is already bound to cell \'%s\'\n",
+                              cell->name.c_str(ctx), loc_name.c_str(), bound_cell->name.c_str(ctx));
+                }
+
+                ctx->bindBel(bel, cell, STRENGTH_USER);
+                constrained.push_back(bel);
+                placed_cells++;
+            }
+        }
         std::string cluster_reason = "?";
         auto free_cluster = [&](ClusterId cl) {
             for (CellInfo *m : cluster2cells.at(cl))
@@ -648,51 +663,65 @@ class HeAPPlacer
                     why = "does not fit at the root's place";
                 }
                 std::string detail;
+                // A cell in a member's place may give way: a smaller pinned cluster (whole) or a free-standing
+                // pinned cell.  Every member is checked first, and only a cluster that fits whole evicts anything:
+                // otherwise a later member that cannot come would leave the earlier evictions placed freely for
+                // nothing.
+                auto smaller_cluster_there = [&](CellInfo *there) {
+                    return there != nullptr && there->cluster != ClusterId() && there->cluster != c2c.first &&
+                           there->belStrength == STRENGTH_USER &&
+                           cluster2cells.at(there->cluster).size() < c2c.second.size();
+                };
                 if (ok)
                     for (auto &pb : placement) {
                         CellInfo *there = ctx->getBoundBelCell(pb.second);
                         if (there == pb.first)
                             continue;
-                        // one free-standing cell in a member's place gives way, rather than the whole cluster
-                        // (a smaller cluster gives way whole)
-                        if (there != nullptr && there->cluster != ClusterId() && there->cluster != c2c.first &&
-                            there->belStrength == STRENGTH_USER &&
-                            cluster2cells.at(there->cluster).size() < c2c.second.size()) {
+                        const bool holder_can_go =
+                                there == nullptr || smaller_cluster_there(there) ||
+                                (there->cluster == ClusterId() && there->belStrength == STRENGTH_USER);
+                        const bool member_can_come = pb.first->bel == BelId() || pb.first->belStrength == STRENGTH_USER;
+                        if (holder_can_go && member_can_come)
+                            continue;
+                        ok = false;
+                        why = pb.first->bel != BelId() ? "member placed elsewhere" : "member's place taken";
+                        detail = stringf(" %s %s wants %s has %s", pb.first->type.c_str(ctx), ctx->nameOf(pb.first),
+                                         ctx->nameOfBel(pb.second),
+                                         pb.first->bel != BelId() ? ctx->nameOfBel(pb.first->bel) : "-");
+                        break;
+                    }
+                if (ok)
+                    for (auto &pb : placement) {
+                        CellInfo *there = ctx->getBoundBelCell(pb.second);
+                        if (there == pb.first)
+                            continue;
+                        if (smaller_cluster_there(there)) {
                             log_info("freed cluster: root %s %s, %d cells: in the way of a larger cluster\n",
                                      ctx->getClusterRootCell(there->cluster)->type.c_str(ctx),
                                      ctx->nameOf(ctx->getClusterRootCell(there->cluster)),
                                      int(cluster2cells.at(there->cluster).size()));
                             cluster_reason = stringf("cluster: in the way of larger cluster %s", c2c.first.c_str(ctx));
                             free_cluster(there->cluster);
-                            there = nullptr;
+                            there = ctx->getBoundBelCell(pb.second);
                         }
-                        const bool holder_can_go = there == nullptr || (there->cluster == ClusterId() &&
-                                                                        there->belStrength == STRENGTH_USER);
-                        const bool member_can_come = pb.first->bel == BelId() || pb.first->belStrength == STRENGTH_USER;
-                        if (holder_can_go && member_can_come) {
-                            if (there != nullptr) {
-                                note_why(there, stringf("gave way to cluster member %s of %s", pb.first->name.c_str(ctx),
-                                                   c2c.first.c_str(ctx)),
-                                    pb.second);
-                                ctx->unbindBel(pb.second);
-                                there->attrs.erase(ctx->id("BEL"));
-                                ++dropped;
-                                ++evicted;
-                            }
-                            if (pb.first->bel != BelId())
-                                ctx->unbindBel(pb.first->bel);
-                            ctx->bindBel(pb.second, pb.first, STRENGTH_USER);
-                            constrained.push_back(pb.second);
-                            continue;
+                        if (there != nullptr) {
+                            note_why(there, stringf("gave way to cluster member %s of %s", pb.first->name.c_str(ctx),
+                                               c2c.first.c_str(ctx)),
+                                pb.second);
+                            ctx->unbindBel(pb.second);
+                            there->attrs.erase(ctx->id("BEL"));
+                            ++dropped;
+                            ++evicted;
                         }
-                        {
-                            ok = false;
-                            why = pb.first->bel != BelId() ? "member placed elsewhere" : "member's place taken";
-                            detail = stringf(" %s %s wants %s has %s", pb.first->type.c_str(ctx), ctx->nameOf(pb.first),
-                                             ctx->nameOfBel(pb.second),
-                                             pb.first->bel != BelId() ? ctx->nameOfBel(pb.first->bel) : "-");
-                            break;
+                        if (pb.first->bel != BelId()) {
+                            // pinned elsewhere itself: it goes with its cluster, and its own pin is refused
+                            note_why(pb.first, stringf("moved to its cluster's place %s", ctx->nameOfBel(pb.second)),
+                                     pb.first->bel);
+                            pb.first->attrs.erase(ctx->id("BEL"));
+                            ctx->unbindBel(pb.first->bel);
                         }
+                        ctx->bindBel(pb.second, pb.first, STRENGTH_USER);
+                        constrained.push_back(pb.second);
                     }
                 if (!ok) {
                     log_info("freed cluster: root %s %s, %d cells: %s%s\n", root->type.c_str(ctx), ctx->nameOf(root),
@@ -725,10 +754,17 @@ class HeAPPlacer
                 if (member_already_has_a_bel)
                     continue;
                 const bool wanted_bel_is_taken = (ctx->getBoundBelCell(pb.second) != nullptr);
+                if (wanted_bel_is_taken && !drop_bad)
+                    log_error("cluster member '%s' of pinned '%s' needs bel '%s', which '%s' holds\n",
+                              pb.first->name.c_str(ctx), root->name.c_str(ctx), ctx->nameOfBel(pb.second),
+                              ctx->getBoundBelCell(pb.second)->name.c_str(ctx));
                 if (wanted_bel_is_taken) {
-                    // The pins are authoritative (a placement imported from
-                    // another tool, say, which packed differently): the
-                    // member leaves the cluster and is placed on its own.
+                    // With placer/dropBadConstraints the pins are authoritative
+                    // (a placement imported from another tool, which packed
+                    // differently): the member leaves the cluster and is placed
+                    // on its own.  Otherwise this stays an error, as a cluster
+                    // whose members must stay together (a DSP cascade) would
+                    // be broken.
                     log_warning("cluster member '%s' of pinned '%s' needs bel '%s', which '%s' holds; placing it "
                                 "freely\n",
                                 pb.first->name.c_str(ctx), root->name.c_str(ctx), ctx->nameOfBel(pb.second),
@@ -757,9 +793,13 @@ class HeAPPlacer
         for (BelId bel : constrained) {
             if (drop_bad) {
                 CellInfo *cell = ctx->getBoundBelCell(bel);
+                // set only by a logic tile's check: cleared first, so another tile's refusal does not show a stale one
+                placer_invalid_reason = nullptr;
                 if (cell == nullptr || ctx->isBelLocationValid(bel))
                     continue;
-                std::string vreason = std::string("slice rule: ") + (placer_invalid_reason ? placer_invalid_reason : "?");
+                std::string vreason = placer_invalid_reason
+                                              ? std::string("slice rule: ") + placer_invalid_reason
+                                              : stringf("tile rule (%s bel)", ctx->getBelType(bel).c_str(ctx));
                 std::string vcontents = tile_contents(bel);
                 if (getenv("NPNR_EXPLAIN_DROPS")) {
                     ctx->isBelLocationValid(bel, true);
@@ -849,6 +889,9 @@ class HeAPPlacer
             log_info("%d constrained cells (%d whole clusters among them) were not legal where they were asked to be "
                      "and are placed freely; %d of them gave way to a cluster member, %d to keep a cluster whole.\n", dropped,
                      dropped_clusters, evicted, spared);
+        if (refused_at_bind)
+            log_info("%d constraints named a bel of another type or one another cell had, and are placed freely.\n",
+                     refused_at_bind);
         log_info("Placed %d cells based on constraints.\n", int(placed_cells) - dropped);
         ctx->yield();
     }
