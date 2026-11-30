@@ -474,10 +474,12 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 NetInfo *co = carry4->carry.cout_sigs[i % 4];
                 bool co_uses_mux = false;
                 bool co_is_chain_output = (i % 4) == 3;
-                // the position's main FF takes CO through its own D mux (the CY input), no output mux needed
+                // the position's main FF takes CO through its own D mux (the CY input), no output mux needed;
+                // only its D: CO on the same FF's CE or SR still leaves through the output mux
                 CellInfo *ff_here = lts.cells[i << 4 | BEL_FF];
                 auto is_own_ff = [&](const PortRef &usr) {
-                    return ff_here != nullptr && usr.cell == ff_here && ff1 != nullptr && ff1->ff.d == co;
+                    return ff_here != nullptr && usr.cell == ff_here && usr.port == id_D && ff1 != nullptr &&
+                           ff1->ff.d == co;
                 };
                 if (co_is_chain_output) {
                     for (auto &usr : co->users)
