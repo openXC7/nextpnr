@@ -221,9 +221,15 @@ void XC7Packer::pack_carries()
                 group.xorcys.push_back(xorcy);
             } else if (mux_ci->users.entries() > 0 && carry_co_out &&
                        (group.xorcys.back() == nullptr || group.xorcys.back()->getPort(id_O) == nullptr ||
-                        group.xorcys.back()->getPort(id_O)->users.empty())) {
+                        group.xorcys.back()->getPort(id_O)->users.empty()) &&
+                       (int(group.muxcys.size()) % 4 == 0 ||
+                        std::any_of(mux_ci->users.begin(), mux_ci->users.end(), [](const PortRef &usr) {
+                            return !((usr.cell->type == id_MUXCY || usr.cell->type == id_XORCY) && usr.port == id_CI);
+                        }))) {
                 // the chain's carry-out leaves through the last position's CO pin: its output mux is free, the
-                // position's sum is unused (otherwise both would need it, and the feed-out stage stays)
+                // position's sum is unused (otherwise both would need it, and the feed-out stage stays).  Below
+                // position 3 the CO pin is kept only for a fabric load (o_has_fabric_load); a net read only by the
+                // carry-ins of other chains would be folded away there, so it keeps the feed-out stage.
             } else if (mux_ci->users.entries() > 0) {
                 // Users other than a MUXCY
                 // Feed out with a zero-driving LUT and a XORCY
