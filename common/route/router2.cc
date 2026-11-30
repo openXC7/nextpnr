@@ -2777,6 +2777,8 @@ struct Router2
         hist_cong_weight = cfg.hist_cong_weight;
         ThreadContext st;
         int iter = 1;
+        // The join rule's safeguard (see join_rule_patience): the lowest overuse so far and where it was reached.
+        int join_best_overuse = std::numeric_limits<int>::max(), join_best_iter = 0;
 
         std::unique_lock<Context> lock{*ctx};
 
@@ -2942,6 +2944,22 @@ struct Router2
                      (long long)stat_arcs.load(),
                      stat_arcs ? double(stat_explored.load()) / double(stat_arcs.load()) : 0.0,
                      (long long)stat_unbounded.load());
+            if (cfg.seed_delay_weight > 0 && cfg.join_rule_patience > 0) {
+                // A critical arc held to its join budget takes wires of its own, and on a congested placement
+                // that can keep the route from settling: overuse reaches a floor and climbs again.  When it
+                // has not set a new low for join_rule_patience iterations, the rest of routing goes without
+                // the rule, as router2 does by default.
+                const int overuse = total_wire_overuse + total_resource_overuse;
+                if (overuse < join_best_overuse) {
+                    join_best_overuse = overuse;
+                    join_best_iter = iter;
+                } else if (overuse > 0 && iter - join_best_iter >= cfg.join_rule_patience) {
+                    log_info("    overuse has not fallen below %d since iteration %d: the join rule is off from "
+                             "here on\n",
+                             join_best_overuse, join_best_iter);
+                    cfg.seed_delay_weight = 0;
+                }
+            }
             ++iter;
             if (curr_cong_weight < 1e9)
                 curr_cong_weight += cfg.curr_cong_mult;
@@ -3033,6 +3051,9 @@ Router2Cfg::Router2Cfg(Context *ctx)
     for (auto &s : ctx->settings)
         if (s.first.str(ctx) == "router2/seedDelayWeight")
             seed_delay_weight = s.second.is_string ? std::stof(s.second.as_string()) : float(s.second.as_int64());
+    // The join rule's safeguard: iterations without a new low in overuse after which the rule is dropped
+    // (0 keeps it to the end).  NPNR_JOIN_PATIENCE overrides.
+    join_rule_patience = getenv("NPNR_JOIN_PATIENCE") ? atoi(getenv("NPNR_JOIN_PATIENCE")) : 10;
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
     smooth_weight = ctx->setting<float>("router2/smoothWeight", 1.0f);

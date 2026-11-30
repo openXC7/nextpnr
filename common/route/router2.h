@@ -76,6 +76,9 @@ struct Router2Cfg
     // that wire, and where it may join its net at all (the join rule, see
     // route_arc).  Zero, the default, leaves existing wires free, as before.
     float seed_delay_weight = 0;
+    // With the join rule on, the number of router iterations without a new low in overuse after which the rest
+    // of routing goes without it; 0 keeps it on to the end.
+    int join_rule_patience = 10;
 
     // Bound on bounding-box growth for congested nets; 0 = unbounded (the
     // historical behaviour).
