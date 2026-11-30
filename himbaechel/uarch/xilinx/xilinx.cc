@@ -202,7 +202,7 @@ po::options_description XilinxImpl::getUArchOptions()
                            "that shortens their nets most (off by default)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
-                           "(default 1)");
+                           "(default 0.5)");
     specific.add_options()("macro-region", po::value<std::string>(),
                            "<prefix>:<buffer>[:<rows>][,...]: confine every cell whose name begins with <prefix> to the "
                            "clock region of the placed regional buffer (BUFHCE/BUFR/BUFIO) <buffer>, not only its clock "
@@ -1442,8 +1442,11 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
             cfg.stop_overlap = std::stof(*v);
         if (auto v = opt("static-stall-iters"))
             cfg.stall_iters = std::stoi(*v);
-        if (auto v = opt("static-legaliser"))
+        if (auto v = opt("static-legaliser")) {
+            if (*v != "strict" && *v != "window")
+                log_error("unknown static placer legaliser '%s' (strict or window)\n", v->c_str());
             cfg.legaliser = *v;
+        }
         if (auto v = opt("static-window-macros-first"))
             cfg.window_small_macros_with_cells = (*v == "0");
         if (auto v = opt("static-refine"))
