@@ -1334,17 +1334,29 @@ class StaticPlacer
         }
     }
 
-    Loc stage_loc(const CellInfo *ci, bool from_bels)
+    // Where a cell is for the stage figures; false for a cell that has no position yet.
+    bool stage_loc(const CellInfo *ci, bool from_bels, Loc &loc)
     {
         if (from_bels || ci->udata == -1) {
-            if (ci->bel == BelId()) // a zero-area cell of a macro: where its root is meant to go
-                return ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->udata != -1
-                               ? stage_loc(ctx->getClusterRootCell(ci->cluster), false)
-                               : Loc(0, 0, 0);
-            return ctx->getBelLocation(ci->bel);
+            if (ci->bel != BelId()) {
+                loc = ctx->getBelLocation(ci->bel);
+                return true;
+            }
+            // a zero-area cell of a macro: where its root is, or is meant to go
+            if (ci->cluster == ClusterId())
+                return false;
+            const CellInfo *root = ctx->getClusterRootCell(ci->cluster);
+            if (root->bel != BelId() && (from_bels || root->udata == -1)) {
+                loc = ctx->getBelLocation(root->bel);
+                return true;
+            }
+            if (root->udata == -1)
+                return false;
+            ci = root;
         }
         const auto &p = mcells.at(ci->udata).pos;
-        return get_bel_loc(Loc(int(p.x), int(p.y), 0));
+        loc = get_bel_loc(Loc(int(p.x), int(p.y), 0));
+        return true;
     }
 
     void log_stage(const char *stage, bool from_bels)
@@ -1359,10 +1371,14 @@ class StaticPlacer
             NetInfo *ni = nets.at(i).ni;
             if (ni->driver.cell == nullptr)
                 continue;
-            Loc d = stage_loc(ni->driver.cell, from_bels);
+            Loc d;
+            if (!stage_loc(ni->driver.cell, from_bels, d))
+                continue;
             int x0 = d.x, x1 = d.x, y0 = d.y, y1 = d.y;
             for (auto usr : ni->users.enumerate()) {
-                Loc u = stage_loc(usr.value.cell, from_bels);
+                Loc u;
+                if (!stage_loc(usr.value.cell, from_bels, u))
+                    continue;
                 x0 = std::min(x0, u.x);
                 x1 = std::max(x1, u.x);
                 y0 = std::min(y0, u.y);
