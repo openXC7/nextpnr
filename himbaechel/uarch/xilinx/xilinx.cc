@@ -1105,9 +1105,11 @@ void XilinxImpl::apply_preplaced(bool verbose)
 }
 
 // -o replicas=<file>: "<copy>\t<original>\t<load cell>\t<load port>" per line.  Each copy is made once
-// (type, parameters and inputs of the original, an output net of its own) and the load moves to it when it
-// still hangs on the original's output.  Run before packing, on the netlist's own names; a copy of a copy's
-// load (a replicated LUT feeding a replicated flip-flop) works whatever the order of the lines.
+// (type, parameters, attributes but the placement ones, region and inputs of the original, output nets of its
+// own) and the load moves to it when it still hangs on the original's output, on the copy's net for that
+// output.  Run before packing, on the netlist's own names; a copy of a copy (a replicated LUT feeding a
+// replicated flip-flop) works whatever the order of the lines.  A copy whose name a cell of the design
+// already has is not made, and no load moves to that cell.
 void XilinxImpl::apply_replicas()
 {
     const ArchArgs &args = ctx->args;
@@ -1124,59 +1126,85 @@ void XilinxImpl::apply_replicas()
         if (f.size() == 4)
             recs.push_back(f);
     }
-    auto output_of = [&](CellInfo *c) -> IdString {
-        for (auto &p : c->ports)
-            if (p.second.type == PORT_OUT && p.second.net != nullptr)
-                return p.first;
-        return IdString();
+    // a net of the copy's own for an output of the original, named after the copy and the port
+    auto output_net = [&](CellInfo *c, IdString port) {
+        NetInfo *n = c->getPort(port);
+        if (n != nullptr)
+            return n;
+        IdString name = ctx->idf("%s$%s", c->name.c_str(ctx), port.c_str(ctx));
+        for (int k = 1; ctx->nets.count(name) || ctx->net_aliases.count(name); k++)
+            name = ctx->idf("%s$%s$%d", c->name.c_str(ctx), port.c_str(ctx), k);
+        n = ctx->createNet(name);
+        c->connectPort(port, n);
+        return n;
     };
-    int made = 0, moved = 0, missing = 0, not_on_original = 0;
-    for (auto &r : recs) {
-        IdString copy = ctx->id(r[0]), orig = ctx->id(r[1]);
-        if (ctx->cells.count(copy) || !ctx->cells.count(orig))
-            continue;
-        CellInfo *o = ctx->cells.at(orig).get();
-        IdString op = output_of(o);
-        if (op == IdString())
-            continue;
-        CellInfo *c = ctx->createCell(copy, o->type);
-        c->params = o->params;
-        for (auto &a : o->attrs)
-            if (a.first != id_BEL)
-                c->attrs[a.first] = a.second;
-        for (auto &p : o->ports) {
-            if (p.second.type == PORT_OUT) {
-                c->addOutput(p.first);
-                if (p.first == op)
-                    c->connectPort(p.first, ctx->createNet(ctx->idf("%s$%s", r[0].c_str(), p.first.c_str(ctx))));
-            } else {
-                c->addInput(p.first);
-                if (p.second.net != nullptr)
-                    c->connectPort(p.first, p.second.net);
+    int made = 0, moved = 0, missing = 0, not_on_original = 0, name_taken = 0;
+    pool<IdString> created, clashing;
+    // a copy of a copy waits for its original: repeated while that makes another
+    for (bool progress = true; progress;) {
+        progress = false;
+        for (auto &r : recs) {
+            IdString copy = ctx->id(r[0]), orig = ctx->id(r[1]);
+            if (created.count(copy) || clashing.count(copy) || !ctx->cells.count(orig))
+                continue;
+            if (ctx->cells.count(copy)) {
+                clashing.insert(copy);
+                name_taken++;
+                log_warning("replicas: '%s' is a cell of the design already; no copy of '%s' is made under that "
+                            "name\n",
+                            r[0].c_str(), r[1].c_str());
+                continue;
             }
+            CellInfo *o = ctx->cells.at(orig).get();
+            bool drives_something = false;
+            for (auto &p : o->ports)
+                drives_something |= p.second.type == PORT_OUT && p.second.net != nullptr;
+            if (!drives_something)
+                continue;
+            CellInfo *c = ctx->createCell(copy, o->type);
+            c->params = o->params;
+            for (auto &a : o->attrs)
+                if (a.first != id_BEL && a.first != id_LOC)
+                    c->attrs[a.first] = a.second;
+            c->region = o->region;
+            for (auto &p : o->ports) {
+                if (p.second.type == PORT_OUT) {
+                    c->addOutput(p.first);
+                } else {
+                    c->addInput(p.first);
+                    if (p.second.net != nullptr)
+                        c->connectPort(p.first, p.second.net);
+                }
+            }
+            created.insert(copy);
+            made++;
+            progress = true;
         }
-        made++;
     }
     for (auto &r : recs) {
         IdString copy = ctx->id(r[0]), orig = ctx->id(r[1]), sink = ctx->id(r[2]), port = ctx->id(r[3]);
-        if (!ctx->cells.count(copy) || !ctx->cells.count(orig) || !ctx->cells.count(sink) ||
+        if (!created.count(copy) || !ctx->cells.count(orig) || !ctx->cells.count(sink) ||
             !ctx->cells.at(sink)->ports.count(port)) {
             missing++;
             continue;
         }
         CellInfo *o = ctx->cells.at(orig).get(), *c = ctx->cells.at(copy).get(), *s = ctx->cells.at(sink).get();
-        IdString op = output_of(o);
         NetInfo *was = s->getPort(port);
-        if (op == IdString() || was != o->getPort(op)) {
+        IdString op;
+        for (auto &p : o->ports)
+            if (p.second.type == PORT_OUT && was != nullptr && p.second.net == was)
+                op = p.first;
+        if (op == IdString()) {
             not_on_original++;
             continue;
         }
         s->disconnectPort(port);
-        s->connectPort(port, c->getPort(op));
+        s->connectPort(port, output_net(c, op));
         moved++;
     }
-    log_info("Replicas: %d copies made, %d loads moved to them, %d not found, %d no longer on the original.\n", made,
-             moved, missing, not_on_original);
+    log_info("Replicas: %d copies made, %d loads moved to them, %d not found, %d no longer on the original, %d "
+             "names already taken.\n",
+             made, moved, missing, not_on_original, name_taken);
 }
 
 // -o holdbufs=<file>: one line per port a hold-fix feedthrough buffer of the
@@ -1921,6 +1949,9 @@ void XilinxImpl::apply_prerouted_by_driver(const std::vector<std::string> &lines
     // order from that wire; empty if there is none
     auto walk_in = [&](NetInfo *ni, WireId sink, std::vector<PipId> &path) {
         path.clear();
+        NetInfo *sink_holder = ctx->getBoundWireNet(sink);
+        if (sink_holder != nullptr && sink_holder != ni)
+            return false; // another route holds the sink wire: left for the recovery below
         dict<WireId, PipId> went_by;
         std::queue<std::pair<WireId, int>> q;
         q.push({sink, 0});
@@ -2402,11 +2433,14 @@ void XilinxImpl::apply_prerouted_by_driver(const std::vector<std::string> &lines
     // hold).  A search from the sink back to the net's tree or source, through free wires and, at a cost,
     // those of the bound routes, finds the fewest wires to take back; the routes holding them give them up
     // with what lies beyond, and the router routes both.
-    pool<IdString> from_reference; // the routes that may give wires up: not a global clock's
+    pool<IdString> from_reference; // the routes that may give wires up: not a clock's
     for (auto &e : bound) {
         const CellInfo *drv = e.first->driver.cell;
-        const bool is_global_clock = drv != nullptr && drv->type.str(ctx).find("BUFG") != std::string::npos;
-        if (!is_global_clock)
+        // a clock buffer's (BUFGCTRL, BUFHCE, BUFR, BUFIO, BUFMRCE) or a clock generator's: dedicated clock
+        // routing, which route_clocks() lays and router2 is not meant to
+        const bool is_clock = drv != nullptr && (drv->type.str(ctx).rfind("BUF", 0) == 0 ||
+                                                 drv->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV));
+        if (!is_clock)
             from_reference.insert(e.first->name);
     }
     int arcs_closed = 0, arcs_opened = 0, wires_given_up = 0;
@@ -2487,6 +2521,11 @@ void XilinxImpl::apply_prerouted_by_driver(const std::vector<std::string> &lines
                 for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
                     WireId sink = ctx->getNetinfoSinkWire(ni, usr, i);
                     if (sink == WireId() || ni->wires.count(sink))
+                        continue;
+                    // the sink wire itself held by a route that cannot give it up: no way in
+                    NetInfo *sink_holder = ctx->getBoundWireNet(sink);
+                    if (sink_holder != nullptr && sink_holder != ni &&
+                        (!from_reference.count(sink_holder->name) || sink_holder->wires.at(sink).strength > strength))
                         continue;
                     // search uphill from the sink to the net's own tree or source, through free wires and those of
                     // the bound routes (8 more each), led towards the source; the router's question, less the
@@ -2623,8 +2662,15 @@ void XilinxImpl::apply_prerouted_by_driver(const std::vector<std::string> &lines
                     }
                     if (reached == WireId())
                         continue;
+                    // the wires on the way, the sink wire included
+                    std::vector<WireId> way;
+                    for (WireId c = reached;; c = ctx->getPipDstWire(best.at(c).second)) {
+                        way.push_back(c);
+                        if (c == sink)
+                            break;
+                    }
                     bool crosses_a_route = false;
-                    for (WireId c = reached; c != sink; c = ctx->getPipDstWire(best.at(c).second)) {
+                    for (WireId c : way) {
                         NetInfo *holder = ctx->getBoundWireNet(c);
                         crosses_a_route |= holder != nullptr && holder != ni;
                     }
@@ -2632,9 +2678,7 @@ void XilinxImpl::apply_prerouted_by_driver(const std::vector<std::string> &lines
                         continue;
                     arcs_closed++;
                     // the wires of other routes on the way
-                    for (WireId c = reached; c != sink;) {
-                        PipId p = best.at(c).second;
-                        WireId d = ctx->getPipDstWire(p);
+                    for (WireId c : way) {
                         NetInfo *holder = ctx->getBoundWireNet(c);
                         if (holder != nullptr && holder != ni) {
                             pool<WireId> beyond{c};
@@ -2663,7 +2707,6 @@ void XilinxImpl::apply_prerouted_by_driver(const std::vector<std::string> &lines
                                          usr.port.c_str(ctx), ctx->nameOf(ni));
                             pruned += prune(holder);
                         }
-                        c = d;
                     }
                     arcs_opened++;
                 }
