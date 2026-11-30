@@ -1204,6 +1204,11 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     // -o join-rule=on: router2's join rule (router2/seedDelayWeight 1.0, see router2.cc), unless the weight is set
     // explicitly (the setting or NPNR_SEED_DELAY).  Set on the configuration, not as a setting, so that a run
     // without the option makes no IdString for it.
+    if (ctx->args.options.count("join-rule")) {
+        const std::string v = ctx->args.options.at("join-rule").as<std::string>();
+        if (v != "on" && v != "1" && v != "off" && v != "0")
+            log_error("-o join-rule=%s: expected on or off\n", v.c_str());
+    }
     if (ctx->args.options.count("join-rule") && getenv("NPNR_SEED_DELAY") == nullptr) {
         const std::string v = ctx->args.options.at("join-rule").as<std::string>();
         bool explicit_weight = false;

@@ -1018,10 +1018,17 @@ struct Router2
             const float seed_weight = (cfg.seed_delay_weight > 0 && !const_mode && crit > 0.5f)
                                               ? cfg.seed_delay_weight * crit * crit
                                               : 0.0f;
+            // (set when delay_to gave up on a branch of more than 1000 pips, or a cycle: its sum is then partial)
+            bool delay_to_truncated = false;
             auto delay_to = [&](WireId wire) {
                 float d = 0;
                 WireId cursor = wire;
-                for (int guard = 0; guard < 1000 && cursor != src_wire; guard++) {
+                delay_to_truncated = false;
+                for (int guard = 0; cursor != src_wire; guard++) {
+                    if (guard >= 1000) {
+                        delay_to_truncated = true;
+                        break;
+                    }
                     auto fnd = nd.wires.find(cursor);
                     if (fnd == nd.wires.end() || fnd->second.first == PipId())
                         break;
@@ -1044,7 +1051,9 @@ struct Router2
             auto may_join = [&](WireId wire) {
                 if (!strict || wire == src_wire)
                     return true;
-                return delay_to(wire) + ctx->getDelayNS(ctx->estimateDelay(wire, dst_wire)) <= join_budget;
+                const float d = delay_to(wire);
+                // a branch too long to follow to the source is no place to join
+                return !delay_to_truncated && d + ctx->getDelayNS(ctx->estimateDelay(wire, dst_wire)) <= join_budget;
             };
             auto seed_queue_fwd = [&](WireId wire) {
                 if (!may_join(wire))
