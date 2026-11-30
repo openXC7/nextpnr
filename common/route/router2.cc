@@ -314,7 +314,11 @@ struct Router2
                 wire_to_idx[wire] = int(flat_wires.size());
             flat_wires.push_back(pwd);
         }
+    }
 
+    // The arcs a net already has routed: after setup_resources, since binding them takes a pip's resource.
+    void setup_prerouted()
+    {
         for (auto &net_pair : ctx->nets) {
             auto *net = net_pair.second.get();
             auto &nd = nets.at(net->udata);
@@ -2170,8 +2174,10 @@ struct Router2
     // --threads, else the hardware), overridable with --router2-partition-depth.
     int partition_depth()
     {
+        // 4^8 regions of at least 400 nets each is more than any device holds; deeper levels would be empty
+        // and only cost the loops over them
         if (ctx->settings.count(ctx->id("router2/partitionDepth")))
-            return std::max(1, ctx->setting<int>("router2/partitionDepth"));
+            return std::min(8, std::max(1, ctx->setting<int>("router2/partitionDepth")));
         int threads = ctx->settings.count(ctx->id("threads")) ? ctx->setting<int>("threads")
                                                               : int(std::thread::hardware_concurrency());
         if (threads >= 64)
@@ -2676,6 +2682,7 @@ struct Router2
         setup_nets();
         setup_wires();
         setup_resources(); // after the wires: it tags their resource index
+        setup_prerouted(); // after the resources: binding a pre-routed arc looks its pip's resource up
         find_all_reserved_wires();
         partition_nets();
         curr_cong_weight = cfg.init_curr_cong_weight;
