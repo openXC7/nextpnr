@@ -602,6 +602,42 @@ TEST_F(XilinxPackTest, preplaced_bel_in_site_form_is_resolved)
     EXPECT_EQ(xil->user_bels.count(pad->name), 1u);
 }
 
+// With preplaced-share (another tool's placement) a site this device lacks is skipped, not an error; a
+// value of 0 leaves sharing off.  (Sourcery on #265.)
+TEST_F(XilinxPackTest, preplaced_share_skips_a_site_the_device_lacks)
+{
+    const std::string path = ::testing::TempDir() + "xilinx_preplaced_share_test.txt";
+    {
+        std::ofstream out(path);
+        out << "ff\tSLICE_X999Y999/AFF\n";
+    }
+    CellInfo *ff = ctx->createCell(ctx->id("ff"), id_SLICE_FFX);
+    ctx->args.options.insert(std::make_pair("preplaced", po::variable_value(path, false)));
+    ctx->args.options.insert(std::make_pair("preplaced-share", po::variable_value(std::string("1"), false)));
+    xil->apply_preplaced(false);
+    std::remove(path.c_str());
+    EXPECT_EQ(ff->attrs.count(id_BEL), 0u);
+    EXPECT_EQ(xil->user_bels.count(ff->name), 0u);
+    bool drop_bad = false;
+    for (auto &setting : ctx->settings)
+        drop_bad |= setting.first.str(ctx) == "placer/dropBadConstraints";
+    EXPECT_TRUE(drop_bad);
+}
+
+TEST_F(XilinxPackTest, preplaced_share_0_is_off)
+{
+    const std::string path = ::testing::TempDir() + "xilinx_preplaced_share0_test.txt";
+    {
+        std::ofstream out(path);
+    }
+    ctx->args.options.insert(std::make_pair("preplaced", po::variable_value(path, false)));
+    ctx->args.options.insert(std::make_pair("preplaced-share", po::variable_value(std::string("0"), false)));
+    xil->apply_preplaced(false);
+    std::remove(path.c_str());
+    for (auto &setting : ctx->settings)
+        EXPECT_NE(setting.first.str(ctx), "placer/dropBadConstraints");
+}
+
 // A LUT6_2 with a BEL and neither output used is split into no cell at all,
 // which would take the BEL away unchecked: that is an error, as a BEL with
 // both outputs used is.
