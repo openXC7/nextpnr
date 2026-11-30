@@ -857,7 +857,11 @@ bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
     // has the same carry column, sixty-four z positions up; Vivado uses both.
     // Only for a placement given from outside (or -o carry-both-slices=1): on one trial the placer's own
     // result was worse with the choice (60.85 against 68.23 MHz), for reasons not yet found.
-    const bool both_slices = ctx->args.options.count("preplaced") || ctx->args.options.count("carry-both-slices");
+    const bool both_slices =
+            ctx->args.options.count("preplaced") ||
+            (ctx->args.options.count("carry-both-slices") &&
+             ctx->args.options.at("carry-both-slices").as<std::string>() != "0" &&
+             ctx->args.options.at("carry-both-slices").as<std::string>() != "off");
     const bool is_a_carry_chain = both_slices && root->type == id_CARRY4 && root->constr_abs_z;
     if (is_a_carry_chain) {
         Loc root_loc = ctx->getBelLocation(root_bel);

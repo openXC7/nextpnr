@@ -115,6 +115,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("carry-both-slices", po::value<std::string>(),
+                           "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
     specific.add_options()("preplaced-share", po::value<std::string>(),
                            "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
