@@ -103,6 +103,10 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("timing-opt", po::value<std::string>(),
                            "after placing, the timing-driven placement optimisation on the critical paths: R[,N] moves a "
                            "cell up to R tiles, N rounds (default 30); off unless given");
+    specific.add_options()("join-rule", po::value<std::string>(),
+                           "on/off: router2's join rule, a critical arc joins its net's tree only within a delay "
+                           "budget (default on; a route whose overuse stops falling drops it, see "
+                           "NPNR_JOIN_PATIENCE)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
@@ -1198,6 +1202,24 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    // router2's join rule (router2/seedDelayWeight 1.0, see router2.cc) is on unless -o join-rule=off, or the
+    // weight is set explicitly (the setting or NPNR_SEED_DELAY).  router2 drops it for the rest of a route whose
+    // overuse sets no new low for Router2Cfg::join_rule_patience iterations.  Set on the configuration, not as a
+    // setting, so that no IdString is made for it.
+    if (ctx->args.options.count("join-rule")) {
+        const std::string v = ctx->args.options.at("join-rule").as<std::string>();
+        if (v != "on" && v != "1" && v != "off" && v != "0")
+            log_error("-o join-rule=%s: expected on or off\n", v.c_str());
+    }
+    if (getenv("NPNR_SEED_DELAY") == nullptr) {
+        const std::string v =
+                ctx->args.options.count("join-rule") ? ctx->args.options.at("join-rule").as<std::string>() : "on";
+        bool explicit_weight = false;
+        for (auto &s : ctx->settings)
+            explicit_weight |= s.first.str(ctx) == "router2/seedDelayWeight";
+        if (!explicit_weight)
+            cfg.seed_delay_weight = (v == "off" || v == "0") ? 0.0f : 1.0f;
+    }
 }
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)

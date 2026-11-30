@@ -991,6 +991,7 @@ struct Router2
         float best_midpoint_cost = 0;
         int explored = 1;
 
+        bool join_rule_off = false;
         for (; mode < 2; mode++) {
             // Clear out the queues
             if (!t.fwd_queue.empty()) {
@@ -1007,14 +1008,65 @@ struct Router2
             ROUTE_LOG_DBG("src_wire = %s -> dst_wire = %s\n", ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire));
 
             // Add 'forward' direction startpoints to queue
+            // A wire the net already has is a free place to start from, however
+            // far along the net it is: every sink then joins the nearest branch,
+            // and a net with hundreds of loads becomes a chain (a cache address
+            // net reached its far block RAMs in 5 ns where a direct route takes
+            // under 1 ns).  For an arc that matters, starting from an existing
+            // wire costs the delay already spent reaching it, in proportion to
+            // the arc's criticality squared.
+            const float seed_weight = (cfg.seed_delay_weight > 0 && !const_mode && crit > 0.5f)
+                                              ? cfg.seed_delay_weight * crit * crit
+                                              : 0.0f;
+            // (set when delay_to gave up on a branch of more than 1000 pips, or a cycle: its sum is then partial)
+            bool delay_to_truncated = false;
+            auto delay_to = [&](WireId wire) {
+                float d = 0;
+                WireId cursor = wire;
+                delay_to_truncated = false;
+                for (int guard = 0; cursor != src_wire; guard++) {
+                    if (guard >= 1000) {
+                        delay_to_truncated = true;
+                        break;
+                    }
+                    auto fnd = nd.wires.find(cursor);
+                    if (fnd == nd.wires.end() || fnd->second.first == PipId())
+                        break;
+                    PipId pip = fnd->second.first;
+                    d += ctx->getDelayNS(ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(cursor).maxDelay());
+                    cursor = ctx->getPipSrcWire(pip);
+                }
+                return d;
+            };
+            // The charge alone does not hold: the backward search stops at the first wire the forward
+            // search has marked, and every start wire is marked.  So for such an arc a wire of the net
+            // is a place to join only if the delay to it plus the estimate from it to the sink stays
+            // within a budget over the direct estimate -- a quarter over for the most critical arcs,
+            // more for the rest.  If nothing is found that way the arc is routed again without the rule.
+            const bool strict = seed_weight > 0 && !join_rule_off;
+            const float join_budget =
+                    strict ? ctx->getDelayNS(ctx->estimateDelay(src_wire, dst_wire)) * (1.25f + 2.0f * (1.0f - crit * crit)) +
+                                     0.3f
+                           : 0.0f;
+            auto may_join = [&](WireId wire) {
+                if (!strict || wire == src_wire)
+                    return true;
+                const float d = delay_to(wire);
+                // a branch too long to follow to the source is no place to join
+                return !delay_to_truncated && d + ctx->getDelayNS(ctx->estimateDelay(wire, dst_wire)) <= join_budget;
+            };
             auto seed_queue_fwd = [&](WireId wire) {
+                if (!may_join(wire))
+                    return;
                 WireScore base_score;
                 base_score.delay = 0;
                 base_score.cost = 0;
+                if (seed_weight > 0 && wire != src_wire)
+                    base_score.delay = base_score.cost = seed_weight * delay_to(wire);
                 int wire_idx = widx(wire);
                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, dst_wire, false, crit_weight);
                 t.fwd_queue.push(QueuedWire(wire_idx, base_score));
-                set_visited_fwd(t, wire_idx, PipId(), 0.0);
+                set_visited_fwd(t, wire_idx, PipId(), base_score.delay);
             };
             auto &dst_data = flat_wires.at(dst_wire_idx);
             // Look for nearby existing routing
@@ -1024,6 +1076,9 @@ struct Router2
                     if (fnd == t.wire_by_loc.end())
                         continue;
                     for (WireId wire : fnd->second) {
+                        // (a wire left in the list that the net no longer has is no place to start)
+                        if (!nd.wires.count(wire))
+                            continue;
                         ROUTE_LOG_DBG("   seeding with %s\n", ctx->nameOfWire(wire));
                         seed_queue_fwd(wire);
                     }
@@ -1065,6 +1120,37 @@ struct Router2
                     log_warning("route_arc: net %s, %s -> %s: %d iterations (fwd %zu, bwd %zu, bb %d)\n", ctx->nameOf(net),
                                 ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire), iter, t.fwd_queue.size(),
                                 t.bwd_queue.size(), int(is_bb));
+                if (time_to_report_progress && iter == 5000000 && getenv("NPNR_ARC_DBG") != nullptr && !const_mode) {
+                    // diagnostic: what shares the source's tile, and where its wire may go
+                    Loc l = ctx->getBelLocation(net->driver.cell->bel);
+                    for (BelId b : ctx->getBelsByTile(l.x, l.y)) {
+                        CellInfo *o = ctx->getBoundBelCell(b);
+                        if (o == nullptr)
+                            continue;
+                        std::string ports;
+                        for (auto &pp : o->ports)
+                            if (pp.second.net != nullptr)
+                                ports += stringf(" %s=%s", pp.first.c_str(ctx), ctx->nameOf(pp.second.net));
+                        log_info("   src tile: %s %s %s%s\n", ctx->nameOfBel(b), o->type.c_str(ctx), ctx->nameOf(o),
+                                 ports.substr(0, 500).c_str());
+                    }
+                    std::vector<WireId> frontier{src_wire};
+                    for (int depth = 0; depth < 3; depth++) {
+                        std::vector<WireId> next_frontier;
+                        for (WireId w : frontier)
+                            for (PipId dh : ctx->getPipsDownhill(w)) {
+                                WireId nw = ctx->getPipDstWire(dh);
+                                auto &nwd = flat_wires.at(widx(nw));
+                                log_info("   %*spip %s -> %s: avail-for-net %d, reserved %d, bound-to-net-with-other-pip %d\n",
+                                         depth * 2, "", ctx->nameOfPip(dh), ctx->nameOfWire(nw),
+                                         int(ctx->checkPipAvailForNet(dh, net)), nwd.reserved_net,
+                                         int(nd.wires.count(nw) && nd.wires.at(nw).first != dh));
+                                if (ctx->checkPipAvailForNet(dh, net))
+                                    next_frontier.push_back(nw);
+                            }
+                        frontier = next_frontier;
+                    }
+                }
                 if (!t.fwd_queue.empty() && !const_mode) {
                     // Explore forwards
                     auto curr = t.fwd_queue.top();
@@ -1114,6 +1200,8 @@ struct Router2
                         // Don't allow the same wire to be bound to the same net with a different driving pip
                         auto fnd_wire = nd.wires.find(next);
                         if (fnd_wire != nd.wires.end() && fnd_wire->second.first != dh)
+                            continue;
+                        if (strict && fnd_wire != nd.wires.end() && !may_join(next))
                             continue;
                         // Don't allow the same resource to be bound to the same net with a different value
                         auto resource_key = ctx->getResourceKeyForPip(dh);
@@ -1192,6 +1280,8 @@ struct Router2
                         // Reserved for another net
                         if (nwd.reserved_net != -1 && nwd.reserved_net != net->udata)
                             continue;
+                        if (strict && nd.wires.count(next) && !may_join(next))
+                            continue;
                         // Don't allow the same resource to be bound to the same net with a different value
                         auto resource_key = ctx->getResourceKeyForPip(uh);
                         if (resource_key != GroupId()) {
@@ -1209,6 +1299,10 @@ struct Router2
             }
             if (midpoint_wire != -1)
                 break;
+            if (mode == 1 && !join_rule_off && cfg.seed_delay_weight > 0 && crit > 0.5f) {
+                join_rule_off = true;
+                mode = 0; // mode 1 again, without the rule
+            }
         }
         ArcRouteResult result = ARC_SUCCESS;
         if (midpoint_wire != -1) {
@@ -2689,6 +2783,8 @@ struct Router2
         hist_cong_weight = cfg.hist_cong_weight;
         ThreadContext st;
         int iter = 1;
+        // The join rule's safeguard (see join_rule_patience): the lowest overuse so far and where it was reached.
+        int join_best_overuse = std::numeric_limits<int>::max(), join_best_iter = 0;
 
         std::unique_lock<Context> lock{*ctx};
 
@@ -2826,6 +2922,22 @@ struct Router2
                      (long long)stat_arcs.load(),
                      stat_arcs ? double(stat_explored.load()) / double(stat_arcs.load()) : 0.0,
                      (long long)stat_unbounded.load());
+            if (cfg.seed_delay_weight > 0 && cfg.join_rule_patience > 0) {
+                // A critical arc held to its join budget takes wires of its own, and on a congested placement
+                // that can keep the route from settling: overuse reaches a floor and climbs again.  When it
+                // has not set a new low for join_rule_patience iterations, the rest of routing goes without
+                // the rule, as router2 does by default.
+                const int overuse = total_wire_overuse + total_resource_overuse;
+                if (overuse < join_best_overuse) {
+                    join_best_overuse = overuse;
+                    join_best_iter = iter;
+                } else if (overuse > 0 && iter - join_best_iter >= cfg.join_rule_patience) {
+                    log_info("    overuse has not fallen below %d since iteration %d: the join rule is off from "
+                             "here on\n",
+                             join_best_overuse, join_best_iter);
+                    cfg.seed_delay_weight = 0;
+                }
+            }
             ++iter;
             if (curr_cong_weight < 1e9)
                 curr_cong_weight += cfg.curr_cong_mult;
@@ -2908,6 +3020,19 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
     }
+    // The join rule (route_arc): off unless asked for, with router2/seedDelayWeight > 0 or NPNR_SEED_DELAY (the
+    // xilinx uarch asks for it by default, see XilinxImpl::configureRouter2).  It is
+    // worth some Fmax where the route converges (legend64, four seeds: 68.6 MHz mean without it, 71.0 with), but a
+    // critical arc that may not join its net's tree takes wires of its own, and on a congested placement the route
+    // can stop converging.  Read without ctx->setting(), which would make the IdString on every run: a new IdString
+    // renumbers every one made after it.
+    seed_delay_weight = getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 0.0f;
+    for (auto &s : ctx->settings)
+        if (s.first.str(ctx) == "router2/seedDelayWeight")
+            seed_delay_weight = s.second.is_string ? std::stof(s.second.as_string()) : float(s.second.as_int64());
+    // The join rule's safeguard: iterations without a new low in overuse after which the rule is dropped
+    // (0 keeps it to the end).  NPNR_JOIN_PATIENCE overrides.
+    join_rule_patience = getenv("NPNR_JOIN_PATIENCE") ? atoi(getenv("NPNR_JOIN_PATIENCE")) : 10;
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
     smooth_weight = ctx->setting<float>("router2/smoothWeight", 1.0f);
