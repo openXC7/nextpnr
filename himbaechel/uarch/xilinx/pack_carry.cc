@@ -287,7 +287,8 @@ void XC7Packer::pack_carries()
         return ctx->args.options.count(name) && ctx->args.options.at(name).as<std::string>() != "0" &&
                ctx->args.options.at(name).as<std::string>() != "off";
     };
-    const bool di_share = opt_on("carry-di-share") || opt_on("preplaced-share");
+    const bool di_share = opt_on("carry-di-share") ||
+                          (opt_on("preplaced-share") && !ctx->args.options.count("carry-di-share"));
     // -o carry-s-keep (on with preplaced-share): a LUT driving S keeps its place in the carry position even with
     // six inputs, the DI then taking the bypass pin (a constant too), as Vivado packs it; without it such an S
     // LUT is replaced by a feed-through whenever the DI needs the 5LUT.
