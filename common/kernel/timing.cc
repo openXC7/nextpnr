@@ -201,8 +201,10 @@ bool TimingAnalyser::get_arrival_slack(CellPortKey port, delay_t &arrival, delay
     bool timed = false;
     for (auto &pdp : pd.domain_pairs) {
         const PerDomainPair &dp = domain_pairs.at(pdp.first);
-        // within one clock domain only: these are the paths the Fmax of a clock is reported for
-        if (dp.key.launch == async_clock_id || dp.key.launch != dp.key.capture)
+        // within one clock only, either edge to either edge: these are the paths the Fmax of a clock is reported
+        // for, and dp.period is their budget (half a period between opposite edges)
+        if (dp.key.launch == async_clock_id ||
+            domains.at(dp.key.launch).key.clock != domains.at(dp.key.capture).key.clock)
             continue;
         if (pdp.second.setup_slack == std::numeric_limits<delay_t>::max() || !pd.arrival.count(dp.key.launch))
             continue;
