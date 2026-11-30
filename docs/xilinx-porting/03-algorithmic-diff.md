@@ -118,8 +118,16 @@ weight undoes the congestion spread there (the demos gate's
   area balancing (`StaticPlacer` `:242`; `placer_static()` `:1712`).
 - Legalisation: two-phase greedy (DSP/BRAM first, then logic) using `cell_groups` +
   `bel_area/cell_area` StaticRect metrics.
-- Always finishes with `placer1_refine`.
+- Finishes with `placer1_refine` (by default; see below).
 - `PlacerStaticCfg` ctor `:1718-1724` reads almost nothing; the arch fills it in.
+- **This tree** adds, each behind an option so the default placement is unchanged:
+  `-o static-legaliser=window` (deterministic nearest-site legalisation of the
+  logic, leftovers to the strict legaliser; default `strict`),
+  `-o static-refine=sa|dp|dp+sa|sa+dp|none` (`dp` a global-swap detailed
+  optimiser; default `sa`, i.e. `placer1_refine`), `-o static-stop-overlap` /
+  `-o static-stall-iters` for when the global stage stops; and, in every
+  run, stage figures in the log (HPWL, mean timed-connection length,
+  legaliser displacement).
 
 ### 1.4 Supporting pieces (upstream-only, absent in fork)
 
