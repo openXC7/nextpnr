@@ -2674,9 +2674,12 @@ struct Router2
         }
     }
 
+    Router2Overflow *probe = nullptr;
+    int probe_iters = 0;
+
     void operator()()
     {
-        log_info("Running router2...\n");
+        log_info(probe ? "Running router2 as a probe of the placement...\n" : "Running router2...\n");
         log_info("Setting up routing resources...\n");
         auto rstart = std::chrono::high_resolution_clock::now();
         setup_nets();
@@ -2758,6 +2761,29 @@ struct Router2
             update_route_delays();
             route_queue.clear();
             update_congestion();
+
+            // A probe stops after its iterations, or as soon as nothing is overused, before the legal routing
+            // below would be bound: it binds nothing.
+            if (probe != nullptr && (iter >= probe_iters || (overused_wires == 0 && overused_resources == 0))) {
+                dict<WireId, int> index;
+                for (size_t i = 0; i < nets.size(); i++) {
+                    if (nets_by_udata.at(i) == nullptr)
+                        continue;
+                    for (auto &w : nets.at(i).wires) {
+                        auto &wd = wire_data(w.first);
+                        if (wd.curr_cong <= 1)
+                            continue;
+                        auto fnd = index.find(w.first);
+                        if (fnd == index.end()) {
+                            fnd = index.emplace(w.first, int(probe->wires.size())).first;
+                            probe->wires.push_back({w.first, wd.x, wd.y, {}});
+                        }
+                        probe->wires.at(fnd->second).nets.push_back(nets_by_udata.at(i));
+                    }
+                }
+                log_info("    probe: %d wires overused after %d iterations\n", int(probe->wires.size()), iter);
+                return;
+            }
 
             if (!cfg.heatmap.empty()) {
                 {
@@ -2866,6 +2892,15 @@ struct Router2
     }
 };
 } // namespace
+
+void router2_probe(Context *ctx, const Router2Cfg &cfg, int iters, Router2Overflow &overflow)
+{
+    Router2 rt(ctx, cfg);
+    rt.ctx = ctx;
+    rt.probe = &overflow;
+    rt.probe_iters = iters;
+    rt();
+}
 
 void router2(Context *ctx, const Router2Cfg &cfg)
 {

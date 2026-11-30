@@ -91,4 +91,19 @@ struct Router2Cfg
 
 void router2(Context *ctx, const Router2Cfg &cfg);
 
+// The wires still used by more than one net after a few iterations of the router, with those
+// nets: where the placement asks more of the routing than is there.  Nothing is bound and the
+// design is left as it was; the router proper starts again from nothing afterwards.
+struct Router2Overflow
+{
+    struct Wire
+    {
+        WireId wire;
+        int x, y;
+        std::vector<NetInfo *> nets;
+    };
+    std::vector<Wire> wires;
+};
+void router2_probe(Context *ctx, const Router2Cfg &cfg, int iters, Router2Overflow &overflow);
+
 NEXTPNR_NAMESPACE_END

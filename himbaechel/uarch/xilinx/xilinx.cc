@@ -84,6 +84,17 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
+    specific.add_options()("physopt", po::value<std::string>()->implicit_value("1"),
+                           "after placing, re-map the LUTs of the critical paths with ABC for the arrival times the "
+                           "placement gives (physopt.cc); the value is the number of rounds (default 1)");
+    specific.add_options()("physopt-move", po::value<std::string>()->implicit_value(""),
+                           "after placing, move each cell of the critical paths to the free site where its slack is "
+                           "best (physopt_move.cc); the value is rounds[,radius in tiles] (default 40,5)");
+    specific.add_options()("route-probe", po::value<std::string>()->implicit_value(""),
+                           "<iterations>[,<rounds>]: route everything for a few iterations first and move LUTs out of the "
+                           "places still contested (default 8,1)");
+    specific.add_options()("physopt-margin", po::value<std::string>(),
+                           "ns: cells with slack within this of the worst are the critical ones (default 0.5 for physopt, 1 for physopt-move)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -1186,6 +1197,13 @@ void XilinxImpl::postPlace()
         log_info("timing-opt: radius %d tiles, %d rounds\n", cfg.radius, cfg.iterations);
         timing_opt(ctx, cfg);
     }
+    // Critical paths after placement: pull their cells together, re-map their logic for the arrival times that
+    // gives, and settle the new LUTs.
+    physopt_move();
+    if (ctx->args.options.count("physopt")) {
+        physopt_remap();
+        physopt_move();
+    }
     fixup_placement();
     ctx->assignArchInfo();
     check_user_bels();
@@ -1198,6 +1216,8 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    // an initial routing, and a placement change where it overflows (-o route-probe)
+    relieve_overflow(cfg);
 }
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
