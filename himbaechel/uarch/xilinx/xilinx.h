@@ -164,6 +164,8 @@ struct XilinxImpl : HimbaechelAPI
     // A tile is explained once: the final check of the placer asks every bel of it in turn
     mutable pool<int> explained_tiles;
     bool ff_o5_pass = false;                            // -o ff-o5-pass (on with preplaced-share)
+    // -o vivado-rules: slice rules relaxed where a Vivado placement that ran on the board breaks them
+    bool vivado_rules = false;
     mutable bool o5_pass_record = false;
     mutable std::vector<CellInfo *> o5_pass_wanted;
     void insert_ff_o5_passes();
@@ -238,8 +240,10 @@ struct XilinxImpl : HimbaechelAPI
     void prePlace() override;
     void preRoute() override;
     void apply_prerouted();
+    void apply_prerouted_by_driver(const std::vector<std::string> &lines);
     void apply_preplaced(bool verbose = true);
     void apply_holdbufs();
+    void apply_replicas();
     void close_routed_tiles();
     pool<int> frozen_tiles; // tiles holding -o preplaced cells: no other cell may go there
     void postPlace() override;

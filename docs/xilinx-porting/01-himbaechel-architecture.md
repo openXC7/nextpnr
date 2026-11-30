@@ -290,6 +290,18 @@ is a line-based, regex/`boost::split` parser supporting a narrow subset:
   behind the CX/BX bypass pins; the reports on one such wire are one target, fixed for the
   largest deficit among them. `-o holdbufs=<file>` re-creates a reference build's buffers
   before placement, one line per port a buffer feeds.
+- **Importing another tool's implementation** (all opt-in): with `-o preplaced` for the
+  placement, `-o prerouted=<file>` lines `@<name>\t;<pip>;1;...` are matched to a net by
+  driver (the net whose source reaches the route's root through site pips; routes only one
+  net can drive first, then by the sinks reached), with this model's own site routing at both
+  ends, LUT inputs moved to the physical pin the route reaches, and the wires of locked
+  routes given back to sinks they close off (`-o prerouted-verbose`, `-o prerouted-probe=<net>`
+  explain what was not taken). `-o replicas=<file>` re-creates, before packing, cells the
+  other tool replicated and moves their loads; `-o vivado-rules=1` lets a 64-deep LUT RAM
+  leave CX/BX to a flip-flop; `-o carry-s-dup=off` feeds an S LUT through instead of copying
+  it. Checked on Vivado's implementation of the Sonata photo frame (XC7A50T): 39,751 of
+  39,875 signal routes bound, 96.9% of Vivado's interconnect pips kept, and the bitstream
+  boots Linux on the board.
 - **Derived constraints**: `generate_constraints` (`pack_clocking.cc:384-535`) propagates
   `create_clock` periods through BUFGCTRL/IBUF/PLL/MMCM, computing VCO and output-clock
   frequencies for downstream timing analysis.

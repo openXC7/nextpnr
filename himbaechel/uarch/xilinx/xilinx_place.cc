@@ -454,11 +454,15 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (tile_is_memory && !small_memory) {
                 auto top_lut = get_tags(lts.cells[(3 << 4) | BEL_6LUT]);
                 if (top_lut) {
-                    if ((i == 2) && x_net != top_lut->lut.address_msb[0]) {
+                    // -o vivado-rules: WA7/WA8 take CX/BX only when the RAM is deeper than 64; a 64-deep RAM
+                    // (no WA7) leaves the pin to a flip-flop, as Vivado packs it
+                    const bool msb_unused_0 = vivado_rules && top_lut->lut.address_msb[0] == nullptr;
+                    const bool msb_unused_1 = vivado_rules && top_lut->lut.address_msb[1] == nullptr;
+                    if ((i == 2) && !msb_unused_0 && x_net != top_lut->lut.address_msb[0]) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM address MSB vs X use (C)", false);
                     }
-                    if ((i == 1) && x_net != top_lut->lut.address_msb[1]) {
+                    if ((i == 1) && !msb_unused_1 && x_net != top_lut->lut.address_msb[1]) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM address MSB vs X use (B)", false);
                     }

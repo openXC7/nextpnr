@@ -18,6 +18,8 @@
  */
 
 #include <algorithm>
+#include <climits>
+#include <functional>
 #include <boost/algorithm/string.hpp>
 #include <queue>
 #include <regex>
@@ -111,6 +113,12 @@ po::options_description XilinxImpl::getUArchOptions()
                            "1: carry chains may sit in a tile's second slice (on with preplaced)");
     specific.add_options()("carry-di-bypass", po::value<std::string>(),
                            "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
+    specific.add_options()("carry-s-dup", po::value<std::string>(),
+                           "off: an S LUT the carry position cannot take is fed through, never copied in (as Vivado "
+                           "routes it through a LUT)");
+    specific.add_options()("vivado-rules", po::value<std::string>(),
+                           "1: relax the slice rules a Vivado placement known to work breaks (a 64-deep LUT RAM "
+                           "leaves the CX/BX pins free; see xc7_logic_tile_valid)");
     specific.add_options()("ff-routethru", po::value<std::string>(),
                            "off: never feed a main flip-flop through an idle LUT beside a bypass-fed 5FF");
     specific.add_options()("lut-pair", po::value<std::string>(),
@@ -174,6 +182,14 @@ po::options_description XilinxImpl::getUArchOptions()
                            "before routing, give the nets named in this file the routes they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
                            "then routes only what is new -- a frozen routing, for adding to a routed design");
+    specific.add_options()("prerouted-verbose", po::value<std::string>()->implicit_value("1"),
+                           "with prerouted=: note each \"@\" route (matched by driver) that is not taken whole");
+    specific.add_options()("prerouted-probe", po::value<std::string>(),
+                           "with prerouted=: show the site and interconnect around the unrouted sinks of this net");
+    specific.add_options()("replicas", po::value<std::string>(),
+                           "before packing, copy the cells another tool replicated and move the loads it gave each "
+                           "copy: \"<copy>\\t<original>\\t<load cell>\\t<load port>\" per line (a Vivado "
+                           "phys_opt replica, so that -o preplaced / -o prerouted can place and route it)");
     specific.add_options()("holdbufs", po::value<std::string>(),
                            "before placing, re-create the reference build's hold-fix feedthrough buffers listed in "
                            "this file (scripts/routing_dump.py), so -o preplaced / -o prerouted replay them too");
@@ -348,6 +364,7 @@ void XilinxImpl::init(Context *ctx)
                    ctx->args.options.at(n).as<std::string>() != "off";
         };
         ff_o5_pass = opt("ff-o5-pass") || (opt("preplaced-share") && !ctx->args.options.count("ff-o5-pass"));
+        vivado_rules = opt("vivado-rules");
     }
     init_pr_window();
 }
@@ -1087,6 +1104,109 @@ void XilinxImpl::apply_preplaced(bool verbose)
                  pinned, missing, unknown, int(frozen_tiles.size()));
 }
 
+// -o replicas=<file>: "<copy>\t<original>\t<load cell>\t<load port>" per line.  Each copy is made once
+// (type, parameters, attributes but the placement ones, region and inputs of the original, output nets of its
+// own) and the load moves to it when it still hangs on the original's output, on the copy's net for that
+// output.  Run before packing, on the netlist's own names; a copy of a copy (a replicated LUT feeding a
+// replicated flip-flop) works whatever the order of the lines.  A copy whose name a cell of the design
+// already has is not made, and no load moves to that cell.
+void XilinxImpl::apply_replicas()
+{
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("replicas"))
+        return;
+    std::ifstream in(args.options.at("replicas").as<std::string>());
+    if (!in)
+        log_error("cannot read replicas file '%s'\n", args.options.at("replicas").as<std::string>().c_str());
+    std::vector<std::vector<std::string>> recs;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        boost::split(f, line, boost::is_any_of("\t"));
+        if (f.size() == 4)
+            recs.push_back(f);
+    }
+    // a net of the copy's own for an output of the original, named after the copy and the port
+    auto output_net = [&](CellInfo *c, IdString port) {
+        NetInfo *n = c->getPort(port);
+        if (n != nullptr)
+            return n;
+        IdString name = ctx->idf("%s$%s", c->name.c_str(ctx), port.c_str(ctx));
+        for (int k = 1; ctx->nets.count(name) || ctx->net_aliases.count(name); k++)
+            name = ctx->idf("%s$%s$%d", c->name.c_str(ctx), port.c_str(ctx), k);
+        n = ctx->createNet(name);
+        c->connectPort(port, n);
+        return n;
+    };
+    int made = 0, moved = 0, missing = 0, not_on_original = 0, name_taken = 0;
+    pool<IdString> created, clashing;
+    // a copy of a copy waits for its original: repeated while that makes another
+    for (bool progress = true; progress;) {
+        progress = false;
+        for (auto &r : recs) {
+            IdString copy = ctx->id(r[0]), orig = ctx->id(r[1]);
+            if (created.count(copy) || clashing.count(copy) || !ctx->cells.count(orig))
+                continue;
+            if (ctx->cells.count(copy)) {
+                clashing.insert(copy);
+                name_taken++;
+                log_warning("replicas: '%s' is a cell of the design already; no copy of '%s' is made under that "
+                            "name\n",
+                            r[0].c_str(), r[1].c_str());
+                continue;
+            }
+            CellInfo *o = ctx->cells.at(orig).get();
+            bool drives_something = false;
+            for (auto &p : o->ports)
+                drives_something |= p.second.type == PORT_OUT && p.second.net != nullptr;
+            if (!drives_something)
+                continue;
+            CellInfo *c = ctx->createCell(copy, o->type);
+            c->params = o->params;
+            for (auto &a : o->attrs)
+                if (a.first != id_BEL && a.first != id_LOC)
+                    c->attrs[a.first] = a.second;
+            c->region = o->region;
+            for (auto &p : o->ports) {
+                if (p.second.type == PORT_OUT) {
+                    c->addOutput(p.first);
+                } else {
+                    c->addInput(p.first);
+                    if (p.second.net != nullptr)
+                        c->connectPort(p.first, p.second.net);
+                }
+            }
+            created.insert(copy);
+            made++;
+            progress = true;
+        }
+    }
+    for (auto &r : recs) {
+        IdString copy = ctx->id(r[0]), orig = ctx->id(r[1]), sink = ctx->id(r[2]), port = ctx->id(r[3]);
+        if (!created.count(copy) || !ctx->cells.count(orig) || !ctx->cells.count(sink) ||
+            !ctx->cells.at(sink)->ports.count(port)) {
+            missing++;
+            continue;
+        }
+        CellInfo *o = ctx->cells.at(orig).get(), *c = ctx->cells.at(copy).get(), *s = ctx->cells.at(sink).get();
+        NetInfo *was = s->getPort(port);
+        IdString op;
+        for (auto &p : o->ports)
+            if (p.second.type == PORT_OUT && was != nullptr && p.second.net == was)
+                op = p.first;
+        if (op == IdString()) {
+            not_on_original++;
+            continue;
+        }
+        s->disconnectPort(port);
+        s->connectPort(port, output_net(c, op));
+        moved++;
+    }
+    log_info("Replicas: %d copies made, %d loads moved to them, %d not found, %d no longer on the original, %d "
+             "names already taken.\n",
+             made, moved, missing, not_on_original, name_taken);
+}
+
 // -o holdbufs=<file>: one line per port a hold-fix feedthrough buffer of the
 // reference build feeds, "<cell>\t<input net>\t<output net>\t<sink cell>\t<sink port>"
 // (scripts/routing_dump.py writes it).  Each buffer is re-created here, before
@@ -1599,12 +1719,19 @@ void XilinxImpl::apply_prerouted()
     if (!in)
         log_error("cannot read prerouted file '%s'\n", path.c_str());
     int bound_nets = 0, missing = 0, collided = 0, pruned = 0;
+    std::vector<std::string> driver_lines;
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
         const bool line_has_no_tab = (tab == std::string::npos);
         if (line_has_no_tab)
             continue;
+        // "@<name>": a route taken from another tool, matched to a net by its driver (below)
+        const bool route_is_matched_by_driver = line[0] == '@';
+        if (route_is_matched_by_driver) {
+            driver_lines.push_back(line);
+            continue;
+        }
         IdString net_id = ctx->id(line.substr(0, tab));
         auto it = ctx->nets.find(net_id);
         const bool this_design_has_no_such_net = (it == ctx->nets.end());
@@ -1753,6 +1880,855 @@ void XilinxImpl::apply_prerouted()
     log_info("Pre-routed: %d net(s) given their reference route (%d dangling wire(s) pruned), %d not in this design, "
              "%d collided and left to the router.\n",
              bound_nets, pruned, missing, collided);
+    const bool file_has_routes_matched_by_driver = !driver_lines.empty();
+    if (file_has_routes_matched_by_driver)
+        apply_prerouted_by_driver(driver_lines);
+}
+
+// -o prerouted lines "@<name>\t;<pip>;<strength>;;<pip>;..." hold a route from
+// another tool (Vivado's, through dcp2xml), the tile pips only.  The name is
+// that tool's and is not looked up: the route goes to the net whose source
+// wire reaches the route's root through site pips (output muxes, the site
+// pin), and when several nets of a site can, to the one with most sinks the
+// route reaches.  The site routing at both ends is this device model's own,
+// so it is found here: from the source to the root, and from each sink back
+// through input pins and LUT pin permutation to a wire of the route; a LUT
+// input the route brings to another physical pin than this model chose is
+// moved to that pin first.  All of it is bound LOCKED; a pip that does not
+// resolve or whose wire is taken is left out with what lies beyond it, and the
+// router routes the sinks the route then misses (after the routes that close
+// one off entirely have given up the wires in the way).
+void XilinxImpl::apply_prerouted_by_driver(const std::vector<std::string> &lines)
+{
+    auto pip_flags = [&](PipId p) { return chip_pip_info(ctx->chip_info, p).flags; };
+    auto out_of_site = [&](PipId p) {
+        const auto f = pip_flags(p);
+        return f == PIP_SITE_INTERNAL || f == PIP_SITE_EXIT;
+    };
+    auto into_site = [&](PipId p) {
+        const auto f = pip_flags(p);
+        return f == PIP_SITE_INTERNAL || f == PIP_SITE_ENTRY || f == PIP_LUT_PERMUTATION;
+    };
+    const bool report_each = ctx->args.options.count("prerouted-verbose") != 0;
+    const PlaceStrength strength = STRENGTH_LOCKED;
+    // Downhill through site pips from a net's source: every wire a route of
+    // another tool can start from (the site pin's tile wire, or the source
+    // itself when it is one), with the pips that reach it.
+    auto walk_out = [&](NetInfo *ni, WireId src, dict<WireId, PipId> &came_by) {
+        std::vector<WireId> exits{src};
+        std::queue<std::pair<WireId, int>> q;
+        q.push({src, 0});
+        came_by[src] = PipId();
+        while (!q.empty()) {
+            auto [w, depth] = q.front();
+            q.pop();
+            const bool deep_enough = depth >= 8;
+            if (deep_enough)
+                continue;
+            for (PipId p : ctx->getPipsDownhill(w)) {
+                if (!out_of_site(p))
+                    continue;
+                WireId d = ctx->getPipDstWire(p);
+                if (came_by.count(d))
+                    continue;
+                NetInfo *bound = ctx->getBoundWireNet(d);
+                const bool wire_is_someone_elses = bound != nullptr && bound != ni;
+                if (wire_is_someone_elses || !ctx->checkPipAvailForNet(p, ni))
+                    continue;
+                came_by[d] = p;
+                const bool pip_leaves_the_site = pip_flags(p) == PIP_SITE_EXIT;
+                if (pip_leaves_the_site)
+                    exits.push_back(d);
+                else
+                    q.push({d, depth + 1});
+            }
+        }
+        return exits;
+    };
+    // Uphill through site pips from a sink to a wire of the net, the pips in
+    // order from that wire; empty if there is none
+    auto walk_in = [&](NetInfo *ni, WireId sink, std::vector<PipId> &path) {
+        path.clear();
+        NetInfo *sink_holder = ctx->getBoundWireNet(sink);
+        if (sink_holder != nullptr && sink_holder != ni)
+            return false; // another route holds the sink wire: left for the recovery below
+        dict<WireId, PipId> went_by;
+        std::queue<std::pair<WireId, int>> q;
+        q.push({sink, 0});
+        went_by[sink] = PipId();
+        while (!q.empty()) {
+            auto [w, depth] = q.front();
+            q.pop();
+            const bool deep_enough = depth >= 8;
+            if (deep_enough)
+                continue;
+            for (PipId p : ctx->getPipsUphill(w)) {
+                if (!into_site(p))
+                    continue;
+                WireId s = ctx->getPipSrcWire(p);
+                if (went_by.count(s))
+                    continue;
+                if (!ctx->checkPipAvailForNet(p, ni))
+                    continue;
+                went_by[s] = p;
+                NetInfo *bound = ctx->getBoundWireNet(s);
+                const bool reached_the_net = bound == ni;
+                if (reached_the_net) {
+                    for (WireId c = s; c != sink;) {
+                        PipId cp = went_by.at(c);
+                        // went_by[c] is the pip leaving c towards the sink
+                        path.push_back(cp);
+                        c = ctx->getPipDstWire(cp);
+                    }
+                    return true;
+                }
+                const bool wire_is_someone_elses = bound != nullptr;
+                const bool pip_entered_the_site = pip_flags(p) != PIP_SITE_INTERNAL;
+                if (!wire_is_someone_elses && !pip_entered_the_site)
+                    q.push({s, depth + 1});
+            }
+        }
+        return false;
+    };
+
+    // every net's possible route roots
+    dict<WireId, std::vector<NetInfo *>> nets_at_root;
+    for (auto &net : ctx->nets) {
+        NetInfo *ni = net.second.get();
+        const bool net_has_a_placed_driver = ni->driver.cell != nullptr && ni->driver.cell->bel != BelId();
+        if (!net_has_a_placed_driver || ni->constant_value != IdString())
+            continue;
+        WireId src = ctx->getNetinfoSourceWire(ni);
+        if (src == WireId())
+            continue;
+        dict<WireId, PipId> came_by;
+        for (WireId w : walk_out(ni, src, came_by))
+            nets_at_root[w].push_back(ni);
+    }
+
+    int lines_read = 0, no_net = 0, ambiguous = 0, taken_net = 0, no_source_path = 0, bound_nets = 0;
+    long pips_in = 0, pips_unknown = 0, pips_bound = 0, pips_taken = 0, pips_unreached = 0;
+    long arcs = 0, arcs_complete = 0;
+    int pruned = 0;
+    pool<IdString> claimed;
+    std::vector<std::pair<NetInfo *, std::string>> bound; // with the reference's name, for the notes
+    // 1a: each route read, with the nets that can drive one of its roots
+    struct RefRoute
+    {
+        std::string name;
+        dict<WireId, std::vector<PipId>> leaving; // the route as wire -> pips leaving it
+        pool<WireId> route_dsts, roots;
+        pool<int> leaf_tiles;
+        std::vector<NetInfo *> candidates;
+        long route_pips = 0;
+        NetInfo *chosen = nullptr;
+        bool failed = false;
+    };
+    std::vector<RefRoute> refs;
+    refs.reserve(lines.size());
+    for (const std::string &line : lines) {
+        lines_read++;
+        refs.emplace_back();
+        RefRoute &r = refs.back();
+        auto tab = line.find('\t');
+        r.name = line.substr(1, tab - 1);
+        std::vector<std::string> strs;
+        boost::split(strs, line.substr(tab + 1), boost::is_any_of(";"));
+        for (size_t i = 0; i + 2 < strs.size(); i += 3) {
+            const std::string &pip = strs[i + 1];
+            if (pip.empty())
+                continue;
+            pips_in++;
+            PipId p = ctx->getPipByNameStr(pip);
+            if (p == PipId()) {
+                pips_unknown++;
+                if (report_each)
+                    log_info("Pre-routed @%s: no pip '%s'\n", r.name.c_str(), pip.c_str());
+                continue;
+            }
+            r.route_pips++;
+            r.leaving[ctx->getPipSrcWire(p)].push_back(p);
+            r.route_dsts.insert(ctx->getPipDstWire(p));
+        }
+        // the roots: where the route starts, and where it starts again after a pip this model lacks (a site
+        // pin to the site's other output pin, which this model routes inside the site)
+        for (auto &l : r.leaving)
+            if (!r.route_dsts.count(l.first))
+                r.roots.insert(l.first);
+        for (WireId d : r.route_dsts)
+            if (!r.leaving.count(d))
+                r.leaf_tiles.insert(d.tile);
+        for (WireId root : r.roots) {
+            auto f = nets_at_root.find(root);
+            if (f == nets_at_root.end())
+                continue;
+            for (NetInfo *ni : f->second)
+                if (std::find(r.candidates.begin(), r.candidates.end(), ni) == r.candidates.end())
+                    r.candidates.push_back(ni);
+        }
+        if (r.candidates.empty()) {
+            no_net++;
+            r.failed = true;
+            if (report_each)
+                log_info("Pre-routed @%s: no net drives its root\n", r.name.c_str());
+        }
+    }
+    // 1b: each route to one net.  A route only one net can drive takes it first, which leaves fewer for the
+    // others (a site output pin carrying the 5LUT's or the 6LUT's net: the 6LUT's net has its own pin too,
+    // whose route is unambiguous); what is left is decided by which candidate's sinks the route reaches.
+    auto live_candidates = [&](const RefRoute &r) {
+        std::vector<NetInfo *> live;
+        for (NetInfo *c : r.candidates)
+            if (!claimed.count(c->name))
+                live.push_back(c);
+        return live;
+    };
+    auto take_unambiguous = [&]() {
+        for (bool progress = true; progress;) {
+            progress = false;
+            for (auto &r : refs) {
+                if (r.failed || r.chosen)
+                    continue;
+                auto live = live_candidates(r);
+                if (live.size() != 1)
+                    continue;
+                r.chosen = live.front();
+                claimed.insert(r.chosen->name);
+                progress = true;
+            }
+        }
+    };
+    take_unambiguous();
+    // the sinks of a net the route reaches: an entry wire of the sink's site on the route counts most, the route
+    // ending in the sink's tile less, each root the net can drive once
+    auto score_of = [&](const RefRoute &r, NetInfo *c) {
+        int score = 0;
+        for (auto &usr : c->users) {
+            for (int i = 0; i < ctx->getNetinfoSinkWireCount(c, usr); i++) {
+                WireId sink = ctx->getNetinfoSinkWire(c, usr, i);
+                bool hit = r.route_dsts.count(sink) != 0;
+                for (PipId up : ctx->getPipsUphill(sink)) {
+                    if (hit || !into_site(up))
+                        continue;
+                    WireId s1 = ctx->getPipSrcWire(up);
+                    hit = r.route_dsts.count(s1) != 0;
+                    // one level further in (a flip-flop's D behind its input mux)
+                    if (!hit && pip_flags(up) == PIP_SITE_INTERNAL)
+                        for (PipId up2 : ctx->getPipsUphill(s1))
+                            if (!hit && into_site(up2) && r.route_dsts.count(ctx->getPipSrcWire(up2)))
+                                hit = true;
+                }
+                score += hit ? 4 : r.leaf_tiles.count(sink.tile) ? 1 : -1;
+            }
+        }
+        dict<WireId, PipId> came_by;
+        for (WireId e : walk_out(c, ctx->getNetinfoSourceWire(c), came_by))
+            score += r.roots.count(e) ? 1 : 0;
+        return score;
+    };
+    for (auto &r : refs) {
+        if (r.failed || r.chosen)
+            continue;
+        auto live = live_candidates(r);
+        if (live.empty()) {
+            taken_net++;
+            r.failed = true;
+            if (report_each)
+                log_info("Pre-routed @%s: every net that can drive it has a route already\n", r.name.c_str());
+            continue;
+        }
+        int best = INT_MIN, best_count = 0;
+        NetInfo *pick = nullptr;
+        for (NetInfo *c : live) {
+            int score = score_of(r, c);
+            if (score > best) {
+                best = score;
+                best_count = 1;
+                pick = c;
+            } else if (score == best)
+                best_count++;
+        }
+        if (best_count > 1) {
+            ambiguous++;
+            r.failed = true;
+            if (report_each)
+                log_info("Pre-routed @%s: %zu nets drive its root, none reaches more of its sinks\n", r.name.c_str(),
+                         live.size());
+            continue;
+        }
+        r.chosen = pick;
+        claimed.insert(pick->name);
+        take_unambiguous();
+    }
+    // 1c: each net its route, from the net's source to the route's roots and out along the route
+    for (auto &r : refs) {
+        if (!r.chosen)
+            continue;
+        NetInfo *ni = r.chosen;
+        const std::string &ref_name = r.name;
+        const auto &leaving = r.leaving;
+        const auto &route_dsts = r.route_dsts;
+        const auto &roots = r.roots;
+        const long route_pips = r.route_pips;
+        (void)route_dsts;
+        // what route_clocks made goes
+        std::vector<std::pair<WireId, PipId>> previous;
+        for (auto &w : ni->wires)
+            previous.push_back(std::make_pair(w.first, w.second.pip));
+        std::stable_sort(previous.begin(), previous.end(),
+                         [&](const std::pair<WireId, PipId> &a, const std::pair<WireId, PipId> &b) {
+                             return a.second == PipId() && b.second != PipId();
+                         });
+        for (auto &w : previous)
+            ctx->unbindWire(w.first);
+        WireId src = ctx->getNetinfoSourceWire(ni);
+        dict<WireId, PipId> came_by;
+        std::vector<WireId> my_roots;
+        for (WireId e : walk_out(ni, src, came_by))
+            if (roots.count(e))
+                my_roots.push_back(e);
+        if (my_roots.empty()) {
+            no_source_path++;
+            for (auto &w : previous)
+                if (w.second == PipId())
+                    ctx->bindWire(w.first, ni, strength);
+                else if (ctx->getBoundWireNet(w.first) == nullptr && ctx->checkPipAvail(w.second))
+                    ctx->bindPip(w.second, ni, strength);
+            continue;
+        }
+        bound.push_back(std::make_pair(ni, ref_name));
+        ctx->bindWire(src, ni, strength);
+        for (WireId root : my_roots) {
+            std::vector<PipId> out_path;
+            for (WireId c = root; c != src;) {
+                PipId p = came_by.at(c);
+                out_path.push_back(p);
+                c = ctx->getPipSrcWire(p);
+            }
+            std::reverse(out_path.begin(), out_path.end());
+            for (PipId p : out_path)
+                if (!ni->wires.count(ctx->getPipDstWire(p)))
+                    ctx->bindPip(p, ni, strength);
+        }
+        // the route itself, from the roots outwards
+        long reached = 0;
+        std::vector<WireId> todo(my_roots.begin(), my_roots.end());
+        pool<WireId> seen(my_roots.begin(), my_roots.end());
+        while (!todo.empty()) {
+            WireId w = todo.back();
+            todo.pop_back();
+            auto f = leaving.find(w);
+            if (f == leaving.end())
+                continue;
+            for (PipId p : f->second) {
+                reached++;
+                WireId d = ctx->getPipDstWire(p);
+                if (seen.count(d))
+                    continue;
+                NetInfo *holder = ctx->getBoundWireNet(d);
+                const bool pip_cannot_be_ours = holder != nullptr || !ctx->checkPipAvailForNet(p, ni);
+                if (pip_cannot_be_ours) {
+                    pips_taken++;
+                    if (report_each)
+                        log_info("Pre-routed @%s: pip '%s' taken by '%s'\n", ref_name.c_str(), ctx->nameOfPip(p),
+                                 holder ? ctx->nameOf(holder) : "(unavailable)");
+                    continue;
+                }
+                ctx->bindPip(p, ni, strength);
+                pips_bound++;
+                seen.insert(d);
+                todo.push_back(d);
+            }
+        }
+        pips_unreached += route_pips - reached;
+    }
+
+    // 2: a LUT input arriving on another physical pin than this model gave it (Vivado puts any input on A6 of a
+    // single LUT, which this model's permutation pips do not allow) moves to that pin, as fixup_routing moves a
+    // permuted input after routing: the net to port Aj, X_ORIG_PORT_Aj naming the logical input
+    int luts_moved = 0, inputs_moved = 0, positions_refused = 0;
+    IdString pin_ids[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+    auto pin_tile_wire = [&](BelId lut_bel, int j) {
+        WireId sw = ctx->getBelPinWire(lut_bel, pin_ids[j]);
+        if (sw == WireId())
+            return WireId();
+        for (PipId up : ctx->getPipsUphill(sw)) {
+            if (pip_flags(up) != PIP_LUT_PERMUTATION)
+                continue;
+            int cfg = reinterpret_cast<const XlnxPipExtraDataPOD *>(chip_pip_info(ctx->chip_info, up).extra_data.get())
+                              ->pip_config;
+            const bool identity = ((cfg >> 4) & 0xF) == (cfg & 0xF);
+            if (identity)
+                return ctx->getPipSrcWire(up);
+        }
+        return WireId();
+    };
+    for (size_t ti = 0; ti < tile_status.size(); ti++) {
+        auto &ts = tile_status.at(ti);
+        if (!ts.lts)
+            continue;
+        for (int z = 0; z < 8; z++) {
+            CellInfo *lut6 = ts.lts->cells[z << 4 | BEL_6LUT];
+            CellInfo *lut5 = ts.lts->cells[z << 4 | BEL_5LUT];
+            if (lut5 == nullptr && lut6 == nullptr)
+                continue;
+            auto t6 = get_tags(lut6), t5 = get_tags(lut5);
+            const bool lut_is_memory =
+                    (t6 && (t6->lut.is_memory || t6->lut.is_srl)) || (t5 && (t5->lut.is_memory || t5->lut.is_srl));
+            if (lut_is_memory)
+                continue;
+            BelId bel = lut6 ? lut6->bel : lut5->bel;
+            NetInfo *cur[6];
+            WireId tw[6];
+            bool consistent = true;
+            for (int j = 0; j < 6; j++) {
+                NetInfo *n6 = lut6 ? lut6->getPort(pin_ids[j]) : nullptr;
+                NetInfo *n5 = lut5 ? lut5->getPort(pin_ids[j]) : nullptr;
+                consistent &= !(n6 && n5 && n6 != n5);
+                cur[j] = n6 ? n6 : n5;
+                tw[j] = pin_tile_wire(bel, j);
+            }
+            if (!consistent)
+                continue;
+            int want[6];
+            bool any_move = false, fits = true;
+            bool taken[6] = {};
+            for (int j = 0; j < 6; j++) {
+                want[j] = j;
+                const bool stays = cur[j] == nullptr || tw[j] == WireId() || ctx->getBoundWireNet(tw[j]) == cur[j] ||
+                                   !claimed.count(cur[j]->name);
+                if (stays)
+                    taken[j] = cur[j] != nullptr;
+                else
+                    want[j] = -1;
+            }
+            for (int j = 0; j < 6 && fits; j++) {
+                if (want[j] != -1)
+                    continue;
+                int to = -1;
+                for (int k = 0; k < 6 && to < 0; k++) {
+                    const bool pin6_must_stay_high = (k == 5) && lut5 != nullptr;
+                    if (!taken[k] && !pin6_must_stay_high && tw[k] != WireId() && ctx->getBoundWireNet(tw[k]) == cur[j])
+                        to = k;
+                }
+                if (to < 0) {
+                    // the route reaches none of the free pins: stays, if its own pin is still free
+                    if (taken[j])
+                        fits = false;
+                    to = j;
+                }
+                want[j] = to;
+                taken[to] = true;
+                any_move |= to != j;
+            }
+            if (!fits) {
+                positions_refused++;
+                continue;
+            }
+            if (!any_move)
+                continue;
+            for (CellInfo *lut : {lut6, lut5}) {
+                if (lut == nullptr)
+                    continue;
+                NetInfo *was[6];
+                std::string orig[6];
+                for (int j = 0; j < 6; j++) {
+                    was[j] = lut->getPort(pin_ids[j]);
+                    orig[j] = str_or_default(lut->attrs, ctx->idf("X_ORIG_PORT_%s", pin_ids[j].c_str(ctx)));
+                }
+                for (int j = 0; j < 6; j++)
+                    if (want[j] != j && was[j] != nullptr) {
+                        lut->disconnectPort(pin_ids[j]);
+                        lut->attrs.erase(ctx->idf("X_ORIG_PORT_%s", pin_ids[j].c_str(ctx)));
+                    }
+                for (int j = 0; j < 6; j++) {
+                    if (want[j] == j || was[j] == nullptr)
+                        continue;
+                    IdString to = pin_ids[want[j]];
+                    if (!lut->ports.count(to))
+                        lut->addInput(to);
+                    if (!lut->cell_bel_pins.count(to))
+                        lut->cell_bel_pins[to].push_back(to);
+                    lut->connectPort(to, was[j]);
+                    lut->attrs[ctx->idf("X_ORIG_PORT_%s", to.c_str(ctx))] = orig[j];
+                    inputs_moved++;
+                }
+                luts_moved++;
+            }
+        }
+    }
+
+    // only what leads from the source to a sink stays (a dangling branch fails the router's tree check)
+    auto prune = [&](NetInfo *ni) {
+        pool<WireId> keep;
+        WireId src = ctx->getNetinfoSourceWire(ni);
+        for (auto &usr : ni->users)
+            for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
+                std::vector<WireId> chain;
+                WireId cur = ctx->getNetinfoSinkWire(ni, usr, i);
+                bool reaches = false;
+                while (cur != WireId() && ni->wires.count(cur)) {
+                    if (keep.count(cur) || cur == src) {
+                        reaches = true;
+                        break;
+                    }
+                    chain.push_back(cur);
+                    PipId p = ni->wires.at(cur).pip;
+                    if (p == PipId())
+                        break;
+                    cur = ctx->getPipSrcWire(p);
+                }
+                if (reaches) {
+                    keep.insert(cur);
+                    for (WireId c : chain)
+                        keep.insert(c);
+                }
+            }
+        std::vector<WireId> drop;
+        for (auto &w : ni->wires)
+            if (!keep.count(w.first))
+                drop.push_back(w.first);
+        for (WireId w : drop) {
+            PipId p = ni->wires.at(w).pip;
+            if (p != PipId())
+                ctx->unbindPip(p);
+            else
+                ctx->unbindWire(w);
+        }
+        return int(drop.size());
+    };
+    // 3: each sink from the route through its site; then only what leads to a sink stays
+    for (auto &entry : bound) {
+        NetInfo *ni = entry.first;
+        const std::string &ref_name = entry.second;
+        for (auto &usr : ni->users) {
+            for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
+                arcs++;
+                WireId sink = ctx->getNetinfoSinkWire(ni, usr, i);
+                const bool sink_is_on_the_route = ni->wires.count(sink) != 0;
+                if (sink_is_on_the_route) {
+                    arcs_complete++;
+                    continue;
+                }
+                std::vector<PipId> path;
+                const bool site_path_found = walk_in(ni, sink, path);
+                if (!site_path_found) {
+                    if (report_each)
+                        log_info("Pre-routed @%s: sink %s.%s of '%s' not on the route\n", ref_name.c_str(),
+                                 ctx->nameOf(usr.cell), usr.port.c_str(ctx), ctx->nameOf(ni));
+                    continue;
+                }
+                for (PipId p : path)
+                    ctx->bindPip(p, ni, strength);
+                arcs_complete++;
+            }
+        }
+        pruned += prune(ni);
+        bound_nets++;
+    }
+    // 4: a sink the router could not reach at all: the locked routes may close every way to it where this
+    // model packs or places a slice differently from Vivado (a carry DI through the 5LUT that Vivado brings in
+    // on the bypass pin, so the flip-flop beside it needs the bypass pin's interconnect, which Vivado's routes
+    // fill; a cell this model refused at its Vivado bel, placed into a site whose output pins those routes
+    // hold).  A search from the sink back to the net's tree or source, through free wires and, at a cost,
+    // those of the bound routes, finds the fewest wires to take back; the routes holding them give them up
+    // with what lies beyond, and the router routes both.
+    pool<IdString> from_reference; // the routes that may give wires up: not a clock's
+    for (auto &e : bound) {
+        const CellInfo *drv = e.first->driver.cell;
+        // a clock buffer's (BUFGCTRL, BUFHCE, BUFR, BUFIO, BUFMRCE) or a clock generator's: dedicated clock
+        // routing, which route_clocks() lays and router2 is not meant to
+        const bool is_clock = drv != nullptr && (drv->type.str(ctx).rfind("BUF", 0) == 0 ||
+                                                 drv->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV));
+        if (!is_clock)
+            from_reference.insert(e.first->name);
+    }
+    int arcs_closed = 0, arcs_opened = 0, wires_given_up = 0;
+    // A sink with a single way in (a LUT RAM's DI1 through its slice's AI pin and the one FAN_ALT that feeds it)
+    // has those wires to itself: router2 reserves them so (reserve_sink_wires_for_arc), so another sink's way
+    // must not count on them.  Followed uphill from every unrouted sink while there is one free pip.
+    // Repeated until a pass takes nothing back: a way one sink takes can be the one another sink had.
+    for (int pass = 0; pass < 6; pass++) {
+        const int closed_before = arcs_closed;
+        dict<WireId, NetInfo *> only_way_in;
+        // as router2's is_wire_undriveable: a wire the net can be brought to (its driver's pin, or a free way up)
+        std::function<bool(WireId, NetInfo *, int)> drivable = [&](WireId w, NetInfo *ni, int depth) {
+            if (depth > 7)
+                return true;
+            NetInfo *b = ctx->getBoundWireNet(w);
+            if (b == ni)
+                return true;
+            if (b != nullptr)
+                return false;
+            auto taken = only_way_in.find(w);
+            if (taken != only_way_in.end() && taken->second != ni)
+                return false;
+            for (auto bp : ctx->getWireBelPins(w))
+                if (ni->driver.cell != nullptr && bp.bel == ni->driver.cell->bel && ctx->getBelPinType(bp.bel, bp.pin) != PORT_IN)
+                    return true;
+            for (PipId p : ctx->getPipsUphill(w))
+                if (!is_pip_unavail(p) && ctx->checkPipAvailForNet(p, ni) && drivable(ctx->getPipSrcWire(p), ni, depth + 1))
+                    return true;
+            return false;
+        };
+        // iterated, as router2 does: one sink's reserved way can leave another sink a single one
+        for (bool grew = true; grew;) {
+            grew = false;
+            const size_t before = only_way_in.size();
+            for (auto &net : ctx->nets) {
+                NetInfo *ni = net.second.get();
+                if (ni->driver.cell == nullptr)
+                    continue;
+                for (auto &usr : ni->users) {
+                    if (usr.cell == nullptr || usr.cell->bel == BelId())
+                        continue;
+                    for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
+                        WireId cur = ctx->getNetinfoSinkWire(ni, usr, i);
+                        for (int step = 0; step < 8 && cur != WireId() && !ni->wires.count(cur); step++) {
+                            WireId only;
+                            int ways = 0;
+                            for (PipId p : ctx->getPipsUphill(cur)) {
+                                if (is_pip_unavail(p))
+                                    continue;
+                                WireId u = ctx->getPipSrcWire(p);
+                                if (!drivable(u, ni, 0))
+                                    continue;
+                                ways++;
+                                only = u;
+                            }
+                            if (ways != 1 || ni->wires.count(only))
+                                break;
+                            if (!only_way_in.count(only))
+                                only_way_in[only] = ni;
+                            cur = only;
+                        }
+                    }
+                }
+            }
+            grew = only_way_in.size() != before;
+        }
+
+        for (auto &net : ctx->nets) {
+            NetInfo *ni = net.second.get();
+            if (ni->driver.cell == nullptr)
+                continue; // the constant nets too: a tied pin of a cell placed where Vivado had another net
+            WireId src = ctx->getNetinfoSourceWire(ni);
+            if (src == WireId())
+                continue;
+            for (auto &usr : ni->users) {
+                if (usr.cell == nullptr || usr.cell->bel == BelId())
+                    continue;
+                for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
+                    WireId sink = ctx->getNetinfoSinkWire(ni, usr, i);
+                    if (sink == WireId() || ni->wires.count(sink))
+                        continue;
+                    // the sink wire itself held by a route that cannot give it up: no way in
+                    NetInfo *sink_holder = ctx->getBoundWireNet(sink);
+                    if (sink_holder != nullptr && sink_holder != ni &&
+                        (!from_reference.count(sink_holder->name) || sink_holder->wires.at(sink).strength > strength))
+                        continue;
+                    // search uphill from the sink to the net's own tree or source, through free wires and those of
+                    // the bound routes (8 more each), led towards the source; the router's question, less the
+                    // congestion between the nets still to route
+                    int tx, ty, sx, sy;
+                    tile_xy(ctx->chip_info, src.tile, tx, ty);
+                    tile_xy(ctx->chip_info, sink.tile, sx, sy);
+                    if (ni->constant_value != IdString()) {
+                        tx = sx;
+                        ty = sy;
+                    }
+                    auto togo = [&](WireId w) {
+                        int wx, wy;
+                        tile_xy(ctx->chip_info, w.tile, wx, wy);
+                        return (std::abs(wx - tx) + std::abs(wy - ty)) / 2;
+                    };
+                    dict<WireId, std::pair<int, PipId>> best; // wire -> (cost, pip towards the sink)
+                    std::priority_queue<std::pair<int, WireId>, std::vector<std::pair<int, WireId>>,
+                                        std::greater<std::pair<int, WireId>>>
+                            pq;
+                    best[sink] = {0, PipId()};
+                    pq.push({togo(sink), sink});
+                    WireId reached;
+                    int visits = 0;
+                    const int max_visits = 300000;
+                    pool<WireId> done;
+                    while (!pq.empty() && visits < max_visits) {
+                        WireId w = pq.top().second;
+                        pq.pop();
+                        if (!done.insert(w).second)
+                            continue;
+                        visits++;
+                        const int cw = best.at(w).first;
+                        // a constant comes from the tie-off of any tile: out in the open (a free wire a few tiles
+                        // away) is as good as there
+                        int wx, wy;
+                        tile_xy(ctx->chip_info, w.tile, wx, wy);
+                        const bool constant_in_the_open = ni->constant_value != IdString() &&
+                                                          ctx->getBoundWireNet(w) == nullptr &&
+                                                          std::max(std::abs(wx - sx), std::abs(wy - sy)) >= 4;
+                        const bool on_own_tree = w == src || ctx->getBoundWireNet(w) == ni || constant_in_the_open;
+                        if (on_own_tree) {
+                            reached = w;
+                            break;
+                        }
+                        for (PipId p : ctx->getPipsUphill(w)) {
+                            if (is_pip_unavail(p))
+                                continue;
+                            WireId u = ctx->getPipSrcWire(p);
+                            if (done.count(u))
+                                continue;
+                            auto owi = only_way_in.find(u);
+                            if (owi != only_way_in.end() && owi->second != ni)
+                                continue;
+                            NetInfo *ub = ctx->getBoundWireNet(u);
+                            NetInfo *pb = ctx->getBoundPipNet(p);
+                            if (pb != nullptr && pb != ni && !from_reference.count(pb->name))
+                                continue;
+                            int step = 1;
+                            if (ub != nullptr && ub != ni) {
+                                if (!from_reference.count(ub->name) || ub->wires.at(u).strength > strength)
+                                    continue;
+                                step += 8;
+                            }
+                            const int cu = cw + step;
+                            auto f = best.find(u);
+                            if (f != best.end() && f->second.first <= cu)
+                                continue;
+                            best[u] = {cu, p};
+                            pq.push({cu + togo(u), u});
+                        }
+                    }
+                    const bool probe = ctx->args.options.count("prerouted-probe") &&
+                                       ctx->args.options.at("prerouted-probe").as<std::string>() == ni->name.str(ctx);
+                    if (probe) {
+                        log_info("Probe: sink %s.%s (%s) of '%s': %s, cost %d, %d wires searched\n", ctx->nameOf(usr.cell),
+                                 usr.port.c_str(ctx), ctx->nameOfWire(sink), ctx->nameOf(ni),
+                                 reached == WireId() ? "no way" : ctx->nameOfWire(reached),
+                                 reached == WireId() ? -1 : best.at(reached).first, visits);
+                        std::function<void(WireId, int)> show = [&](WireId w, int depth) {
+                            for (PipId p : ctx->getPipsUphill(w)) {
+                                WireId u = ctx->getPipSrcWire(p);
+                                NetInfo *ub = ctx->getBoundWireNet(u);
+                                NetInfo *pb = ctx->getBoundPipNet(p);
+                                log_info("%*s%s <- %s: pip %s%s, wire held by %s\n", 4 + 2 * depth, "", ctx->nameOfWire(w),
+                                         ctx->nameOfWire(u), is_pip_unavail(p) ? "unavailable" : "available",
+                                         pb ? (std::string(" bound to ") + ctx->nameOf(pb)).c_str() : "",
+                                         ub ? ctx->nameOf(ub) : "-");
+                                if (depth < 2 && ub == nullptr && !is_pip_unavail(p))
+                                    show(u, depth + 1);
+                            }
+                        };
+                        if (reached != WireId())
+                            for (WireId c = reached; c != sink;) {
+                                PipId p = best.at(c).second;
+                                log_info("    path %s -> %s: avail-for-net %d, dst held by %s\n", ctx->nameOfWire(c),
+                                         ctx->nameOfWire(ctx->getPipDstWire(p)), int(ctx->checkPipAvailForNet(p, ni)),
+                                         ctx->getBoundWireNet(ctx->getPipDstWire(p))
+                                                 ? ctx->nameOf(ctx->getBoundWireNet(ctx->getPipDstWire(p)))
+                                                 : "-");
+                                c = ctx->getPipDstWire(p);
+                            }
+                        NetInfo *sb = ctx->getBoundWireNet(sink);
+                        log_info("    the sink wire is held by %s\n", sb ? ctx->nameOf(sb) : "-");
+                        for (auto &port : usr.cell->ports)
+                            log_info("    port %s: %s\n", port.first.c_str(ctx),
+                                     port.second.net ? ctx->nameOf(port.second.net) : "-");
+                        show(sink, 0);
+                        std::function<void(WireId, int)> show_down = [&](WireId w, int depth) {
+                            for (PipId p : ctx->getPipsDownhill(w)) {
+                                WireId d = ctx->getPipDstWire(p);
+                                NetInfo *db = ctx->getBoundWireNet(d);
+                                NetInfo *pb = ctx->getBoundPipNet(p);
+                                log_info("%*s%s -> %s: pip %s%s, wire held by %s\n", 4 + 2 * depth, "", ctx->nameOfWire(w),
+                                         ctx->nameOfWire(d), is_pip_unavail(p) ? "unavailable" : "available",
+                                         pb ? (std::string(" bound to ") + ctx->nameOf(pb)).c_str() : "",
+                                         db ? ctx->nameOf(db) : "-");
+                                if (depth < 2 && !is_pip_unavail(p) && (db == nullptr || db == ni))
+                                    show_down(d, depth + 1);
+                            }
+                        };
+                        log_info("    from the source %s:\n", ctx->nameOfWire(src));
+                        show_down(src, 0);
+                    }
+                    if (reached == WireId() && report_each) {
+                        log_info("Pre-routed: no way found to sink %s.%s of '%s' (%d wires searched)\n",
+                                 ctx->nameOf(usr.cell), usr.port.c_str(ctx), ctx->nameOf(ni), visits);
+                        for (PipId p : ctx->getPipsUphill(sink)) {
+                            WireId u = ctx->getPipSrcWire(p);
+                            NetInfo *ub = ctx->getBoundWireNet(u);
+                            log_info("    uphill %s from %s: %s, wire held by %s\n", ctx->nameOfPip(p), ctx->nameOfWire(u),
+                                     is_pip_unavail(p) ? "unavailable" : "available", ub ? ctx->nameOf(ub) : "-");
+                        }
+                    }
+                    if (reached == WireId())
+                        continue;
+                    // the wires on the way, the sink wire included
+                    std::vector<WireId> way;
+                    for (WireId c = reached;; c = ctx->getPipDstWire(best.at(c).second)) {
+                        way.push_back(c);
+                        if (c == sink)
+                            break;
+                    }
+                    bool crosses_a_route = false;
+                    for (WireId c : way) {
+                        NetInfo *holder = ctx->getBoundWireNet(c);
+                        crosses_a_route |= holder != nullptr && holder != ni;
+                    }
+                    if (!crosses_a_route)
+                        continue;
+                    arcs_closed++;
+                    // the wires of other routes on the way
+                    for (WireId c : way) {
+                        NetInfo *holder = ctx->getBoundWireNet(c);
+                        if (holder != nullptr && holder != ni) {
+                            pool<WireId> beyond{c};
+                            for (bool grew = true; grew;) {
+                                grew = false;
+                                for (auto &hw : holder->wires) {
+                                    if (beyond.count(hw.first) || hw.second.pip == PipId())
+                                        continue;
+                                    if (beyond.count(ctx->getPipSrcWire(hw.second.pip))) {
+                                        beyond.insert(hw.first);
+                                        grew = true;
+                                    }
+                                }
+                            }
+                            for (WireId w : beyond) {
+                                PipId hp = holder->wires.at(w).pip;
+                                if (hp != PipId())
+                                    ctx->unbindPip(hp);
+                                else
+                                    ctx->unbindWire(w);
+                            }
+                            wires_given_up += beyond.size();
+                            if (report_each)
+                                log_info("Pre-routed: '%s' gives up %s (%zu wires) for sink %s.%s of '%s'\n",
+                                         ctx->nameOf(holder), ctx->nameOfWire(c), beyond.size(), ctx->nameOf(usr.cell),
+                                         usr.port.c_str(ctx), ctx->nameOf(ni));
+                            pruned += prune(holder);
+                        }
+                    }
+                    arcs_opened++;
+                }
+            }
+        }
+        if (arcs_closed == closed_before)
+            break;
+    }
+    log_info("Pre-routed by driver: %d connection(s) the bound routes closed off, %d opened by %d wire(s) given up.\n",
+             arcs_closed, arcs_opened, wires_given_up);
+    log_info("Pre-routed by driver: %d LUT input(s) of %d LUT(s) moved to the physical pin the route reaches, %d "
+             "LUT position(s) left as they were (pins clash).\n",
+             inputs_moved, luts_moved, positions_refused);
+    log_info("Pre-routed by driver: %d route(s) read, %d bound to a net, %d drive no net here, %d ambiguous, %d whose "
+             "nets have one already, %d with no site path from the net's source.\n",
+             lines_read, bound_nets, no_net, ambiguous, taken_net, no_source_path);
+    log_info("Pre-routed by driver: pips %ld read, %ld unknown here, %ld bound, %ld taken (left out with what lies "
+             "beyond), %ld beyond those or off the root; %d dangling wire(s) pruned.\n",
+             pips_in, pips_unknown, pips_bound, pips_taken, pips_unreached, pruned);
+    log_info("Pre-routed by driver: %ld of %ld connections of the bound nets complete on the reference route, the "
+             "router routes the rest.\n",
+             arcs_complete, arcs);
 }
 
 // The top-level port a clock net comes from, through clock buffers and IOB

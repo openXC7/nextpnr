@@ -1926,6 +1926,7 @@ void XilinxImpl::pack()
     const bool sweep_off = args.options.count("sweep") && args.options.at("sweep").as<std::string>() == "off";
     if (!sweep_off)
         sweep_unread_logic(ctx);
+    apply_replicas();
     resolve_user_bels();
     // router2's join rule (router2/seedDelayWeight): off by default, since on a congested placement of nextpnr's
     // own it can keep the route from converging; on with -o join-rule=on, and with an imported placement, where
