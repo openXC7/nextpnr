@@ -2762,7 +2762,9 @@ struct Router2
             route_queue.clear();
             update_congestion();
 
-            if (probe != nullptr && iter >= probe_iters) {
+            // A probe stops after its iterations, or as soon as nothing is overused, before the legal routing
+            // below would be bound: it binds nothing.
+            if (probe != nullptr && (iter >= probe_iters || (overused_wires == 0 && overused_resources == 0))) {
                 dict<WireId, int> index;
                 for (size_t i = 0; i < nets.size(); i++) {
                     if (nets_by_udata.at(i) == nullptr)

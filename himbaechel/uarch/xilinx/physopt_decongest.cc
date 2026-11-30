@@ -120,7 +120,7 @@ void XilinxImpl::relieve_overflow(const Router2Cfg &cfg)
         Router2Overflow ov;
         router2_probe(ctx, cfg, iters, ov);
         if (ov.wires.empty()) {
-            log_info("route-probe: round %d: no wire is contested after %d iterations\n", round, iters);
+            log_info("route-probe: round %d: no wire is contested within %d iterations\n", round, iters);
             break;
         }
         dict<std::pair<int, int>, int> hot;
