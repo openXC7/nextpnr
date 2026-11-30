@@ -16,7 +16,8 @@
  *    2. A window is a network of truth tables with inputs (nets from outside, each with the arrival time at the
  *       window's pins) and outputs (nets read outside, each with the time by which it is required).  ABC maps it
  *       again for those times (physopt_abc.cc), a LUT costing its own delay plus the window's average net.
- *    3. The new cover is taken only if it is the same function -- both are simulated on random inputs -- and its
+ *    3. The new cover is taken only if it is the same function -- ABC proves its cover equivalent to the window
+ *       (a SAT miter), and both are simulated here on random inputs, which checks the BLIF round trip -- and its
  *       worst slack, by the same delay model applied to both, is better by a useful amount.
  *    4. The old LUTs leave, the new ones are made as the packer would make them, and each takes the site, among
  *       those freed and the free ones around them, where its own slack by the predicted delays is best.
@@ -28,12 +29,15 @@
  */
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <queue>
 #include <random>
 #include <sstream>
-#include <unistd.h>
 
 #include "log.h"
 #include "nextpnr.h"
@@ -284,6 +288,27 @@ void write_blif(const std::string &path, const Network &net)
     f << ".end\n";
 }
 
+// A directory of this process's own for the files handed to ABC and back (mkdtemp: a fresh name, mode 0700),
+// removed with everything in it at the end of the pass.
+struct TempDir
+{
+    std::string path;
+    TempDir()
+    {
+        std::string pattern = (std::filesystem::temp_directory_path() / "nextpnr-physopt-XXXXXX").string();
+        std::vector<char> name(pattern.begin(), pattern.end());
+        name.push_back('\0');
+        if (mkdtemp(name.data()) == nullptr)
+            log_error("physopt: cannot make a temporary directory from '%s': %s\n", pattern.c_str(), strerror(errno));
+        path = name.data();
+    }
+    ~TempDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
 } // namespace
 
 void XilinxImpl::physopt_remap()
@@ -295,7 +320,8 @@ void XilinxImpl::physopt_remap()
     if (ctx->args.options.count("physopt-margin"))
         margin_ns = std::atof(ctx->args.options.at("physopt-margin").as<std::string>().c_str());
     const bool verbose = getenv("PHYSOPT_VERBOSE") != nullptr;
-    const std::string tmp = "physopt_" + std::to_string(getpid());
+    const TempDir tmp_dir;
+    const std::string tmp = tmp_dir.path + "/window";
 
     // A LUT this pass may take apart: logic only, bound to nothing else.
     auto eligible = [&](const CellInfo *ci) {

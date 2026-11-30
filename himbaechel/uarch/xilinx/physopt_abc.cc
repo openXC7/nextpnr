@@ -16,6 +16,7 @@
 #ifdef NEXTPNR_PHYSOPT_ABC
 
 #include "base/abc/abc.h"
+#include "base/io/ioAbc.h"
 #include "base/main/main.h"
 
 bool physopt_abc_map(const std::string &blif_in, const std::string &blif_out, double lut_delay,
@@ -66,7 +67,29 @@ bool physopt_abc_map(const std::string &blif_in, const std::string &blif_out, do
 
     // Structural choices for the mapper, then the mapping itself: depth first against the times above, with area
     // recovered where there is slack.
-    return run("dch -f") && run("if -K 6 -C 16") && run("write_blif " + blif_out);
+    Abc_Ntk_t *before = Abc_NtkDup(ntk);
+    if (!(run("dch -f") && run("if -K 6 -C 16") && run("write_blif " + blif_out))) {
+        Abc_NtkDelete(before);
+        return false;
+    }
+    // The cover as written is proven the same function as the window it was given (a SAT miter), not only sampled.
+    Abc_Ntk_t *after = Io_Read(const_cast<char *>(blif_out.c_str()), IO_FILE_BLIF, 1, 0);
+    Abc_Ntk_t *miter = after != nullptr ? Abc_NtkMiter(before, after, 1, 0, 0, 0) : nullptr;
+    int same = 0; // 1: proven the same, 0: differs, -1: undecided
+    if (miter != nullptr) {
+        same = Abc_NtkMiterIsConstant(miter);
+        if (same == -1)
+            same = Abc_NtkMiterSat(miter, 100000, 0, 0, nullptr, nullptr);
+        Abc_NtkDelete(miter);
+    }
+    Abc_NtkDelete(before);
+    if (after != nullptr)
+        Abc_NtkDelete(after);
+    if (same != 1) {
+        error = same == 0 ? "abc's cover is not the same function" : "abc could not prove its cover the same function";
+        return false;
+    }
+    return true;
 }
 
 #else
