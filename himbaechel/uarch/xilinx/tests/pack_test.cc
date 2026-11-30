@@ -1312,22 +1312,31 @@ TEST_F(XilinxRouteThruTest, carry_di_bypass_pips_stay_available_with_the_carry_p
     BelId cy = logic_bel("SLICE_X0Y0.CARRY4");
     ctx->bindBel(cy, c4, STRENGTH_USER);
     EXPECT_TRUE(ctx->isBelLocationValid(cy));
+    IdString tname = ctx->getBelName(cy)[0];
+    WireId cx = ctx->getWireByName(IdStringList::concat(tname, ctx->id("SLICE_X0Y0.CX")));
+    ASSERT_NE(cx, WireId());
+    int di2_from_cx = 0;
     for (int i = 0; i < 4; i++) {
         WireId w = ctx->getBelPinWire(cy, ctx->idf("DI%d", i));
         log_info("    DI%d pin wire: %s\n", i, w == WireId() ? "-" : ctx->nameOfWire(w));
         if (w == WireId())
             continue;
-        for (PipId pip : ctx->getPipsUphill(w))
-            log_info("        <- %s%s\n", ctx->nameOfWire(ctx->getPipSrcWire(pip)), xil->is_pip_unavail(pip) ? " (unavailable)" : "");
+        for (PipId pip : ctx->getPipsUphill(w)) {
+            const bool avail = !xil->is_pip_unavail(pip);
+            log_info("        <- %s%s\n", ctx->nameOfWire(ctx->getPipSrcWire(pip)), avail ? "" : " (unavailable)");
+            if (i == 2 && avail && ctx->getPipSrcWire(pip) == cx)
+                di2_from_cx++;
+        }
     }
-    // and the X pin itself, from the interconnect
-    IdString tname = ctx->getBelName(cy)[0];
-    WireId cx = ctx->getWireByName(IdStringList::concat(tname, ctx->id("SLICE_X0Y0.CX")));
-    ASSERT_NE(cx, WireId());
+    // the bypassed DI2's mux takes CX, with the carry bound
+    EXPECT_EQ(di2_from_cx, 1);
+    // and the X pin itself is reachable from the interconnect
     int n = 0;
     for (PipId pip : ctx->getPipsUphill(cx)) {
-        log_info("    CX <- %s%s\n", ctx->nameOfWire(ctx->getPipSrcWire(pip)), xil->is_pip_unavail(pip) ? " (unavailable)" : "");
-        n++;
+        const bool avail = !xil->is_pip_unavail(pip);
+        log_info("    CX <- %s%s\n", ctx->nameOfWire(ctx->getPipSrcWire(pip)), avail ? "" : " (unavailable)");
+        if (avail)
+            n++;
     }
     EXPECT_GT(n, 0);
 }
