@@ -1110,6 +1110,86 @@ TEST_F(XilinxPackTest, carry_co_out_keeps_a_carry_net_read_only_by_other_chains)
     expect_ports_on_driven_nets(ctx);
 }
 
+TEST_F(XilinxPackTest, carry_s_keep_counts_the_pins_of_a_moved_s_lut6)
+{
+    // Sourcery on #263: a moved S LUT6 with six pins on five nets was taken as a five-input LUT, so a DI LUT on
+    // those nets was kept beside it in the 5LUT; six pins leave no 5LUT whatever nets they carry.
+    set_option(ctx, "carry-s-keep", "1");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *in[5];
+    for (int j = 0; j < 5; j++)
+        in[j] = fabric_net(ctx, stringf("sin%d", j).c_str());
+    CellInfo *dilut = ctx->createCell(ctx->id("dilut"), id_LUT1);
+    dilut->addInput(id_I0);
+    dilut->addOutput(id_O);
+    dilut->params[id_INIT] = Property(2, 2);
+    dilut->connectPort(id_I0, in[0]);
+    NetInfo *dinet = ctx->createNet(ctx->id("dinet"));
+    dilut->connectPort(id_O, dinet);
+    NetInfo *di[4] = {gnd, dinet, gnd, gnd};
+    CellInfo *c4_in = create_carry4(ctx, "add", di, gnd);
+    // S[1] from a LUT6 whose I5 repeats I0, with a second load (so it is moved, not taken as a single-load LUT)
+    NetInfo *s1 = c4_in->getPort(ctx->id("S[1]"));
+    ctx->cells.at(ctx->id("add_s1"))->disconnectPort(id_O);
+    CellInfo *lut = ctx->createCell(ctx->id("s1lut6"), id_LUT6);
+    for (int j = 0; j < 6; j++) {
+        lut->addInput(ctx->idf("I%d", j));
+        lut->connectPort(ctx->idf("I%d", j), in[j % 5]);
+    }
+    lut->addOutput(id_O);
+    lut->params[id_INIT] = Property(0x6996966996696996LL, 64);
+    lut->connectPort(id_O, s1);
+    CellInfo *other = ctx->createCell(ctx->id("s1_other"), id_FDRE);
+    other->addInput(id_D);
+    other->connectPort(id_D, s1);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    ASSERT_EQ(lut->cluster, c4->cluster); // the S LUT kept its position
+    EXPECT_NE(dilut->cluster, c4->cluster);
+    for (CellInfo *child : c4->constr_children)
+        EXPECT_FALSE(child->constr_abs_z && child->constr_z == ((1 << 4) | BEL_5LUT))
+                << ctx->nameOf(child) << " in the 5LUT beside a six-pin S LUT";
+}
+
+TEST_F(XilinxPackTest, carry_di_share_does_not_repeat_an_s_lut6_in_the_5lut)
+{
+    // Sourcery on #263/#264: DI = S beside a kept S LUT6 of five pins (I5 among them) was repeated in the 5LUT with
+    // I0..I4 only, the LUT6 type and its 64-bit INIT: I5 was lost.  The DI takes the bypass pin instead.
+    set_option(ctx, "carry-s-keep", "1");
+    set_option(ctx, "carry-di-share", "1");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di[4] = {gnd, gnd, gnd, gnd};
+    CellInfo *c4_in = create_carry4(ctx, "add", di, gnd);
+    NetInfo *s1 = c4_in->getPort(ctx->id("S[1]"));
+    ctx->cells.at(ctx->id("add_s1"))->disconnectPort(id_O);
+    CellInfo *lut = ctx->createCell(ctx->id("s1lut6"), id_LUT6);
+    for (int j : {0, 1, 2, 3, 5}) {
+        lut->addInput(ctx->idf("I%d", j));
+        lut->connectPort(ctx->idf("I%d", j), fabric_net(ctx, stringf("sin%d", j).c_str()));
+    }
+    lut->addOutput(id_O);
+    lut->params[id_INIT] = Property(0x6996966996696996LL, 64);
+    lut->connectPort(id_O, s1);
+    c4_in->disconnectPort(ctx->id("DI[1]"));
+    c4_in->connectPort(ctx->id("DI[1]"), s1);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(lut->cluster, c4->cluster);
+    for (auto &cell : ctx->cells)
+        EXPECT_EQ(cell.second->name.str(ctx).find("$DI1_DUP"), std::string::npos) << ctx->nameOf(cell.second.get());
+    EXPECT_NE(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0) & (1 << 1), 0);
+}
+
 // ---------------------------------------------------------------------------
 // Two fabric-fed flip-flops in one position: the 5FF on the bypass pin, the
 // main FF through the idle LUT as a route-through (xilinx_place.cc)
