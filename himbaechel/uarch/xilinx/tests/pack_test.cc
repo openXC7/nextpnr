@@ -1064,6 +1064,52 @@ TEST_F(XilinxPackTest, carry_co_out_leaves_a_position_whose_sum_is_read_to_the_f
     EXPECT_GE(carry4s, 1);
 }
 
+// Every net a cell port refers to is still in the design and has a driver (no pointer into an erased net)
+static void expect_ports_on_driven_nets(Context *ctx)
+{
+    std::set<const NetInfo *> live;
+    for (auto &net : ctx->nets)
+        live.insert(net.second.get());
+    for (auto &cell : ctx->cells)
+        for (auto &port : cell.second->ports) {
+            if (port.second.net == nullptr)
+                continue;
+            ASSERT_TRUE(live.count(port.second.net))
+                    << ctx->nameOf(cell.second.get()) << "." << port.first.c_str(ctx) << " is on an erased net";
+            if (port.second.type == PORT_IN)
+                EXPECT_NE(port.second.net->driver.cell, nullptr)
+                        << ctx->nameOf(cell.second.get()) << "." << port.first.c_str(ctx) << " has no driver";
+        }
+}
+
+TEST_F(XilinxPackTest, carry_co_out_keeps_a_carry_net_read_only_by_other_chains)
+{
+    // Sourcery on #263: with carry-co-out, a chain that ends at z = 0..2 because its carry net feeds the carry-in of
+    // another chain too, with the position's sum unread, skipped the feed-out stage; the position's CO is kept only
+    // for a fabric load, so the net was folded away while the other chains' CYINIT still named it.  (Whether it
+    // survived depended on the order of the chains: a CYINIT already moved to its CARRY4 counts as a fabric load.
+    // The cells are made in the order that lost it: x, y, b are split as b, y, x, and the chain from x is first.)
+    set_option(ctx, "carry-co-out", "1");
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di_x[4] = {gnd, gnd, gnd, gnd}, *di_y[4] = {gnd, gnd, gnd, gnd}, *di_b[4] = {gnd, gnd, gnd, gnd};
+    CellInfo *x = create_carry4(ctx, "x", di_x, gnd);
+    CellInfo *y = create_carry4(ctx, "y", di_y, nullptr);
+    NetInfo *xy = ctx->createNet(ctx->id("xy"));
+    x->connectPort(ctx->id("CO[3]"), xy);
+    y->connectPort(id_CI, xy);
+    // y's CO[1], z = 1 of the chain from x, also starts b: two MUXCYs on one carry net end that chain there
+    NetInfo *co1 = ctx->createNet(ctx->id("co1"));
+    y->connectPort(ctx->id("CO[1]"), co1);
+    ctx->cells.at(ctx->id("y_q1"))->disconnectPort(id_D); // the position's sum unread
+    create_carry4(ctx, "b", di_b, co1);
+
+    p.pack_carries();
+
+    expect_ports_on_driven_nets(ctx);
+}
+
 // ---------------------------------------------------------------------------
 // Two fabric-fed flip-flops in one position: the 5FF on the bypass pin, the
 // main FF through the idle LUT as a route-through (xilinx_place.cc)
