@@ -90,7 +90,8 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("carry-di-bypass", po::value<std::string>(),
                            "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
     specific.add_options()("ff-routethru", po::value<std::string>(),
-                           "off: never feed a main flip-flop through an idle LUT beside a bypass-fed 5FF");
+                           "off: placement does not count on feeding a main flip-flop through an idle LUT beside a "
+                           "bypass-fed 5FF");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
@@ -293,8 +294,9 @@ void XilinxImpl::init(Context *ctx)
                 ff_routethru_pips = true;
         }
     }
-    // -o ff-routethru=off: never feed a main flip-flop through an idle LUT
-    // (the route-through pips stay in the graph for fabric buffering)
+    // -o ff-routethru=off: the slice model no longer counts on feeding a main flip-flop through an idle LUT
+    // beside a bypass-fed 5FF.  The route-through pips stay in the graph (fabric buffering), so the router may
+    // still reach a flip-flop mux through a LUT nothing occupies, which is a legal configuration.
     if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off")
         ff_routethru_pips = false;
 }
