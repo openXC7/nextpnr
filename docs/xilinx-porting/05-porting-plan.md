@@ -188,9 +188,13 @@ Port in commit-sized units, each with a bitstream-hash check:
    regeneration required); `sparse_refine.cc`, `replicate.cc`,
    `-o macro-region` (doc 01 §2).  Validated by the xilinx unit tests
    (`tests/pack_test.cc`), the quick set with LVS, and on a VC707: the
-   demos gate's `vc707-heavyhash4` stretch entry carries the flags of the
-   bitstream that mined with every nonce verified.  Open: the route closes
-   at 97.8 MHz against 100; DSP-to-adder distance is still 5× Vivado's.
+   demos gate's `vc707-heavyhash4` stretch entry carries the placer flags of
+   the bitstream that mined with every nonce verified.  That entry does not
+   pass `-o sparse-refine`, `-o replicate` or `-o macro-region`, so the gate
+   does not exercise those three; the board bitstream was built with #252,
+   where `sparse_refine.cc` and `replicate.cc` ran by default.  Open: the
+   route closes at 97.8 MHz against 100; DSP-to-adder distance is still 5×
+   Vivado's.
 
 ### WP5 — XDC parser improvements (small, user-visible) — 🔄 code done, build pending
 From coordinator note `drafts/00c`:
