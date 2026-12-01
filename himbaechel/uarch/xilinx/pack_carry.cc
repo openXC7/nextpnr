@@ -223,9 +223,14 @@ void XC7Packer::pack_carries()
                        (group.xorcys.back() == nullptr || group.xorcys.back()->getPort(id_O) == nullptr ||
                         group.xorcys.back()->getPort(id_O)->users.empty()) &&
                        (int(group.muxcys.size()) % 4 == 0 ||
-                        std::any_of(mux_ci->users.begin(), mux_ci->users.end(), [](const PortRef &usr) {
-                            return !((usr.cell->type == id_MUXCY || usr.cell->type == id_XORCY) && usr.port == id_CI);
-                        }))) {
+                        [&]() {
+                            // a loop, not std::any_of: indexed_store's iterator has no iterator_category, which
+                            // GCC 13's std::any_of needs
+                            for (auto &usr : mux_ci->users)
+                                if (!((usr.cell->type == id_MUXCY || usr.cell->type == id_XORCY) && usr.port == id_CI))
+                                    return true;
+                            return false;
+                        }())) {
                 // the chain's carry-out leaves through the last position's CO pin: its output mux is free, the
                 // position's sum is unused (otherwise both would need it, and the feed-out stage stays).  Below
                 // position 3 the CO pin is kept only for a fabric load (o_has_fabric_load); a net read only by the
