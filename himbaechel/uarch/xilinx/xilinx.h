@@ -172,6 +172,13 @@ struct XilinxImpl : HimbaechelAPI
     void explain_invalid_logic_tile(BelId bel) const;
     // A tile is explained once: the final check of the placer asks every bel of it in turn
     mutable pool<int> explained_tiles;
+    bool ff_o5_pass = false;                            // -o ff-o5-pass (on with preplaced-share)
+    mutable bool o5_pass_record = false;
+    mutable std::vector<CellInfo *> o5_pass_wanted;
+    void insert_ff_o5_passes();
+    bool preplaced_why = false; // -o preplaced-why=<file>
+    mutable int last_invalid_line = 0;
+    mutable const char *last_invalid_reason = "?"; // and what it says // xilinx_place.cc line of the rule that last made a tile invalid
 
     // Clusters: a RAMB36E1 cascade chain is placed bel by bel along the
     // chipdb's CASCADEOUT -> CASCADEIN wires; everything else is BaseArch's.
@@ -204,7 +211,8 @@ struct XilinxImpl : HimbaechelAPI
     void parse_xdc(const std::string &filename);
     void pack() override;
     void apply_loc_constraints(const pool<IdString> &only_types = {});
-    std::string bel_name_from_site_form(const CellInfo *ci, const std::string &name) const;
+    // absent_is_error = false: a site or bel this device lacks gives the name back as written, for the caller to skip
+    std::string bel_name_from_site_form(const CellInfo *ci, const std::string &name, bool absent_is_error = true) const;
     void resolve_user_bels();
     void check_user_bels() const;
     // cell -> (its BEL attribute as written, the himbaechel bel name), recorded before packing

@@ -103,9 +103,22 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("carry-s-keep", po::value<std::string>(),
                            "1: a LUT (also a LUT6) driving carry S keeps its position, the DI taking the bypass pin "
                            "(on with preplaced-share)");
+    specific.add_options()("lut-pair", po::value<std::string>(),
+                           "1: pair small LUTs that share inputs into the 6LUT and 5LUT of one position before placement");
+    specific.add_options()("ff-o5-pass", po::value<std::string>(),
+                           "1: a fabric-fed flip-flop whose X pin is taken may take its D through the position's idle 5LUT "
+                           "(on with preplaced-share)");
+    specific.add_options()("preplaced-why", po::value<std::string>(),
+                           "with preplaced=: write every refused or unplaced reference cell and the reason to this file");
+    specific.add_options()("placed-dump", po::value<std::string>(),
+                           "after placement, write every placed cell as <cell>\\t<bel> (the -o preplaced= form)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("carry-both-slices", po::value<std::string>(),
+                           "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
+    specific.add_options()("preplaced-share", po::value<std::string>(),
+                           "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -133,7 +146,8 @@ po::options_description XilinxImpl::getUArchOptions()
                            "off, or force (an uncalibrated die takes the xc7vx485t's); see clock_tree.cc");
     specific.add_options()("bram-place", po::value<std::string>(),
                            "place block RAMs by read-mux group and the rest again around them: on (default; dies with "
-                           "measured clock delays only), off, or force (any die); see bram_place.cc");
+                           "measured clock delays only), off, force (any die), or best (as on, but the first "
+                           "placement comes back when the second has the worse worst slack); see bram_place.cc");
     specific.add_options()("timing-opt", po::value<std::string>(),
                            "after placing, the timing-driven placement optimisation on the critical paths: R[,N] moves a "
                            "cell up to R tiles, N rounds (default 30); off unless given");
@@ -295,6 +309,13 @@ void XilinxImpl::init(Context *ctx)
     // still reach a flip-flop mux through a LUT nothing occupies, which is a legal configuration.
     if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off")
         ff_routethru_pips = false;
+    {
+        auto opt = [&](const char *n) {
+            return ctx->args.options.count(n) && ctx->args.options.at(n).as<std::string>() != "0" &&
+                   ctx->args.options.at(n).as<std::string>() != "off";
+        };
+        ff_o5_pass = opt("ff-o5-pass") || (opt("preplaced-share") && !ctx->args.options.count("ff-o5-pass"));
+    }
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
@@ -798,7 +819,8 @@ void XilinxImpl::apply_loc_constraints(const pool<IdString> &only_types)
 // no prefix (X<x>Y<y>), so a first part with "_X<x>Y<y>" is a site; the bel
 // part may have dots of its own. Names are compared as strings: this interns
 // no id.
-std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name) const
+std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name,
+                                                bool absent_is_error) const
 {
     const size_t slash = name.find('/');
     const bool name_has_one_slash = slash != std::string::npos && name.find('/', slash + 1) == std::string::npos;
@@ -839,6 +861,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool device_has_no_such_site = site.tile < 0;
+    if (device_has_no_such_site && !absent_is_error)
+        return name;
     if (device_has_no_such_site)
         log_error("cell '%s' has BEL '%s', but this device has no site '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str());
@@ -854,6 +878,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool site_has_no_such_bel = bel == BelId();
+    if (site_has_no_such_bel && !absent_is_error)
+        return name;
     if (site_has_no_such_bel)
         log_error("cell '%s' has BEL '%s', but site '%s' has no bel '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str(), bel_part.c_str());
@@ -923,7 +949,22 @@ void XilinxImpl::apply_preplaced(bool verbose)
     std::ifstream in(path);
     if (!in)
         log_error("cannot read preplaced file '%s'\n", path.c_str());
-    int pinned = 0, missing = 0;
+    int pinned = 0, missing = 0, unknown = 0;
+    std::unique_ptr<std::ofstream> why_out;
+    if (verbose && args.options.count("preplaced-why")) {
+        std::string wp = args.options.at("preplaced-why").as<std::string>();
+        why_out = std::make_unique<std::ofstream>(wp, std::ios::trunc);
+        preplaced_why = true;
+        ctx->settings[ctx->id("placer/preplacedWhy")] = Property(wp);
+    }
+    // -o preplaced-share=1: cells the file does not name may be placed beside those it does (a placement taken
+    // from another tool, with no routes to protect)
+    const bool share_tiles = args.options.count("preplaced-share") &&
+                             args.options.at("preplaced-share").as<std::string>() != "0" &&
+                             args.options.at("preplaced-share").as<std::string>() != "off";
+    if (share_tiles)
+        ctx->settings[ctx->id("placer/dropBadConstraints")] = Property(1);
+    dict<std::string, BelId> by_site_name;
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -939,14 +980,40 @@ void XilinxImpl::apply_preplaced(bool verbose)
             missing++;
             continue;
         }
+        const std::string reference_bel = line.substr(tab + 1);
         // A routed JSON names a site's bel "<site>/<bel>" (NEXTPNR_BEL, which
         // routing_dump.py copies): it is a BEL attribute like any other, resolved
         // and checked after placement.
-        const std::string reference_bel = line.substr(tab + 1);
-        const std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel);
+        // (with preplaced-share a site or bel this device lacks is not an error: it is looked up below, then skipped)
+        std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel, !share_tiles);
+        // With preplaced-share, a name no bel has (another tool's placement may name sites this chipdb does not
+        // resolve by coordinates) is looked up among every site bel by "<site>/<bel>", and skipped if not found
+        if (share_tiles && ctx->getBelByNameStr(bel_name) == BelId()) {
+            if (by_site_name.empty())
+                for (auto bel : ctx->getBels()) {
+                    SiteIndex si = get_bel_site(bel);
+                    if (si.site >= 0 && si.site < int32_t(tile_extra_data(si.tile)->sites.ssize()))
+                        by_site_name[get_site_bel_name(bel).str(ctx)] = bel;
+                }
+            auto found = by_site_name.find(bel_name);
+            if (found == by_site_name.end()) {
+                if (verbose && unknown < 40)
+                    log_info("Pre-placed: no bel '%s' (for cell '%s')\n", bel_name.c_str(), line.substr(0, tab).c_str());
+                if (why_out)
+                    *why_out << "refused\t" << it->second->type.c_str(ctx) << "\t" << line.substr(0, tab) << "\t" << bel_name
+                             << "\tno such bel\t-\t\n";
+                unknown++;
+                continue;
+            }
+            bel_name = ctx->nameOfBel(found->second);
+        }
         it->second->attrs[ctx->id("BEL")] = bel_name;
-        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         pinned++;
+        if (share_tiles)
+            continue;
+        // A reference build's own placement is a requirement, checked after placement like a BEL attribute; one
+        // taken from another tool (preplaced-share) is taken where legal, so its cells may end elsewhere.
+        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         // The pinned cells' tiles are theirs alone: a new cell placed beside
         // them would need site routing (bypass pins, output muxes) the
         // reference routes may already lock, and the router cannot rip those up.
@@ -955,9 +1022,26 @@ void XilinxImpl::apply_preplaced(bool verbose)
         if (bel_name_resolved)
             frozen_tiles.insert(bel.tile);
     }
+    if (why_out) {
+        // the cells the reference does not place at all: the packer's own (feed-throughs, duplicates) and any
+        // the name matching missed
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->attrs.count(id_BEL) || ci->bel != BelId() || ci->isPseudo())
+                continue;
+            const std::string n = ci->name.str(ctx);
+            const char *kind = n.find("$LUT$") != std::string::npos   ? "packer feed-through LUT"
+                               : n.find("_DUP") != std::string::npos  ? "packer duplicate LUT"
+                               : n.find("$o5pass") != std::string::npos ? "packer 5LUT pass"
+                               : n.find('$') != std::string::npos      ? "packer-made cell"
+                                                                        : "netlist cell not named in the reference";
+            *why_out << "unplaced\t" << ci->type.c_str(ctx) << "\t" << n << "\t-\t" << kind << "\t"
+                     << (ci->cluster != ClusterId() ? ci->cluster.str(ctx) : std::string("-")) << "\t\n";
+        }
+    }
     if (verbose)
-        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design; %d tile(s) closed to other cells.\n",
-                 pinned, missing, int(frozen_tiles.size()));
+        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design, %d with an unknown bel; %d tile(s) closed to other cells.\n",
+                 pinned, missing, unknown, int(frozen_tiles.size()));
 }
 
 // -o holdbufs=<file>: one line per port a hold-fix feedthrough buffer of the
@@ -1230,6 +1314,18 @@ void XilinxImpl::postPlace()
     ctx->assignArchInfo();
     check_user_bels();
     place_metrics(); // -o place-metrics: measures, changes nothing
+    // -o placed-dump=<file>: every placed cell as "<cell>\t<bel>", the form -o preplaced= reads, so a placement can
+    // be replayed to try the router alone on it
+    if (ctx->args.options.count("placed-dump")) {
+        std::ofstream out(ctx->args.options.at("placed-dump").as<std::string>());
+        int n = 0;
+        for (auto &cell : ctx->cells)
+            if (cell.second->bel != BelId()) {
+                out << cell.first.str(ctx) << "\t" << ctx->nameOfBel(cell.second->bel) << "\n";
+                ++n;
+            }
+        log_info("placed-dump: %d cells written\n", n);
+    }
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)

@@ -39,11 +39,13 @@
 // there; "-o bram-place=force" runs it on any die, "-o bram-place=off" skips
 // it.
 
+#include <functional>
 #include <queue>
 
 #include "log.h"
 #include "nextpnr.h"
 #include "placer_heap.h"
+#include "timing.h"
 #include "util.h"
 #include "xilinx.h"
 
@@ -331,6 +333,65 @@ bool XilinxImpl::place_brams_by_group()
 
 void XilinxImpl::replace_around_brams()
 {
+    // "-o bram-place=best": the second placement is a whole new run of the placer, and two runs differ
+    // by more than the block RAMs' positions are worth (one netlist went from 78.7 to 69.3 MHz estimated
+    // and 23% more wire, another from 65.0 to 71.0 MHz).  With "best" the first placement comes back when
+    // the second has the worse worst slack.
+    const bool keep_best =
+            ctx->args.options.count("bram-place") && ctx->args.options.at("bram-place").as<std::string>() == "best";
+    auto worst_slack = [&]() {
+        TimingAnalyser tmg(ctx);
+        tmg.setup_only = true;
+        tmg.with_clock_skew = true;
+        tmg.setup();
+        delay_t worst = std::numeric_limits<delay_t>::max();
+        for (auto &cell : ctx->cells) {
+            delay_t a, sl;
+            for (auto &p : cell.second->ports)
+                if (p.second.type == PORT_IN && p.second.net != nullptr &&
+                    tmg.get_arrival_slack(CellPortKey(cell.first, p.first), a, sl))
+                    worst = std::min(worst, sl);
+        }
+        return worst;
+    };
+    dict<IdString, std::pair<BelId, PlaceStrength>> first_place;
+    delay_t first_wns = 0;
+    if (keep_best) {
+        first_wns = worst_slack();
+        for (auto &cell : ctx->cells)
+            if (cell.second->bel != BelId())
+                first_place[cell.first] = std::make_pair(cell.second->bel, cell.second->belStrength);
+    }
+    struct Restore
+    {
+        std::function<void()> f;
+        ~Restore()
+        {
+            if (f)
+                f();
+        }
+    } restore;
+    if (keep_best)
+        restore.f = [&]() {
+            const delay_t second_wns = worst_slack();
+            const bool second_is_worse = second_wns < first_wns;
+            log_info("bram-place: worst slack %.3f ns after the first placement, %.3f ns after the second: keeping the %s\n",
+                     ctx->getDelayNS(first_wns), ctx->getDelayNS(second_wns), second_is_worse ? "first" : "second");
+            if (!second_is_worse)
+                return;
+            std::vector<CellInfo *> moved;
+            for (auto &cell : ctx->cells) {
+                CellInfo *ci = cell.second.get();
+                auto fnd = first_place.find(cell.first);
+                if (fnd == first_place.end() || fnd->second.first == ci->bel)
+                    continue;
+                if (ci->bel != BelId())
+                    ctx->unbindBel(ci->bel);
+                moved.push_back(ci);
+            }
+            for (CellInfo *ci : moved)
+                ctx->bindBel(first_place.at(ci->name).first, ci, first_place.at(ci->name).second);
+        };
     const bool groups_not_placed = !place_brams_by_group();
     if (groups_not_placed)
         return;
