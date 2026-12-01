@@ -1403,3 +1403,9 @@ TEST_F(XilinxRouteThruTest, precyinit_legs)
         EXPECT_TRUE(legs.count(leg)) << "CYINIT has no leg from " << leg;
 }
 
+TEST_F(XilinxRouteThruTest, chipdb_has_ff_mux_route_throughs)
+{
+    log_info("    ff_routethru_pips = %d\n", int(xil->ff_routethru_pips));
+    EXPECT_TRUE(xil->ff_routethru_pips);
+}
+
