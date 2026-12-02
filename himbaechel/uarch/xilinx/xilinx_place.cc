@@ -325,7 +325,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // FF1 might use X, if it isn't driven directly
             CellInfo *ff1_cell = lts.cells[i << 4 | BEL_FF];
             auto ff1 = get_tags(ff1_cell);
-            bool ff1_uses_x = false;
+            bool ff1_uses_x = false, ff1_indirect = false;
             if (ff1 != nullptr && ff1->ff.d != nullptr && ff1->ff.d->driver.cell != nullptr) {
                 auto &drv = ff1->ff.d->driver;
                 CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
@@ -357,19 +357,15 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         DBG();
                         return false;
                     }
-                    // Indirect, must use X input
-                    ff1_uses_x = true;
-                    if (x_net == nullptr)
-                        x_net = ff1->ff.d;
-                    else if (x_net != ff1->ff.d) {
-                        DBG();
-                        return false;
-                    }
+                    // Indirect: the X input, or the position's idle LUT as a
+                    // route-through (see below)
+                    ff1_indirect = true;
                 }
             }
 
             // FF2 might use X, if it isn't driven directly
             auto ff2 = get_tags(lts.cells[i << 4 | BEL_FF2]);
+            bool ff2_indirect = false;
             if (ff2 != nullptr && ff2->ff.d != nullptr && ff2->ff.d->driver.cell != nullptr) {
                 auto &drv = ff2->ff.d->driver;
                 CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
@@ -387,13 +383,34 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         DBG();
                         return false;
                     }
-                    // Indirect, must use X input
-                    if (x_net == nullptr)
-                        x_net = ff2->ff.d;
-                    else if (x_net != ff2->ff.d) {
-                        DBG();
-                        return false;
-                    }
+                    ff2_indirect = true;
+                }
+            }
+
+            // The bypass pin and the route-through.  A fabric signal reaches
+            // the 5FF only through the X pin.  The main FF can take X too,
+            // or, when the position's two LUT bels are idle, come in through
+            // the 6LUT programmed as a buffer (the router's LUT route-through
+            // pip, which the FASM writer turns into an INIT): that is how
+            // Vivado packs two fabric-fed flip-flops into one position.
+            // Position A of the lower slice has no route-through (its LUT
+            // serves the ground driver, see is_pip_unavail).
+            const bool route_through_available = ff_routethru_pips && lut6 == nullptr && lut5 == nullptr && i != 0;
+            if (ff2_indirect) {
+                if (x_net == nullptr)
+                    x_net = ff2->ff.d;
+                else if (x_net != ff2->ff.d) {
+                    DBG();
+                    return false;
+                }
+            }
+            if (ff1_indirect) {
+                if (x_net == nullptr || x_net == ff1->ff.d) {
+                    x_net = ff1->ff.d;
+                    ff1_uses_x = true;
+                } else if (!route_through_available) {
+                    DBG();
+                    return false;
                 }
             }
 
@@ -431,14 +448,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 out5 = lut6->lut.output_sigs[1];
             else if (lut5 != nullptr && !lut5->lut.only_drives_carry)
                 out5 = lut5->lut.output_sigs[0];
-            if (out5 != nullptr && (out5->users.entries() > 1 ||
+            if (out5 != nullptr && !out5->users.empty() && (out5->users.entries() > 1 ||
                                     ((ff1 == nullptr || out5 != ff1->ff.d) && (ff2 == nullptr || out5 != ff2->ff.d)))) {
                 mux_output_used = true;
             }
 
             if (carry4 != nullptr && carry4->carry.out_sigs[i % 4] != nullptr) {
                 NetInfo *o = carry4->carry.out_sigs[i % 4];
-                if (o->users.entries() > 1 || (ff1 == nullptr || o != ff1->ff.d)) {
+                if (!o->users.empty() && (o->users.entries() > 1 || (ff1 == nullptr || o != ff1->ff.d))) { // an unused sum claims nothing
                     if (mux_output_used) {
                         DBG();
                         return false; // Memory and SRLs only valid in SLICEMs
@@ -457,12 +474,21 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 NetInfo *co = carry4->carry.cout_sigs[i % 4];
                 bool co_uses_mux = false;
                 bool co_is_chain_output = (i % 4) == 3;
+                // the position's main FF takes CO through its own D mux (the CY input), no output mux needed;
+                // only its D: CO on the same FF's CE or SR still leaves through the output mux
+                CellInfo *ff_here = lts.cells[i << 4 | BEL_FF];
+                auto is_own_ff = [&](const PortRef &usr) {
+                    return ff_here != nullptr && usr.cell == ff_here && usr.port == id_D && ff1 != nullptr &&
+                           ff1->ff.d == co;
+                };
                 if (co_is_chain_output) {
                     for (auto &usr : co->users)
-                        if (usr.port != id_CIN)
+                        if (usr.port != id_CIN && !is_own_ff(usr))
                             co_uses_mux = true;
                 } else {
-                    co_uses_mux = !co->users.empty();
+                    for (auto &usr : co->users)
+                        if (!is_own_ff(usr))
+                            co_uses_mux = true;
                 }
                 if (co_uses_mux) {
                     if (mux_output_used) {
@@ -475,7 +501,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (out_fmux_cell != nullptr) {
                 auto out_fmux = get_tags(out_fmux_cell);
                 NetInfo *f7f8 = out_fmux->mux.out;
-                if (f7f8 != nullptr && (f7f8->users.entries() > 1 || ((ff1 == nullptr || f7f8 != ff1->ff.d)))) {
+                if (f7f8 != nullptr && !f7f8->users.empty() && (f7f8->users.entries() > 1 || ((ff1 == nullptr || f7f8 != ff1->ff.d)))) {
                     if (mux_output_used) {
                         DBG();
                         return false; // Memory and SRLs only valid in SLICEMs

@@ -31,6 +31,15 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// The IdString of s if one exists, else the empty IdString: for reading a name only some runs have made (a
+// parameter an optional pass sets), without making it on every run.  A new IdString renumbers every one made
+// after it, which moves placements of designs the pass never touched.
+inline IdString existing_id(const Context *ctx, const std::string &s)
+{
+    auto found = ctx->idstring_str_to_idx->find(s);
+    return found == ctx->idstring_str_to_idx->end() ? IdString() : IdString(found->second);
+}
+
 struct XilinxCellTags
 {
     union
@@ -223,6 +232,10 @@ struct XilinxImpl : HimbaechelAPI
     bool checkWireAvail(WireId wire) const override { return prw_reserved_wires.empty() || !prw_reserved_wires.count(wire); }
     void pr_window_constrain_cells();
     void pr_window_report();
+    // The chipdb has LUT route-through pips into the flip-flop mux (bit 0 of
+    // pip_config), so a main FF can be fed through an idle LUT; older
+    // databases only route through to the slice output pin.
+    bool ff_routethru_pips = false;
 
     // Flow management
     void parse_xdc(const std::string &filename);
