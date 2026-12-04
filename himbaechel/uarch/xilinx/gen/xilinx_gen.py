@@ -5,10 +5,11 @@ import xilinx_device
 import filters
 import struct
 import itertools
+from collections import defaultdict
 import parse_sdf
 sys.path.append(path.join(path.dirname(__file__), "../../.."))
 from himbaechel_dbgen.chip import *
-from xilinx_timing import TimingDir
+from xilinx_timing import TimingDir, value
 
 # The timing directory's delays, where one is given (`--timing`).
 timing_file = None
@@ -521,6 +522,42 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             add_pip(dst, src, pip_class=PipClass.TILE_ROUTING, timing=backward,
                 pip_config=rt | rev_nb)
 
+def carry_di_arcs(slicem_sdf, slicel_sdf):
+    """Missing DI arcs, bounded over the measured slice and load variants."""
+    base = {(e.from_pin, e.to_pin) for e in slicem_sdf.cells[("CARRY4", "SLICEM")].entries
+            if isinstance(e, parse_sdf.IOPath)}
+    groups = defaultdict(list)
+    for sdf, site in ((slicem_sdf, "SLICEM"), (slicel_sdf, "SLICEL")):
+        for (kind, inst), cell in sdf.cells.items():
+            if inst != site or not kind.startswith("CARRY4_"):
+                continue
+            for e in cell.entries:
+                if isinstance(e, parse_sdf.IOPath) and e.from_pin in ("DI0", "DI1", "DI2", "DI3"):
+                    pair = (e.from_pin, e.to_pin)
+                    if pair not in base:
+                        groups[pair].append(e)
+    def envelope(delays):
+        return parse_sdf.Delay(min(d.minv for d in delays), None, max(d.maxv for d in delays))
+    return [parse_sdf.IOPath(src, dst, envelope([e.rising for e in arcs]), envelope([e.falling for e in arcs]))
+            for (src, dst), arcs in sorted(groups.items())]
+
+
+def srl_input_checks(sdf):
+    """Collect the data and enable checks of the packed O6 shift register."""
+    def envelope(delays):
+        lo = round(min(d.minv for d in delays) * 1000)
+        hi = round(max(d.maxv for d in delays) * 1000)
+        return value((lo, hi, lo, hi))
+
+    checks = {}
+    for pin in ("WE", "DI1", "DI2"):
+        entries = [e for (kind, _), cell in sdf.cells.items() if kind == "LUT_OR_MEM6SHFREG"
+                   for e in cell.entries if isinstance(e, parse_sdf.SetupHoldCheck)
+                   and e.clock in ("CLK", ["posedge", "CLK"]) and e.pin in (pin, ["posedge", pin], ["negedge", pin])]
+        if entries:
+            checks[pin] = (envelope([e.setup for e in entries]), envelope([e.hold for e in entries]))
+    return checks
+
 def import_sdf_timings(variant, sdfcell):
     # TODO: anything other than comb
     for entry in sdfcell.entries:
@@ -893,19 +930,20 @@ def main():
     timings_root = xraydb_root
     if "kintex7" in xraydb_root: # TODO: missing
         timings_root = xraydb_root.replace("kintex7", "artix7")
+    slicem_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "slicem.sdf"))
+    slicel_path = path.join(timings_root, "timings", "CLBLL_L.sdf")
+    slicel_sdf = parse_sdf.parse_sdf_file(slicel_path) if path.exists(slicel_path) else parse_sdf.SDFData()
+    carry_di = carry_di_arcs(slicem_sdf, slicel_sdf)
     if timing_file:
         # An arc or check the directory lacks is X-Ray's: the carry chain's
-        # (CARRY4 in the SLICEM's SDF, and CARRY4_AX, which has DI, in the CLB
-        # tile's), the F7/F8 muxes', and the LUT-RAM's and shift register's (DI2
+        # (ordinary CARRY4 and its DI variants), the F7/F8 muxes', and the LUT-RAM's and shift register's (DI2
         # and O5 among them).
-        slicem_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "slicem.sdf"))
-        clb_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "CLBLL_L.sdf"))
         def xray(sdf, cell_type, *insts):
             return [e for inst in insts if (cell_type, inst) in sdf.cells for e in sdf.cells[(cell_type, inst)].entries]
         ram = xray(slicem_sdf, "LUT_OR_MEM6LRAM", "SLICEM/A6LUT", "SLICEM") + xray(slicem_sdf, "LUT_OR_MEM5LRAM", "SLICEM/A5LUT", "SLICEM")
         srl = xray(slicem_sdf, "LUT_OR_MEM6SHFREG", "SLICEM/A6LUT", "SLICEM") + xray(slicem_sdf, "LUT_OR_MEM5SHFREG", "SLICEM/A5LUT", "SLICEM")
         timing_file.cell_variants(fallback={
-            "CARRY4": xray(slicem_sdf, "CARRY4", "SLICEM") + xray(clb_sdf, "CARRY4_AX", "SLICEL"),
+            "CARRY4": xray(slicem_sdf, "CARRY4", "SLICEM") + carry_di,
             "SELMUX2_1": xray(slicem_sdf, "SELMUX2_1", "SLICEM/F7BMUX"),
             "SLICE_LUTX": ram + srl, "X_LUT_AS_DRAM": ram, "X_LUT_AS_SRL": srl})
     else:
@@ -941,18 +979,21 @@ def main():
         # --timing-cal "clk_q" [min, max] (ps): the flip-flop's clock to out, measured, in place of the stub
         if TIMING_CAL is not None and "clk_q" in TIMING_CAL:
             ff_clk_q = TimingValue(int(TIMING_CAL["clk_q"][0]), int(TIMING_CAL["clk_q"][1]))
-        def add_lut_timing(lut):
+        def add_lut_timing(lut, input_checks=None):
             for i in range(1, 6+1):
                 lut.add_comb_arc(f"A{i}", "O6", lut_delay or TimingValue(100, 125))
                 if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut_delay or TimingValue(120, 150))
             for i in range(1, 8+1):
                 lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, cal_pair("setup", "WA", TimingValue(100, 500)),
                     cal_pair("hold", "WA", TimingValue(100, 200)))
-            lut.add_setup_hold("CLK", "WE", ClockEdge.RISING, cal_pair("setup", "WE", TimingValue(100, 600)), cal_pair("hold", "WE", TimingValue(100, 100)))
-            lut.add_setup_hold("CLK", "DI1", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
             # DI2 is the data input of the O6 half of a 32-deep LUT-RAM (RAMD32 at
             # O6) and of an SRL16E: without a setup check those writes go untimed.
-            lut.add_setup_hold("CLK", "DI2", ClockEdge.RISING, cal_pair("setup", "DI", TimingValue(100, 100)), cal_pair("hold", "DI", TimingValue(100, 100)))
+            for pin in ("WE", "DI1", "DI2"):
+                default = (TimingValue(100, 600 if pin == "WE" else 100), TimingValue(100, 100))
+                setup, hold = (input_checks or {}).get(pin, default)
+                cal_pin = "WE" if pin == "WE" else "DI"
+                lut.add_setup_hold("CLK", pin, ClockEdge.RISING,
+                    cal_pair("setup", cal_pin, setup), cal_pair("hold", cal_pin, hold))
         add_lut_timing(ch.timing.add_cell_variant("DEFAULT", "SLICE_LUTX"))
         ff = ch.timing.add_cell_variant("DEFAULT", "SLICE_FFX")
         # --timing-cal "setup" / "hold" {D, CE, SR} (ps, [min, max]): the flip-flop's, measured, in place of the stubs
@@ -962,11 +1003,14 @@ def main():
         ff.add_clock_out("CK", "Q", ClockEdge.RISING, ff_clk_q)
 
         # Load SDF for carry and mux
-        slicem_sdf = parse_sdf.parse_sdf_file(path.join(timings_root, "timings", "slicem.sdf"))
         mux = ch.timing.add_cell_variant("DEFAULT", "SELMUX2_1")
         import_sdf_timings(mux, slicem_sdf.cells[("SELMUX2_1", "SLICEM/F7BMUX")])
         carry = ch.timing.add_cell_variant("DEFAULT", "CARRY4")
         import_sdf_timings(carry, slicem_sdf.cells[("CARRY4", "SLICEM")])
+        for e in carry_di:
+            carry.add_comb_arc(e.from_pin, e.to_pin, TimingValue(
+                round(e.rising.minv * 1000), round(e.rising.maxv * 1000),
+                round(e.falling.minv * 1000), round(e.falling.maxv * 1000)))
         # The DSP48E1: the arcs through it, from the "dsp48e1" table of --timing-cal (ps, [fast-corner min,
         # slow-corner max] per pair of buses, read off Vivado's timing arcs). Four variants, chosen by the
         # cell's USE_MULT and PREG (assign_cell_tags): the multiplier or the adder alone (the A:B, C and
@@ -1025,7 +1069,7 @@ def main():
             if any(delay is None for port, delay in clock_outs):
                 continue
             mem = ch.timing.add_cell_variant("DEFAULT", variant)
-            add_lut_timing(mem)
+            add_lut_timing(mem, srl_input_checks(slicem_sdf) if variant == "X_LUT_AS_SRL" else None)
             for port, delay in clock_outs:
                 mem.add_clock_out("CLK", port, ClockEdge.RISING, delay)
 
