@@ -894,15 +894,19 @@ class StaticPlacer
             net.x_max_exp.at(axis) = 0;
             // update bounding box
             compute_bounds(net, axis, ref);
-            // compute rough center to subtract from exponents to avoid FP issues (from replace)
-            float c = (net.b1.at(axis) + net.b0.at(axis)) / 2.f;
+            // The exponents are taken relative to the edge of the bounding box they pull towards, so none is
+            // positive and the largest term of each sum is exp(0). Every expression below that uses them is a
+            // ratio in which a common factor cancels, so the reference point changes no result; with the centre
+            // of the box as the reference, exp() overflowed a float on a net spanning more than about 355 rows
+            // or columns (half the span times wl_coeff over 88.7), which a large device has.
+            const float lo = net.b0.at(axis), hi = net.b1.at(axis);
             for (auto &port : net.ports) {
                 if (!port.ref.cell)
                     continue;
                 RealPair loc = cell_loc(port.ref.cell, ref);
                 // update weighted-average model exponents
-                float emin = (c - loc.at(axis)) * wl_coeff.at(axis);
-                float emax = (loc.at(axis) - c) * wl_coeff.at(axis);
+                float emin = (lo - loc.at(axis)) * wl_coeff.at(axis);
+                float emax = (loc.at(axis) - hi) * wl_coeff.at(axis);
 
                 if (emin > min_wirelen_force) {
                     port.min_exp.at(axis) = std::exp(emin);
