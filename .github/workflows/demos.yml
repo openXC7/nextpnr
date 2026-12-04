@@ -245,6 +245,31 @@ jobs:
             die: xc7vx485t
             timeout: 90
 
+          # BUFMR -> BUFR/BUFIO (#15): the BUFMRCE site, its packer rule and
+          # FASM, the placement of the BUFMR at its pad and of its BUFRs and
+          # BUFIOs within its reach, and the route through a PHASER_IN of the
+          # CMT column.  cmoda7-bufmr ran on the board (both regional clocks
+          # measured over the UART); cmoda7-bufmr-bufio is #15's own case,
+          # bit-compared with Vivado.  The check step below looks for the
+          # whole path in the FASM.
+          - name: cmoda7-bufmr
+            tier: essential
+            source: example
+            design: cmoda7-bufmr
+            family: artix7
+            part: xc7a35tcpg236-1
+            die: xc7a50t
+            timeout: 60
+
+          - name: cmoda7-bufmr-bufio
+            tier: essential
+            source: example
+            design: cmoda7-bufmr-bufio
+            family: artix7
+            part: xc7a35tcpg236-1
+            die: xc7a50t
+            timeout: 60
+
           # ROUTES NOW.  This was a recorded P&R failure: the design could not
           # be routed, on the hypothesis that three signals contend for two
           # slice exits once a carry packs with a 5FF.  With the placer
@@ -1211,6 +1236,11 @@ jobs:
       - name: HP-bank parity against the legacy flow
         if: always() && matrix.name == 'vc707-johnson' && env.PNR_KNOWN_FAILURE != '1'
         run: nextpnr/.github/scripts/check-vc707-iob-parity.sh "${{ matrix.name }}.fasm"
+
+      # BUFMR -> PHASER_IN -> BUFR/BUFIO; see examples/cmoda7-bufmr*.
+      - name: BUFMR path in the FASM
+        if: always() && startsWith(matrix.name, 'cmoda7-bufmr')
+        run: nextpnr/.github/scripts/check-bufmr-path.sh "${{ matrix.name }}.fasm" 1
 
       - name: Upload outputs
         if: always()

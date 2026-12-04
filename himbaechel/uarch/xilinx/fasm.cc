@@ -2448,10 +2448,27 @@ struct FasmBackend
                     write_bit(s + "_ACTIVE");
                 }
             } else if (boost::starts_with(type, "HCLK_CMT")) {
-                auto used_ccio = used_wires_starting_with(tile, "HCLK_CMT_CCIO", true);
-                for (auto s : used_ccio) {
-                    write_bit(s + "_ACTIVE");
-                    write_bit(s + "_USED");
+                // A CCIO feeding only a BUFMR (HCLK_CMT_BUFMR_INP*) is
+                // ACTIVE but not USED: Vivado sets USED only when the pad's
+                // clock also leaves the tile (HCLK_CMT_MUX_CLK* towards the
+                // BUFGs), as seen with a pad driving both a BUFG and a BUFMR.
+                std::map<std::string, bool> ccio_used;
+                if (pips_by_tile.count(tile)) {
+                    for (auto pip : pips_by_tile[tile]) {
+                        auto &pd = chip_pip_info(ctx->chip_info, pip);
+                        std::string src =
+                                IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.src_wire)).name).str(ctx);
+                        if (!boost::starts_with(src, "HCLK_CMT_CCIO"))
+                            continue;
+                        std::string dst =
+                                IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
+                        const bool feeds_only_a_bufmr = boost::starts_with(dst, "HCLK_CMT_BUFMR_INP");
+                        ccio_used[src] = ccio_used[src] || !feeds_only_a_bufmr;
+                    }
+                }
+                for (auto &c : ccio_used) {
+                    write_bit(c.first + "_ACTIVE");
+                    write_bit(c.first + "_USED", c.second);
                 }
                 auto used_hclk = used_wires_starting_with(tile, "HCLK_CMT_CK_", true);
                 for (auto s : used_hclk) {
@@ -3441,6 +3458,39 @@ struct FasmBackend
     // same silent failure shape as the RCLK2IO leaf on the BUFR side.  Emitted
     // from the cell for the same reason as write_bufr: the configuration
     // belongs to the instance.  (Port of nextpnr-xilinx c52d41b6.)
+    void write_bufmrce(CellInfo *ci)
+    {
+        // HCLK_CMT[_L] has two BUFMRCE sites, X0Y0 and X0Y1; the feature is
+        // BUFMRCE.BUFMRCE_X0Y<y>.  A constant CE that leaves the buffer
+        // enabled -- a BUFMR, or CE=1, or CE=0 with IS_CE_INVERTED -- sets
+        // the same bits as a BUFMR (prjxray 045b); with CE from the fabric,
+        // ZINV_CE is set when CE is not inverted.
+        auto xy = uarch->rel_site_loc(uarch->get_bel_site(ci->bel));
+        NetInfo *ce = ci->getPort(id_CE);
+        const bool ce_inverted = bool_or_default(ci->params, ctx->id("IS_CE_INVERTED"), false);
+        const bool ce_to_vcc = ce == nullptr || ce->name == ctx->id("$PACKER_VCC_NET");
+        const bool ce_to_gnd = ce != nullptr && ce->name == ctx->id("$PACKER_GND_NET");
+        const bool ce_is_constant = ce_to_vcc || ce_to_gnd;
+        const bool ce_always_off = (ce_to_vcc && ce_inverted) || (ce_to_gnd && !ce_inverted);
+        if (ce_always_off)
+            log_error("BUFMRCE '%s' has its CE tied inactive\n", ci->name.c_str(ctx));
+        const std::string ce_type = str_or_default(ci->params, ctx->id("CE_TYPE"), "SYNC");
+        const bool ce_type_async = ce_type == "ASYNC";
+        if (!ce_type_async && ce_type != "SYNC")
+            log_error("BUFMRCE '%s': CE_TYPE must be \"SYNC\" or \"ASYNC\", not \"%s\"\n", ci->name.c_str(ctx),
+                      ce_type.c_str());
+        const bool init_out = int_or_default(ci->params, ctx->id("INIT_OUT"), 0) != 0;
+
+        push(uarch->tile_name(ci->bel.tile));
+        push("BUFMRCE.BUFMRCE_X0Y" + std::to_string(xy.y));
+        write_bit("IN_USE");
+        write_bit("ZINV_CE", ce_is_constant || !ce_inverted);
+        write_bit("CE_TYPE.ASYNC", ce_type_async);
+        write_bit("INIT_OUT", init_out);
+        pop();
+        pop();
+    }
+
     void write_bufio(CellInfo *ci)
     {
         // Site name is BUFIO_X0Y<y> and the feature is BUFIO_Y<y>, where the
@@ -5698,6 +5748,9 @@ struct FasmBackend
                 blank();
             } else if (ci->type == id_BUFR_BUFR && is_placed) {
                 write_bufr(ci);
+                blank();
+            } else if (ci->type == id_BUFMRCE && is_placed) {
+                write_bufmrce(ci);
                 blank();
             } else if (ci->type == id_BUFIO_BUFIO && is_placed) {
                 write_bufio(ci);
