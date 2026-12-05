@@ -18,6 +18,16 @@
  *       within 5%, 10% and 20% of the clock period of the worst slack; and, as a measure that does not move with
  *       each placement's own worst slack, of those with slack below fixed fractions of the period.
  *    3. Long hops.  The connections on the N worst paths longer than 50 tiles, and the longest.
+    4. Congestion against wire capacity.  Each net's wire demand is estimated from its bounding box (RUDY: the
+       horizontal wire, q(n) x (width - 1), spread evenly over the box, and the vertical likewise, q(n) the
+       Steiner/HPWL ratio for n pins, Cheng's table) and summed over bins of B x B tiles (-o place-metrics-bin, 6:
+       a hex length).  A bin's supply is its INT (switchbox) tiles times one switchbox's wire, in tile crossings per
+       direction, counted from the 7-series INT tile: singles, doubles, quads, hexes, straight and diagonal, and a
+       share of the long lines.  Input pins likewise against the switchbox's input muxes.  Reported: the
+       distribution of demand / supply over the bins, the bins above 80% and 100%, the overflow (demand above
+       supply, as a share of all demand), the hottest bins, and the congestion the critical connections cross (the
+       mean utilisation over each critical connection's box).  -o place-metrics-heat=<file> writes every bin.
+    5. Legality.  Logic tiles the slice rules refuse (zero for a legal placement).
  *
  *  Nothing here changes the design.  With -o place-metrics-arcs=<file> every timed connection is also written, one
  *  per line, for analysis outside, and with -o place-metrics-hops=<file> every hop of the N paths; with -o arc-delays=<file> as well, the predicted delay and slack of each connection
@@ -40,6 +50,9 @@
 
 #include "extra_data.h"
 #include "xilinx.h"
+
+#define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
+#include "himbaechel_constids.h"
 
 NEXTPNR_NAMESPACE_BEGIN
 
@@ -542,6 +555,191 @@ void XilinxImpl::place_metrics()
                          have_ref ? stringf("[%c%c] ", ref_tag(h.driver), ref_tag(h.sink)).c_str() : "",
                          ctx->nameOf(h.sink), h.sink_port.c_str(ctx));
     }
+    // ---- 4. congestion against wire capacity ----
+    {
+        int bin = 6;
+        if (args.options.count("place-metrics-bin"))
+            bin = std::max(1, std::atoi(args.options.at("place-metrics-bin").as<std::string>().c_str()));
+        const int W = ctx->chip_info->width, H = ctx->chip_info->height;
+        const int BW = (W + bin - 1) / bin, BH = (H + bin - 1) / bin;
+        // One 7-series switchbox (INT_L/INT_R), in tile crossings per direction of the wires that start there:
+        //   horizontal: singles EL1 ER1 WL1 WR1 4 x 1 each (16), doubles EE2 WW2 4 x 2 (16), quads EE4 WW4 4 x 4 (32),
+        //               diagonal doubles NE2 NW2 SE2 SW2 4 x 1 (16), diagonal hexes 4 x 2 (32), long lines LH ~6
+        //   vertical:   singles NL1 NR1 SL1 SR1 (16), doubles NN2 SS2 (16), hexes NN6 SS6 4 x 6 (48), diagonal
+        //               doubles (16), diagonal hexes 4 x 4 (64), long lines LV/LVB ~15
+        //   input pins: IMUX 48, BYP 8, FAN 8
+        // Approximate (the long lines are reachable only every few tiles); the same for every placement compared.
+        const double cap_h = 118, cap_v = 175, cap_pin = 64;
+        std::vector<double> ch(BW * BH, 0), cv(BW * BH, 0), cp(BW * BH, 0), dh(BW * BH, 0), dv(BW * BH, 0),
+                dp(BW * BH, 0);
+        int int_tiles = 0;
+        for (int t = 0; t < ctx->chip_info->tile_insts.ssize(); t++) {
+            const std::string tt = IdString(chip_tile_info(ctx->chip_info, t).type_name).str(ctx);
+            const bool is_switchbox = tt == "INT_L" || tt == "INT_R" || tt.rfind("INT_L_", 0) == 0 && tt.find("SLV") != std::string::npos ||
+                                      tt.rfind("INT_R_", 0) == 0 && tt.find("SLV") != std::string::npos;
+            if (!is_switchbox)
+                continue;
+            const int b = (t / W / bin) * BW + (t % W) / bin;
+            ch[b] += cap_h;
+            cv[b] += cap_v;
+            cp[b] += cap_pin;
+            int_tiles++;
+        }
+        // Cheng's Steiner/HPWL ratio for n pins
+        auto q_of = [](int n) {
+            static const double q[] = {1, 1, 1, 1, 1.0828, 1.1536, 1.2206, 1.2823, 1.3385, 1.3991, 1.4493,
+                                       1.4974, 1.5455, 1.5937, 1.6418, 1.6899, 1.7304, 1.7709, 1.8114, 1.8519,
+                                       1.8924, 1.9288, 1.9652, 2.0015, 2.0379, 2.0743, 2.1061, 2.1379, 2.1698,
+                                       2.2016, 2.2334, 2.2646, 2.2958, 2.3271, 2.3583, 2.3895, 2.4187, 2.4479,
+                                       2.4772, 2.5064, 2.5356, 2.5610, 2.5864, 2.6117, 2.6371, 2.6625, 2.6887,
+                                       2.7148, 2.7410, 2.7671, 2.7933};
+            return n <= 50 ? q[n] : 2.7933 + 0.02616 * (n - 50);
+        };
+        auto overlap = [](int a0, int a1, int b0, int b1) { return std::max(0, std::min(a1, b1) - std::max(a0, b0) + 1); };
+        int nets_counted = 0;
+        for (auto &net : ctx->nets) {
+            const NetInfo *ni = net.second.get();
+            if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId() || ni->users.entries() == 0)
+                continue;
+            // the global clock network and the constants have wire of their own
+            const IdString dt = ni->driver.cell->type;
+            if (dt.in(id_BUFGCTRL, id_BUFHCE_BUFHCE) || ni->name == ctx->id("$PACKER_GND_NET") ||
+                ni->name == ctx->id("$PACKER_VCC_NET"))
+                continue;
+            Loc d = ctx->getBelLocation(ni->driver.cell->bel);
+            int x0 = d.x, x1 = d.x, y0 = d.y, y1 = d.y, n = 1;
+            for (auto &usr : ni->users) {
+                if (usr.cell->bel == BelId())
+                    continue;
+                Loc u = ctx->getBelLocation(usr.cell->bel);
+                x0 = std::min(x0, u.x);
+                x1 = std::max(x1, u.x);
+                y0 = std::min(y0, u.y);
+                y1 = std::max(y1, u.y);
+                n++;
+                dp[(u.y / bin) * BW + u.x / bin] += 1;
+            }
+            if (n < 2)
+                continue;
+            nets_counted++;
+            const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+            const double q = q_of(n);
+            const double per_tile_h = q * (w - 1) / double(w * h), per_tile_v = q * (h - 1) / double(w * h);
+            for (int by = y0 / bin; by <= y1 / bin; by++) {
+                const int oy = overlap(y0, y1, by * bin, by * bin + bin - 1);
+                for (int bx = x0 / bin; bx <= x1 / bin; bx++) {
+                    const int area = oy * overlap(x0, x1, bx * bin, bx * bin + bin - 1);
+                    dh[by * BW + bx] += per_tile_h * area;
+                    dv[by * BW + bx] += per_tile_v * area;
+                }
+            }
+        }
+        std::vector<double> uh, uv, up, umax;
+        std::vector<double> u_of_bin(BW * BH, 0);
+        double over = 0, total = 0;
+        int hot80 = 0, hot100 = 0, pin100 = 0, bins = 0;
+        for (int b = 0; b < BW * BH; b++) {
+            if (ch[b] <= 0)
+                continue;
+            bins++;
+            const double a = dh[b] / ch[b], v = dv[b] / cv[b], pn = dp[b] / cp[b];
+            uh.push_back(a);
+            uv.push_back(v);
+            up.push_back(pn);
+            const double m = std::max(a, v);
+            umax.push_back(m);
+            u_of_bin[b] = m;
+            hot80 += m > 0.8;
+            hot100 += m > 1.0;
+            pin100 += pn > 1.0;
+            over += std::max(0.0, dh[b] - ch[b]) + std::max(0.0, dv[b] - cv[b]);
+            total += dh[b] + dv[b];
+        }
+        auto pct = [](std::vector<double> v, double p) {
+            if (v.empty())
+                return 0.0;
+            std::sort(v.begin(), v.end());
+            return v[std::min(v.size() - 1, size_t(p * (v.size() - 1) + 0.5))];
+        };
+        auto meanv = [](const std::vector<double> &v) {
+            double t = 0;
+            for (double x : v)
+                t += x;
+            return v.empty() ? 0.0 : t / v.size();
+        };
+        std::fprintf(out, "\n== 4. congestion against wire capacity (bins of %d x %d tiles, %d with switchboxes; %d INT tiles; %d nets) ==\n",
+                     bin, bin, bins, int_tiles, nets_counted);
+        std::fprintf(out, "utilisation     mean    p50    p90    p99    max\n");
+        std::fprintf(out, "horizontal    %6.3f %6.3f %6.3f %6.3f %6.3f\n", meanv(uh), pct(uh, .5), pct(uh, .9), pct(uh, .99),
+                     pct(uh, 1));
+        std::fprintf(out, "vertical      %6.3f %6.3f %6.3f %6.3f %6.3f\n", meanv(uv), pct(uv, .5), pct(uv, .9), pct(uv, .99),
+                     pct(uv, 1));
+        std::fprintf(out, "input pins    %6.3f %6.3f %6.3f %6.3f %6.3f\n", meanv(up), pct(up, .5), pct(up, .9), pct(up, .99),
+                     pct(up, 1));
+        std::fprintf(out, "bins over 80%%: %d, over 100%%: %d (wire); over 100%% input pins: %d; overflow %.2f%% of demand\n",
+                     hot80, hot100, pin100, total > 0 ? 100.0 * over / total : 0.0);
+        // the congestion the critical connections must cross: mean utilisation over each one's box
+        std::vector<double> crit_u;
+        const delay_t crit_limit = worst_slack + delay_t(0.1 * period);
+        for (auto &c : conns) {
+            if (c.slack > crit_limit)
+                continue;
+            const Loc a = ctx->getBelLocation(c.net->driver.cell->bel), b = ctx->getBelLocation(c.usr->cell->bel);
+            double t = 0;
+            int k = 0;
+            for (int by = std::min(a.y, b.y) / bin; by <= std::max(a.y, b.y) / bin; by++)
+                for (int bx = std::min(a.x, b.x) / bin; bx <= std::max(a.x, b.x) / bin; bx++) {
+                    t += u_of_bin[by * BW + bx];
+                    k++;
+                }
+            crit_u.push_back(k ? t / k : 0);
+        }
+        std::fprintf(out, "critical connections (slack within 10%% of the period of the worst): %d; utilisation they cross: mean %.3f p90 %.3f max %.3f\n",
+                     int(crit_u.size()), meanv(crit_u), pct(crit_u, .9), pct(crit_u, 1));
+        std::vector<int> order;
+        for (int b = 0; b < BW * BH; b++)
+            if (ch[b] > 0)
+                order.push_back(b);
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return u_of_bin[a] > u_of_bin[b]; });
+        std::fprintf(out, "hottest bins (tile x, y of the corner: horizontal / vertical / input pins):");
+        for (size_t i = 0; i < std::min<size_t>(8, order.size()); i++) {
+            const int b = order[i];
+            std::fprintf(out, " (%d,%d) %.2f/%.2f/%.2f", (b % BW) * bin, (b / BW) * bin, dh[b] / ch[b], dv[b] / cv[b],
+                         dp[b] / cp[b]);
+        }
+        std::fprintf(out, "\n");
+        std::fprintf(out, "MERIT congestion uh_p99 %.4f uv_p99 %.4f umax_p99 %.4f over80 %d over100 %d overflow_pct %.4f crit_u_mean %.4f crit_u_p90 %.4f pins_p99 %.4f\n",
+                     pct(uh, .99), pct(uv, .99), pct(umax, .99), hot80, hot100, total > 0 ? 100.0 * over / total : 0.0,
+                     meanv(crit_u), pct(crit_u, .9), pct(up, .99));
+        if (args.options.count("place-metrics-heat")) {
+            const std::string heat_path = args.options.at("place-metrics-heat").as<std::string>();
+            std::ofstream heat(heat_path);
+            if (!heat)
+                log_error("cannot write place-metrics-heat file '%s'\n", heat_path.c_str());
+            heat << "#x\ty\tcap_h\tcap_v\tcap_pin\tdem_h\tdem_v\tdem_pin\n";
+            for (int b = 0; b < BW * BH; b++)
+                heat << (b % BW) * bin << '\t' << (b / BW) * bin << '\t' << ch[b] << '\t' << cv[b] << '\t' << cp[b] << '\t'
+                     << dh[b] << '\t' << dv[b] << '\t' << dp[b] << '\n';
+        }
+    }
+
+    // ---- 5. legality ----
+    {
+        pool<int> seen;
+        int tiles = 0, illegal = 0;
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            if (ci->bel == BelId() || !is_logic_tile(ci->bel) || seen.count(ci->bel.tile))
+                continue;
+            seen.insert(ci->bel.tile);
+            tiles++;
+            illegal += !ctx->isBelLocationValid(ci->bel);
+        }
+        std::fprintf(out, "\n== 5. legality ==\nlogic tiles used %d, refused by the slice rules %d\n", tiles, illegal);
+        std::fprintf(out, "MERIT timing est_fmax %.3f wns_ns %.4f legal_bad_tiles %d\n", 1000.0 / (period_ns - worst_ns),
+                     worst_ns, illegal);
+    }
+
     const bool written = !std::ferror(out);
     if (std::fclose(out) != 0 || !written)
         log_error("could not write place-metrics file '%s'\n", path.c_str());
