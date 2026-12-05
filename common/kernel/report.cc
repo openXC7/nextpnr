@@ -29,20 +29,28 @@ dict<IdString, std::pair<int, int>> get_utilization(const Context *ctx)
 {
     // Sort by Bel type
     dict<IdString, std::pair<int, int>> result;
+    pool<BelId> counted_bels;
     for (auto &cell : ctx->cells) {
         // Count a placed cell on the bel it occupies. The packer renames an
         // IDDR to ILOGICE3_IFF and binds it to the site's IFF bel; on a High
         // Performance bank that bel is ILOGICE2, so the cell type and the bel
         // type are not the same resource. An unplaced cell still counts as its
         // type: the report test creates the constant drivers and does not
-        // place them.
+        // place them. Two bels can be one resource of the device (a 5-input
+        // LUT inside a 6-input LUT): both cells count on the bel the
+        // architecture names for it, and that bel counts once.
         const CellInfo *ci = cell.second.get();
         const bool cell_is_placed = ci->bel != BelId();
         IdString bucket;
-        if (cell_is_placed)
-            bucket = ctx->getBelBucketForBel(ci->bel);
-        else
+        if (cell_is_placed) {
+            const BelId counted_bel = ctx->getBelUtilisationBel(ci->bel);
+            const bool bel_already_counted = !counted_bels.insert(counted_bel).second;
+            if (bel_already_counted)
+                continue;
+            bucket = ctx->getBelBucketForBel(counted_bel);
+        } else {
             bucket = ctx->getBelBucketForCellType(ci->type);
+        }
         result[ctx->getBelBucketName(bucket)].first++;
     }
     for (auto bel : ctx->getBels()) {

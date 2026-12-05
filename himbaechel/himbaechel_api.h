@@ -90,6 +90,10 @@ struct HimbaechelAPI
     // of the chipdb's hidden flag: the generic architecture API's getBelHidden,
     // passed through to the uarch.  It does not affect placement.
     virtual bool getBelHidden(BelId bel) const { return false; }
+    // The bel that a cell on this bel counts on in the device utilisation:
+    // the generic architecture API's getBelUtilisationBel, passed through to
+    // the uarch.  It does not affect placement.
+    virtual BelId getBelUtilisationBel(BelId bel) const { return bel; }
 
     // --- Wire and pip functions ---
     // Called when a wire/pip is placed/unplaced (with net=nullptr for a unbind)

@@ -308,6 +308,7 @@ struct XilinxImpl : HimbaechelAPI
     pool<BelId> uncounted_bels;
     void init_part_resources();
     bool getBelHidden(BelId bel) const override;
+    BelId getBelUtilisationBel(BelId bel) const override;
     void check_part_limits() const;
 
     std::vector<XilinxCellTags> cell_tags;

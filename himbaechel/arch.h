@@ -539,6 +539,7 @@ struct Arch : BaseArch<ArchRanges>
         const bool hidden_in_chipdb = chip_bel_info(chip_info, bel).flags & BelDataPOD::FLAG_HIDDEN;
         return hidden_in_chipdb || uarch->getBelHidden(bel);
     }
+    BelId getBelUtilisationBel(BelId bel) const final { return uarch->getBelUtilisationBel(bel); }
 
     // -------------------------------------------------
 

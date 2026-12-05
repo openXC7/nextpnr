@@ -221,6 +221,15 @@ Should this bel be hidden from utilities?
 
 *BaseArch default: returns false*
 
+### BelId getBelUtilisationBel(BelId bel) const
+
+The bel that a cell placed on this bel counts on in the device utilisation.
+Two bels that are one resource of the device (a 5-input LUT inside a 6-input
+LUT) return the same bel, and that resource counts once however many cells
+it holds.
+
+*BaseArch default: returns bel*
+
 ### BelAttrsRangeT getBelAttrs(BelId bel) const
 
 Return the attributes for that bel. Bel attributes are only informal. They are displayed by the GUI but are otherwise

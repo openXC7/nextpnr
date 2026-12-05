@@ -21,6 +21,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
 #include "nextpnr.h"
@@ -311,4 +312,105 @@ TEST_F(XilinxPartResourcesTest, a_used_gtp_or_xadc_pad_counts_in_pad_used)
         rows = utilization_rows(ctx);
         EXPECT_EQ(rows.at("PAD").second, 2) << device;
     }
+}
+
+// SLICE_LUTX available counts each LUT once (its LUT6 bel), so used counts the
+// LUTs that hold a cell: a LUT6 and a LUT5 that share one LUT are one LUT used.
+// Counted by cell, the pair was two, and a design whose LUTs all fit could
+// report more LUTs used than the part has.
+class XilinxLutUtilisationTest : public ::testing::Test
+{
+  protected:
+    virtual void SetUp()
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7a35tcsg324-1";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = static_cast<XilinxImpl *>(ctx->uarch.get());
+        for (int i = 0; i < 6; i++)
+            nets.push_back(ctx->createNet(ctx->idf("n%d", i)));
+    }
+
+    virtual void TearDown() { delete ctx; }
+
+    // A packed LUT reading the first `inputs` nets on A1..
+    CellInfo *lut(const char *name, int inputs)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_SLICE_LUTX);
+        const IdString pins[] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+        for (int i = 0; i < inputs; i++) {
+            ci->addInput(pins[i]);
+            ci->connectPort(pins[i], nets.at(i));
+        }
+        ci->addOutput(id_O6);
+        ci->connectPort(id_O6, ctx->createNet(ctx->idf("%s_o", name)));
+        return ci;
+    }
+
+    // The bel of the given name in the first logic tile
+    BelId logic_bel(const char *name)
+    {
+        IdString want = ctx->id(name);
+        for (BelId bel : ctx->getBels())
+            if (xil->is_logic_tile(bel) && ctx->getBelName(bel)[1] == want)
+                return bel;
+        return BelId();
+    }
+
+    void tag_cells()
+    {
+        ctx->assignArchInfo();
+        xil->assign_cell_tags();
+        xil->cell_tags_set = true;
+    }
+
+    ArchArgs chipArgs;
+    Context *ctx;
+    XilinxImpl *xil;
+    std::vector<NetInfo *> nets;
+};
+
+TEST_F(XilinxLutUtilisationTest, a_lut6_and_a_lut5_in_one_lut_count_once)
+{
+    CellInfo *six = lut("six", 5);
+    CellInfo *five = lut("five", 5);
+    tag_cells();
+    BelId a6 = logic_bel("SLICE_X0Y0.A6LUT");
+    BelId a5 = logic_bel("SLICE_X0Y0.A5LUT");
+    ASSERT_NE(a6, BelId());
+    ASSERT_NE(a5, BelId());
+    ctx->bindBel(a6, six, STRENGTH_LOCKED);
+    ctx->bindBel(a5, five, STRENGTH_LOCKED);
+    // The placer accepts the pair: five shared inputs, one output each.
+    EXPECT_TRUE(ctx->isBelLocationValid(a6));
+    auto rows = utilization_rows(*ctx);
+    ASSERT_EQ(rows.count("SLICE_LUTX"), 1u);
+    EXPECT_EQ(rows.at("SLICE_LUTX").first, 20800);
+    EXPECT_EQ(rows.at("SLICE_LUTX").second, 1);
+}
+
+TEST_F(XilinxLutUtilisationTest, a_lut6_with_six_inputs_and_a_lut5_take_two_luts)
+{
+    CellInfo *six = lut("six", 6);
+    CellInfo *five = lut("five", 5);
+    tag_cells();
+    BelId a6 = logic_bel("SLICE_X0Y0.A6LUT");
+    BelId a5 = logic_bel("SLICE_X0Y0.A5LUT");
+    BelId b5 = logic_bel("SLICE_X0Y0.B5LUT");
+    ASSERT_NE(a6, BelId());
+    ASSERT_NE(a5, BelId());
+    ASSERT_NE(b5, BelId());
+    ctx->bindBel(a6, six, STRENGTH_LOCKED);
+    ctx->bindBel(a5, five, STRENGTH_LOCKED);
+    // A LUT6 that reads six inputs leaves no room for a LUT5 in its LUT.
+    EXPECT_FALSE(ctx->isBelLocationValid(a6));
+    ctx->unbindBel(a5);
+    ctx->bindBel(b5, five, STRENGTH_LOCKED);
+    EXPECT_TRUE(ctx->isBelLocationValid(a6));
+    // A LUT5 alone in a LUT uses that LUT.
+    auto rows = utilization_rows(*ctx);
+    ASSERT_EQ(rows.count("SLICE_LUTX"), 1u);
+    EXPECT_EQ(rows.at("SLICE_LUTX").second, 2);
 }

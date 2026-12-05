@@ -171,6 +171,7 @@ template <typename R> struct BaseArch : ArchAPI<R>
     }
 
     virtual bool getBelHidden(BelId /*bel*/) const override { return false; }
+    virtual BelId getBelUtilisationBel(BelId bel) const override { return bel; }
 
     virtual bool getBelGlobalBuf(BelId /*bel*/) const override { return false; }
     virtual bool checkBelAvail(BelId bel) const override { return getBoundBelCell(bel) == nullptr; };

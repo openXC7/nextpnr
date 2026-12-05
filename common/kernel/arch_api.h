@@ -61,6 +61,7 @@ template <typename R> struct ArchAPI : BaseCtx
     virtual CellInfo *getConflictingBelCell(BelId bel) const = 0;
     virtual IdString getBelType(BelId bel) const = 0;
     virtual bool getBelHidden(BelId bel) const = 0;
+    virtual BelId getBelUtilisationBel(BelId bel) const = 0;
     virtual typename R::BelAttrsRangeT getBelAttrs(BelId bel) const = 0;
     virtual WireId getBelPinWire(BelId bel, IdString pin) const = 0;
     virtual PortType getBelPinType(BelId bel, IdString pin) const = 0;

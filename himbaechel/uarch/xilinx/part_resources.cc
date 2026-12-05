@@ -140,6 +140,21 @@ bool XilinxImpl::getBelHidden(BelId bel) const
     return uncounted_bels.count(bel) != 0;
 }
 
+BelId XilinxImpl::getBelUtilisationBel(BelId bel) const
+{
+    // A cell on the LUT5 half uses the LUT it is in, the one its LUT6 bel
+    // stands for: a LUT6 and a LUT5 that share a LUT count as one LUT used.
+    Loc loc = ctx->getBelLocation(bel);
+    const bool is_lut5_half = ctx->getBelType(bel) == id_SLICE_LUTX && (loc.z & 0xF) == BEL_5LUT;
+    if (is_lut5_half) {
+        loc.z = (loc.z & ~0xF) | BEL_6LUT;
+        BelId lut6_half = ctx->getBelByLocation(loc);
+        NPNR_ASSERT(lut6_half != BelId());
+        return lut6_half;
+    }
+    return bel;
+}
+
 // After packing: the LUTs, flip-flops, DSPs and block RAMs a design needs are
 // its cells, as Vivado counts them (its DRC UTLZ-1 refuses 20801 LUT cells on
 // an xc7a35t even when two of them could share a LUT; a RAMB18E1 is half a

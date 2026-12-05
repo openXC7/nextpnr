@@ -30,15 +30,21 @@ void print_utilisation(const Context *ctx)
 {
     // Sort by Bel type
     std::map<IdString, int> used_types;
+    pool<BelId> counted_bels;
     for (auto &cell : ctx->cells) {
         // Same rule as the JSON report. Packing has already bound the IO cells.
         const CellInfo *ci = cell.second.get();
         const bool cell_is_placed = ci->bel != BelId();
         IdString bucket;
-        if (cell_is_placed)
-            bucket = ctx->getBelBucketForBel(ci->bel);
-        else
+        if (cell_is_placed) {
+            const BelId counted_bel = ctx->getBelUtilisationBel(ci->bel);
+            const bool bel_already_counted = !counted_bels.insert(counted_bel).second;
+            if (bel_already_counted)
+                continue;
+            bucket = ctx->getBelBucketForBel(counted_bel);
+        } else {
             bucket = ctx->getBelBucketForCellType(ci->type);
+        }
         used_types[ctx->getBelBucketName(bucket)]++;
     }
     std::map<IdString, int> available_types;
