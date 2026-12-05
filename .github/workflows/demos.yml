@@ -245,6 +245,19 @@ jobs:
             die: xc7vx485t
             timeout: 90
 
+          # A pad clock to a BUFG next to a BUFR elsewhere in the design.
+          # With any BUFR in the design the router used to take the pad's way
+          # to the BUFG through an unused BUFR site that nobody configures (a
+          # dead clock); the check step below fails on such a route.
+          - name: cmoda7-bufr-bufg
+            tier: essential
+            source: example
+            design: cmoda7-bufr-bufg
+            family: artix7
+            part: xc7a35tcpg236-1
+            die: xc7a50t
+            timeout: 60
+
           # ROUTES NOW.  This was a recorded P&R failure: the design could not
           # be routed, on the hypothesis that three signals contend for two
           # slice exits once a carry packs with a 5FF.  With the placer
@@ -1211,6 +1224,12 @@ jobs:
       - name: HP-bank parity against the legacy flow
         if: always() && matrix.name == 'vc707-johnson' && env.PNR_KNOWN_FAILURE != '1'
         run: nextpnr/.github/scripts/check-vc707-iob-parity.sh "${{ matrix.name }}.fasm"
+
+      # A clock routed through an unused BUFR site carries nothing on
+      # hardware; see examples/cmoda7-bufr-bufg.
+      - name: No clock through an unused BUFR
+        if: always() && matrix.name == 'cmoda7-bufr-bufg'
+        run: nextpnr/.github/scripts/check-bufr-routethru.sh "${{ matrix.name }}.fasm"
 
       - name: Upload outputs
         if: always()
