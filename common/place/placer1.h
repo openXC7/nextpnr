@@ -39,6 +39,14 @@ struct Placer1Cfg
     // cost each has recently saved.  Cells are critical at placer1/directedCrit (default 0.8) or above.
     bool directed_moves = false;
     float directed_crit = 0.8;
+    // the refinement after an analytic placer: its starting temperature, its move window, the passes over the cells
+    // per temperature, the exponent of the criticalities in the timing cost, and the timing cost's weight against the
+    // wirelength's (lambda). (From pmnmalo/nextpnr-spartan, where the Spartan-3E refines by a warm annealing.)
+    float refineTemp = 1e-7;
+    int refineDiameter = 3;
+    int passes = 15;
+    float critExp = 8;
+    float lambda = 0.5;
 };
 
 extern bool placer1(Context *ctx, Placer1Cfg cfg);
