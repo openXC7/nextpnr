@@ -81,6 +81,12 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("delay-matrix", po::value<std::string>(),
                            "interconnect delay model: on by default (measured per tile offset); 'off' uses the "
                            "tuned formula; a path caches the table there; 'build' rebuilds it fresh (the default)");
+    specific.add_options()("heap-refine", po::value<std::string>(),
+                           "HeAP's refinement after legalisation, placer1's annealing: window,passes[,temperature"
+                           "[,crit-exponent[,timing-weight]]] (default 3,15,1e-7,8,0.5: greedy in a 3-tile window). "
+                           "pmnmalo/nextpnr-spartan's 7-series uses 20,30; its Spartan-3E 30,30,1e-2,4,0.9");
+    specific.add_options()("heap-hpwl", po::value<std::string>(),
+                           "HeAP's wirelength weights across,up/down (default 2,1)");
     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
@@ -132,6 +138,10 @@ po::options_description XilinxImpl::getUArchOptions()
                            "predicted delay, slack) to this file");
     specific.add_options()("place-metrics-hops", po::value<std::string>(),
                            "with -o place-metrics: also write every hop of the worst paths to this file");
+    specific.add_options()("place-metrics-bin", po::value<std::string>(),
+                           "with -o place-metrics: the side in tiles of the bins the congestion measure sums over (default 6)");
+    specific.add_options()("place-metrics-heat", po::value<std::string>(),
+                           "with -o place-metrics: write every bin's wire and pin supply and demand to this file");
     specific.add_options()("place-metrics-hops-paths", po::value<std::string>(),
                            "number of worst paths in the -o place-metrics-hops file (default: as place-metrics-paths)");
     specific.add_options()("prerouted", po::value<std::string>(),
@@ -1358,6 +1368,21 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
+    if (ctx->args.options.count("heap-hpwl")) {
+        const std::string v = ctx->args.options["heap-hpwl"].as<std::string>();
+        if (sscanf(v.c_str(), "%d,%d", &cfg.hpwl_scale_x, &cfg.hpwl_scale_y) != 2)
+            log_error("-o heap-hpwl wants across,up/down (two integers), not '%s'\n", v.c_str());
+    }
+    if (ctx->args.options.count("heap-refine")) {
+        const std::string v = ctx->args.options["heap-refine"].as<std::string>();
+        int n = sscanf(v.c_str(), "%d,%d,%f,%f,%f", &cfg.refineDiameter, &cfg.refinePasses, &cfg.refineTemp,
+                       &cfg.refineCritExp, &cfg.refineLambda);
+        if (n < 2)
+            log_error("-o heap-refine wants window,passes[,temperature[,crit-exponent[,timing-weight]]], not '%s'\n",
+                      v.c_str());
+        log_info("HeAP refinement: window %d, %d passes, temperature %g, criticality exponent %g, timing weight %g\n",
+                 cfg.refineDiameter, cfg.refinePasses, cfg.refineTemp, cfg.refineCritExp, cfg.refineLambda);
+    }
     // command.cc stores the generic HeAP default when --placer-heap-beta is
     // absent, as the text std::to_string(0.9), so the setting is always
     // present.  This arch wants 0.5 in that case.  Any other value came from
