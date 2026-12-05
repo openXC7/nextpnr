@@ -37,7 +37,9 @@ NEXTPNR_NAMESPACE_BEGIN
 #ifdef DEBUG_VALIDITY
 #define DBG() log_info("invalid: %s %d\n", __FILE__, __LINE__)
 #else
-#define DBG()
+// the line of the rule that last found a logic tile illegal, for explain_invalid_logic_tile()
+static thread_local int xc7_invalid_line = 0;
+#define DBG() (xc7_invalid_line = __LINE__)
 #endif
 
 bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus &lts) const
@@ -651,12 +653,25 @@ void XilinxImpl::explain_invalid_logic_tile(BelId bel) const
         if (tile_is_legal_without_it)
             culprits.push_back(ci);
     }
+    // the rule the whole tile fails (the line in this file)
+    {
+        LogicTileStatus whole = lts;
+        for (auto &eight : whole.eights)
+            eight.dirty = true;
+        for (auto &half : whole.halfs)
+            half.dirty = true;
+        xc7_invalid_line = 0;
+        xc7_logic_tile_valid(bel_tile_type(bel), whole);
+    }
+    const int rule_line = xc7_invalid_line;
     const bool no_single_cell_is_to_blame = culprits.empty();
     if (no_single_cell_is_to_blame)
         culprits = cells;
     std::string names;
     for (CellInfo *ci : culprits)
-        names += stringf("%s'%s' (%s)", names.empty() ? "" : ", ", ctx->nameOf(ci), ctx->nameOfBel(ci->bel));
+        names += stringf("%s'%s' %s (%s)", names.empty() ? "" : ", ", ctx->nameOf(ci), ci->type.c_str(ctx),
+                         ctx->nameOfBel(ci->bel));
+    names += stringf(" [rule at line %d%s]", rule_line, no_single_cell_is_to_blame ? ", no single culprit" : "");
     // Under --force the placer goes on after a failed check and only warns; a
     // nonfatal error here would still make the run exit with 1.
     const bool the_run_goes_on = ctx->force;
@@ -773,6 +788,59 @@ bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
 {
     CellInfo *root = getClusterRootCell(cluster);
     const bool is_a_bram_cascade = root->type == id_RAMB36E1_RAMB36E1;
+    // A carry chain's positions are written for the first slice of a logic tile.  The second slice
+    // has the same carry column, sixty-four z positions up; Vivado uses both.
+    // Only for a placement given from outside (or -o carry-both-slices=1): on one trial the placer's own
+    // result was worse with the choice (60.85 against 68.23 MHz), for reasons not yet found.
+    const bool both_slices = ctx->args.options.count("preplaced") || ctx->args.options.count("carry-both-slices");
+    const bool is_a_carry_chain = both_slices && root->type == id_CARRY4 && root->constr_abs_z;
+    if (is_a_carry_chain) {
+        Loc root_loc = ctx->getBelLocation(root_bel);
+        const int second = (root_loc.z >> 4) >= 4 ? (4 << 4) : 0;
+        {
+            static const bool dbg = getenv("NPNR_CARRY_DBG") != nullptr;
+            placement.clear();
+            root_loc.z = root->constr_z + second;
+            root_bel = ctx->getBelByLocation(root_loc);
+            if (root_bel == BelId() || !ctx->isValidBelForCellType(root->type, root_bel))
+                return false;
+            placement.emplace_back(root, root_bel);
+            // The packer writes block k of a chain at row -(k + k/25): one row skipped every 25 blocks, a
+            // guess at where the rows without logic fall.  Where they really fall depends on the root's
+            // row, so block k goes to the k-th row above the root that has a carry.
+            std::vector<int> row_of_block{root_loc.y};
+            auto row_for = [&](int constr_y) {
+                const int dy = -constr_y, k = dy - dy / 26;
+                while (int(row_of_block.size()) <= k) {
+                    int y = row_of_block.back() - 1;
+                    for (int tries = 0; tries < 4 && y >= 0; tries++, y--)
+                        if (ctx->getBelByLocation(Loc(root_loc.x, y, root_loc.z)) != BelId())
+                            break;
+                    row_of_block.push_back(y);
+                }
+                return row_of_block.at(k);
+            };
+            for (CellInfo *child : root->constr_children) {
+                Loc loc;
+                loc.x = root_loc.x + child->constr_x;
+                loc.y = child->constr_y <= 0 ? row_for(child->constr_y) : root_loc.y + child->constr_y;
+                if (loc.y < 0)
+                    return false;
+                loc.z = child->constr_abs_z ? child->constr_z + second : root_loc.z + child->constr_z;
+                BelId bel = ctx->getBelByLocation(loc);
+                if (bel == BelId() || !ctx->isValidBelForCellType(child->type, bel)) {
+                    if (dbg)
+                        log_info("carry chain %s at %s: %s %s (offset %d,%d z %d%s) has no bel at %d,%d,%d%s\n",
+                                 ctx->nameOf(root), ctx->nameOfBel(root_bel), child->type.c_str(ctx), ctx->nameOf(child),
+                                 child->constr_x, child->constr_y, child->constr_z, child->constr_abs_z ? " abs" : "",
+                                 loc.x, loc.y, loc.z, bel == BelId() ? "" : " of its type");
+                    return false;
+                }
+                placement.emplace_back(child, bel);
+            }
+            return true;
+        }
+    }
     if (!is_a_bram_cascade)
         return HimbaechelAPI::getClusterPlacement(cluster, root_bel, placement);
     const bool root_bel_fits = ctx->isValidBelForCellType(root->type, root_bel);

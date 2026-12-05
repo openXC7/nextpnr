@@ -81,6 +81,12 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("delay-matrix", po::value<std::string>(),
                            "interconnect delay model: on by default (measured per tile offset); 'off' uses the "
                            "tuned formula; a path caches the table there; 'build' rebuilds it fresh (the default)");
+    specific.add_options()("heap-refine", po::value<std::string>(),
+                           "HeAP's refinement after legalisation, placer1's annealing: window,passes[,temperature"
+                           "[,crit-exponent[,timing-weight]]] (default 3,15,1e-7,8,0.5: greedy in a 3-tile window). "
+                           "pmnmalo/nextpnr-spartan's 7-series uses 20,30; its Spartan-3E 30,30,1e-2,4,0.9");
+    specific.add_options()("heap-hpwl", po::value<std::string>(),
+                           "HeAP's wirelength weights across,up/down (default 2,1)");
     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
@@ -90,6 +96,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("preplaced-share", po::value<std::string>(),
+                           "with preplaced=: a placement from another tool (Vivado's): cells the file does not name may "
+                           "share tiles with those it does, and cells and clusters not legal where asked are placed freely");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -870,9 +879,17 @@ void XilinxImpl::resolve_user_bels()
 // again), used to be accepted in silence. Checked once placement is final.
 void XilinxImpl::check_user_bels() const
 {
+    // With -o preplaced-share the BELs are another tool's placement, taken where legal: a cell or cluster
+    // the placer had to free is counted, not an error.
+    const bool share = ctx->args.options.count("preplaced-share") != 0;
+    int kept = 0, moved = 0, replaced = 0;
     for (const auto &entry : user_bels) {
         auto found = ctx->cells.find(entry.first);
         const bool packer_replaced_the_cell = found == ctx->cells.end();
+        if (packer_replaced_the_cell && share) {
+            replaced++;
+            continue;
+        }
         if (packer_replaced_the_cell)
             log_error("cell '%s' has BEL '%s', but packing replaced the cell and does not keep its BEL\n",
                       entry.first.c_str(ctx), entry.second.first.c_str());
@@ -880,8 +897,14 @@ void XilinxImpl::check_user_bels() const
         const bool cell_is_placed = ci->bel != BelId();
         const std::string placed_at = cell_is_placed ? ctx->getBelName(ci->bel).str(ctx) : std::string();
         const bool cell_is_where_its_bel_says = placed_at == entry.second.second;
-        if (cell_is_where_its_bel_says)
+        if (cell_is_where_its_bel_says) {
+            kept++;
             continue;
+        }
+        if (share) {
+            moved++;
+            continue;
+        }
         const SiteIndex site = cell_is_placed ? get_bel_site(ci->bel) : SiteIndex();
         const bool placed_in_a_site =
                 cell_is_placed && site.site >= 0 && site.site < tile_extra_data(site.tile)->sites.ssize();
@@ -891,6 +914,10 @@ void XilinxImpl::check_user_bels() const
         log_error("cell '%s' has BEL '%s', but the placement put it at '%s'\n", ctx->nameOf(ci),
                   entry.second.first.c_str(), shown.c_str());
     }
+    if (share)
+        log_info("Pre-placed (shared): %d cell(s) on the reference bel, %d placed elsewhere (not legal there), "
+                 "%d replaced by packing.\n",
+                 kept, moved, replaced);
 }
 
 // -o preplaced=<file>: one line per cell, "<cell name>\t<bel name>", as
@@ -908,7 +935,12 @@ void XilinxImpl::apply_preplaced(bool verbose)
     std::ifstream in(path);
     if (!in)
         log_error("cannot read preplaced file '%s'\n", path.c_str());
-    int pinned = 0, missing = 0;
+    int pinned = 0, missing = 0, unknown = 0;
+    // -o preplaced-share=1: cells the file does not name may be placed beside those it does (a placement taken
+    // from another tool, with no routes to protect)
+    const bool share_tiles = args.options.count("preplaced-share") != 0;
+    if (share_tiles)
+        ctx->settings[ctx->id("placer/dropBadConstraints")] = Property(1);
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -932,6 +964,8 @@ void XilinxImpl::apply_preplaced(bool verbose)
         it->second->attrs[ctx->id("BEL")] = bel_name;
         user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         pinned++;
+        if (share_tiles)
+            continue;
         // The pinned cells' tiles are theirs alone: a new cell placed beside
         // them would need site routing (bypass pins, output muxes) the
         // reference routes may already lock, and the router cannot rip those up.
@@ -1232,6 +1266,21 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
+    if (ctx->args.options.count("heap-hpwl")) {
+        const std::string v = ctx->args.options["heap-hpwl"].as<std::string>();
+        if (sscanf(v.c_str(), "%d,%d", &cfg.hpwl_scale_x, &cfg.hpwl_scale_y) != 2)
+            log_error("-o heap-hpwl wants across,up/down (two integers), not '%s'\n", v.c_str());
+    }
+    if (ctx->args.options.count("heap-refine")) {
+        const std::string v = ctx->args.options["heap-refine"].as<std::string>();
+        int n = sscanf(v.c_str(), "%d,%d,%f,%f,%f", &cfg.refineDiameter, &cfg.refinePasses, &cfg.refineTemp,
+                       &cfg.refineCritExp, &cfg.refineLambda);
+        if (n < 2)
+            log_error("-o heap-refine wants window,passes[,temperature[,crit-exponent[,timing-weight]]], not '%s'\n",
+                      v.c_str());
+        log_info("HeAP refinement: window %d, %d passes, temperature %g, criticality exponent %g, timing weight %g\n",
+                 cfg.refineDiameter, cfg.refinePasses, cfg.refineTemp, cfg.refineCritExp, cfg.refineLambda);
+    }
     // command.cc stores the generic HeAP default when --placer-heap-beta is
     // absent, as the text std::to_string(0.9), so the setting is always
     // present.  This arch wants 0.5 in that case.  Any other value came from
@@ -1821,6 +1870,30 @@ void XilinxImpl::postRoute()
         out.close();
         if (!out)
             log_error("could not write arc-delays file '%s'\n", arc_path.c_str());
+    }
+    if (args.options.count("arc-delays")) {
+        // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>" per connection
+        std::ofstream out(args.options["arc-delays"].as<std::string>());
+        for (auto &net : ctx->nets) {
+            NetInfo *ni = net.second.get();
+            if (ni->driver.cell == nullptr || ni->driver.cell->bel == BelId())
+                continue;
+            auto bel_name = [&](BelId bel) {
+                try {
+                    return get_site_bel_name(bel).str(ctx);
+                } catch (assertion_failure &) {
+                    return std::string(ctx->nameOfBel(bel)); // a bel outside any site
+                }
+            };
+            for (auto &usr : ni->users) {
+                if (usr.cell->bel == BelId())
+                    continue;
+                out << ctx->nameOf(ni->driver.cell) << '\t' << bel_name(ni->driver.cell->bel) << '\t'
+                    << ctx->nameOf(usr.cell) << '\t' << usr.port.c_str(ctx) << '\t'
+                    << bel_name(usr.cell->bel) << '\t'
+                    << ctx->getDelayNS(ctx->getNetinfoRouteDelay(ni, usr)) << '\n';
+            }
+        }
     }
 }
 
