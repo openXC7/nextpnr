@@ -639,6 +639,7 @@ class HeAPPlacer
             }
         }
         std::string cluster_reason = "?";
+        int roots_implied = 0;
         auto free_cluster = [&](ClusterId cl) {
             for (CellInfo *m : cluster2cells.at(cl))
                 if (m->bel != BelId() && m->belStrength <= STRENGTH_USER)
@@ -660,6 +661,41 @@ class HeAPPlacer
                 if (!any)
                     continue;
                 CellInfo *root = ctx->getClusterRootCell(c2c.first);
+                // A root the reference does not name (a cell the packer made, as the address LUT of a LUTRAM group)
+                // while members are pinned: the place the members imply.  Each free bel of a pinned member's tile is
+                // tried as the root's, and kept where the cluster's layout puts every pinned member on its own bel.
+                if (root->bel == BelId()) {
+                    std::vector<BelId> member_bels;
+                    for (CellInfo *m : c2c.second)
+                        if (m != root && m->bel != BelId() && m->belStrength == STRENGTH_USER)
+                            member_bels.push_back(m->bel);
+                    pool<std::pair<int, int>> tiles_tried;
+                    for (BelId mb : member_bels) {
+                        Loc ml = ctx->getBelLocation(mb);
+                        if (!tiles_tried.insert(std::make_pair(ml.x, ml.y)).second)
+                            continue;
+                        for (BelId rb : ctx->getBelsByTile(ml.x, ml.y)) {
+                            if (!ctx->isValidBelForCellType(root->type, rb) || !ctx->checkBelAvail(rb))
+                                continue;
+                            std::vector<std::pair<CellInfo *, BelId>> trial;
+                            if (!ctx->getClusterPlacement(c2c.first, rb, trial))
+                                continue;
+                            bool agrees = true;
+                            for (auto &pb : trial)
+                                if (pb.first != root && pb.first->bel != BelId() && pb.first->belStrength == STRENGTH_USER &&
+                                    pb.first->bel != pb.second)
+                                    agrees = false;
+                            if (!agrees)
+                                continue;
+                            ctx->bindBel(rb, root, STRENGTH_USER);
+                            constrained.push_back(rb);
+                            ++roots_implied;
+                            break;
+                        }
+                        if (root->bel != BelId())
+                            break;
+                    }
+                }
                 bool ok = root->bel != BelId();
                 const char *why = "root has no place";
                 std::vector<std::pair<CellInfo *, BelId>> placement;
@@ -894,6 +930,9 @@ class HeAPPlacer
             log_info("%d constrained cells (%d whole clusters among them) were not legal where they were asked to be "
                      "and are placed freely; %d of them gave way to a cluster member, %d to keep a cluster whole.\n", dropped,
                      dropped_clusters, evicted, spared);
+        if (roots_implied)
+            log_info("%d cluster roots the constraints do not name took the place their pinned members imply.\n",
+                     roots_implied);
         if (refused_at_bind)
             log_info("%d constraints named a bel of another type or one another cell had, and are placed freely.\n",
                      refused_at_bind);

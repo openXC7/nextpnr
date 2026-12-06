@@ -243,6 +243,7 @@ struct XilinxImpl : HimbaechelAPI
     // pip_config), so a main FF can be fed through an idle LUT; older
     // databases only route through to the slice output pin.
     bool ff_routethru_pips = false;
+    bool ff_x_share_5ff = false; // -o ff-x-share-5ff=on: a main FF on the bypass pin may share its position with a 5FF
     // is_pip_unavail's name tests, resolved once per tile type in init():
     // tt_is_clk_bufg_r[type]; tt_wire_bufr_path[type][wire] (the wire is on the
     // BUFR datapath); tt_pip_through_bufgctrl[type][pip] (I0/I1 -> O of a BUFGCTRL).

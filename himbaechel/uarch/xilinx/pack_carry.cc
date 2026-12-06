@@ -408,7 +408,19 @@ void XC7Packer::pack_carries()
                         c4_s->driver.cell != nullptr &&
                         (lut_types.count(c4_s->driver.cell->type) || (s_keep && c4_s->driver.cell->type == id_LUT6));
                 const bool s_is_only_load = c4_s->users.entries() == 1;
+                // A reference placement that put the single-load S LUT somewhere other than this stage's 6LUT
+                // (Vivado then feeds S through the stage's LUT): the LUT stays where it was put, and the stage gets
+                // a feed-through, as Vivado's route-through.
+                bool s_ref_elsewhere = false;
                 if (s_driven_by_lut && s_is_only_load) {
+                    auto fh = muxcy->attrs.find(ctx->id("X_CARRY_REF"));
+                    auto fl = c4_s->driver.cell->attrs.find(id_BEL);
+                    s_ref_elsewhere = fh != muxcy->attrs.end() && fl != c4_s->driver.cell->attrs.end() &&
+                                      fl->second.as_string() != fh->second.as_string();
+                    if (s_ref_elsewhere)
+                        ++ref_elsewhere;
+                }
+                if (s_driven_by_lut && s_is_only_load && !s_ref_elsewhere) {
                     s_lut = c4_s->driver.cell;
                     for (int j = 0; j < 6; j++) {
                         NetInfo *ix = s_lut->getPort(ctx->idf("I%d", j));
@@ -666,7 +678,7 @@ void XC7Packer::pack_carries()
     if (duplicated > 0)
         log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
     if (ref_elsewhere)
-        log_info("   %d shared S LUTs left to the carry position the reference placement gives them.\n", ref_elsewhere);
+        log_info("   %d S LUTs left where the reference placement puts them (the carry stage takes a feed-through).\n", ref_elsewhere);
     if (cyinit_consts)
         log_info("   carry-cyinit-const: %d chains start from PRECYINIT's constant.\n", cyinit_consts);
     if (s_kept)
