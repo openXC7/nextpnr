@@ -264,6 +264,8 @@ struct XilinxImpl : HimbaechelAPI
     void prePlace() override;
     void preRoute() override;
     void apply_prerouted();
+    void apply_vivado_routes(); // vivado_routes.cc
+    void apply_lut_pins();      // vivado_routes.cc
     void apply_preplaced(bool verbose = true);
     void apply_holdbufs();
     void close_routed_tiles();

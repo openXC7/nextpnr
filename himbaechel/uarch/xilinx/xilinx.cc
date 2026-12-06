@@ -148,6 +148,17 @@ po::options_description XilinxImpl::getUArchOptions()
                            "before routing, give the nets named in this file the routes they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
                            "then routes only what is new -- a frozen routing, for adding to a routed design");
+    specific.add_options()("vivado-routes", po::value<std::string>(),
+                           "before routing, bind a Vivado route of this placement (vivroutes2nx.py from dcp2routes): "
+                           "nets are found by what the route connects, each sink is joined to it inside its site, "
+                           "and the router routes what is left");
+    specific.add_options()("vivado-routes-strength", po::value<std::string>(),
+                           "with -o vivado-routes: strong (default; the router may rip them up) or locked");
+    specific.add_options()("vivado-routes-why", po::value<std::string>(),
+                           "with -o vivado-routes: write each Vivado route no net was found for, with what was seen");
+    specific.add_options()("lut-pins", po::value<std::string>(),
+                           "with -o vivado-routes: each LUT's inputs on the physical pins Vivado gave them (match.py's "
+                           ".lutpins), so its routes can be followed into A6");
     specific.add_options()("holdbufs", po::value<std::string>(),
                            "before placing, re-create the reference build's hold-fix feedthrough buffers listed in "
                            "this file (scripts/routing_dump.py), so -o preplaced / -o prerouted replay them too");
@@ -1581,6 +1592,7 @@ void XilinxImpl::preRoute()
     }
     route_clocks();
     apply_prerouted();
+    apply_vivado_routes();
 }
 
 // -o prerouted=<file>: one line per net, "<net name>\t<wire>;<pip>;<strength>;..."
