@@ -27,6 +27,7 @@ set(SOURCES
     pins.h
     replicate.cc
     sparse_refine.cc
+    vivado_routes.cc
     xdc.cc
     xilinx.cc
     xilinx.h

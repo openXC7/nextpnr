@@ -334,8 +334,29 @@ struct Router2
                 }
             }
         }
+        // router2/releaseStrong (a starting route an importer bound, xilinx -o vivado-routes): the router now has the
+        // routing in its own books, so the arch lets go of what it may rip up (strength STRONG or less). A pip
+        // another net holds in the arch is closed to every net, so otherwise a starting route is a wall rather than
+        // congestion to negotiate; bind_and_check_all binds the final routing as usual.
+        release_strong = ctx->settings.count(ctx->id("router2/releaseStrong")) > 0;
+        if (release_strong) {
+            size_t released = 0;
+            std::vector<WireId> to_release;
+            for (auto &net_pair : ctx->nets) {
+                NetInfo *net = net_pair.second.get();
+                to_release.clear();
+                for (auto &w : net->wires)
+                    if (w.second.strength <= STRENGTH_STRONG)
+                        to_release.push_back(w.first);
+                for (WireId w : to_release)
+                    ctx->unbindWire(w);
+                released += to_release.size();
+            }
+            log_info("Starting routes handed to the router: %zu wires released from the arch.\n", released);
+        }
     }
 
+    bool release_strong = false; // router2/releaseStrong: see setup_nets
     dict<GroupId, int> resource_to_idx;
     std::vector<PerResourceData> flat_resources;
 
@@ -1433,8 +1454,11 @@ struct Router2
                 // that still reaches the source: it cannot be routed again.
                 // Check if arc is already legally routed
                 const bool locked_to_source = arc_is_locked_to_source(net, usr.index, j);
+                // a starting route handed over by an importer (router2/releaseStrong) is kept while it is legal,
+                // slack or not: the router's own delay estimate is not a reason to throw away a reference route
                 const bool keep_existing_route =
-                        locked_to_source || (!failed_slack && check_arc_routing(net, usr.index, j));
+                        locked_to_source ||
+                        ((!failed_slack || (release_strong && ad[j].pre_routed)) && check_arc_routing(net, usr.index, j));
                 if (keep_existing_route) {
                     update_wire_by_loc(t, net, usr.index, j, true);
                     continue;
