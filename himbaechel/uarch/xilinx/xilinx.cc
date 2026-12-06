@@ -225,6 +225,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("sparse-refine", po::value<std::string>(),
                            "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
                            "that shortens their nets most (off by default)");
+    specific.add_options()("ff-x-share-5ff", po::value<std::string>(),
+                           "on: a main flip-flop fed through the bypass pin may share its position with a 5FF (as Vivado "
+                           "packs it); off by default (an old router fault left such a D unconnected)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
@@ -381,6 +384,7 @@ void XilinxImpl::init(Context *ctx)
                    ctx->args.options.at(n).as<std::string>() != "off";
         };
         ff_o5_pass = opt("ff-o5-pass") || (opt("preplaced-share") && !ctx->args.options.count("ff-o5-pass"));
+        ff_x_share_5ff = opt("ff-x-share-5ff");
     }
     // -o sa-directed=on[,C]: VPR's directed moves in the annealer (placer1.cc)
     if (ctx->args.options.count("sa-directed")) {

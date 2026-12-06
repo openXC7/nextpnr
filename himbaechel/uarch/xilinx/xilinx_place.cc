@@ -444,7 +444,9 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // floating (observed via physical sim: the bypass-fed AFF's D = X,
             // corrupting an LFSR).  Forbid that co-pack so the placer
             // separates the two FFs.  (Port of nextpnr-xilinx.)
-            bool bypass_fed_ff_shares_with_5ff = ff1_uses_x && ff2 != nullptr;
+            // -o ff-x-share-5ff=on drops the rule (Vivado packs exactly this: AFF from AX beside A5FF from O5), to find
+            // whether the router and the FASM writer now get it right (judged by Vivado's route status of the result).
+            bool bypass_fed_ff_shares_with_5ff = ff1_uses_x && ff2 != nullptr && !ff_x_share_5ff;
             if (bypass_fed_ff_shares_with_5ff) {
                 DBG();
                 return (last_invalid_line = __LINE__, last_invalid_reason = "main FF on X with 5FF in same position", false);
