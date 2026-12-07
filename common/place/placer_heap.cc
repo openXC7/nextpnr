@@ -2153,6 +2153,10 @@ class HeAPPlacer
                 return;
             int W = p->max_x + 1, H = p->max_y + 1;
             congestion.assign(W, std::vector<float>(H, 0.0f));
+            if (!p->cfg.congestionCapH.empty()) {
+                init_congestion_absolute();
+                return;
+            }
             auto loc = [&](CellInfo *c, int &x, int &y) -> bool {
                 if (c == nullptr)
                     return false;
@@ -2225,6 +2229,110 @@ class HeAPPlacer
                         ++hot;
                 }
             log_info("    congestion-spread: RUDY map built, peak %.1fx median, %d hot tiles (weight %.2f)\n", peak, hot, cong_w);
+        }
+
+        // The absolute map, when the arch gives the wire supply (cfg.congestionCapH/V).  The relative map above
+        // reads about half the crossed tiles as hot whatever the placement, and its median is set by the few
+        // nets that cross the whole chip, so its peak reads thousands of times "typical": a weight on nearly
+        // every tile and no signal.  Here each net's demand is RUDY with Cheng's Steiner/HPWL factor, its
+        // horizontal wire q(n) x (width - 1) and its vertical wire spread evenly over its box, summed over bins
+        // and divided by the bins' supply.  A tile reads its bin's utilisation over cfg.congestionTarget, so
+        // bels_at penalises only the bins above the target.  The clock network and the constants are left out.
+        void init_congestion_absolute()
+        {
+            const int W = p->max_x + 1, H = p->max_y + 1;
+            const int GX = ctx->getGridDimX(), GY = ctx->getGridDimY();
+            const int B = std::max(1, p->cfg.congestionBin);
+            const int BW = (std::max(GX, W) + B - 1) / B, BH = (std::max(GY, H) + B - 1) / B;
+            std::vector<double> ch(BW * BH, 0), cv(BW * BH, 0), dh(BW * BH, 0), dv(BW * BH, 0);
+            const auto &cap_h = p->cfg.congestionCapH, &cap_v = p->cfg.congestionCapV;
+            for (int y = 0; y < GY; y++)
+                for (int x = 0; x < GX; x++) {
+                    const size_t i = size_t(y) * GX + x;
+                    if (i < cap_h.size())
+                        ch[(y / B) * BW + x / B] += cap_h[i];
+                    if (i < cap_v.size())
+                        cv[(y / B) * BW + x / B] += cap_v[i];
+                }
+            auto q_of = [](int n) {
+                static const double q[] = {1, 1, 1, 1, 1.0828, 1.1536, 1.2206, 1.2823, 1.3385, 1.3991, 1.4493,
+                                           1.4974, 1.5455, 1.5937, 1.6418, 1.6899, 1.7304, 1.7709, 1.8114, 1.8519,
+                                           1.8924, 1.9288, 1.9652, 2.0015, 2.0379, 2.0743, 2.1061, 2.1379, 2.1698,
+                                           2.2016, 2.2334, 2.2646, 2.2958, 2.3271, 2.3583, 2.3895, 2.4187, 2.4479,
+                                           2.4772, 2.5064, 2.5356, 2.5610, 2.5864, 2.6117, 2.6371, 2.6625, 2.6887,
+                                           2.7148, 2.7410, 2.7671, 2.7933};
+                return n <= 50 ? q[n] : 2.7933 + 0.02616 * (n - 50);
+            };
+            auto overlap = [](int a0, int a1, int b0, int b1) {
+                return std::max(0, std::min(a1, b1) - std::max(a0, b0) + 1);
+            };
+            auto loc = [&](CellInfo *c, int &x, int &y) -> bool {
+                if (c == nullptr)
+                    return false;
+                auto it = p->cell_locs.find(c->name);
+                if (it == p->cell_locs.end())
+                    return false;
+                x = std::max(0, std::min(BW * B - 1, it->second.x));
+                y = std::max(0, std::min(BH * B - 1, it->second.y));
+                return true;
+            };
+            for (auto &net_pair : ctx->nets) {
+                NetInfo *ni = net_pair.second.get();
+                if (ni->driver.cell == nullptr || p->cfg.congestionIgnoreNets.count(ni->name) ||
+                    p->cfg.congestionIgnoreDrivers.count(ni->driver.cell->type))
+                    continue;
+                int x0, y0;
+                if (!loc(ni->driver.cell, x0, y0))
+                    continue;
+                int x1 = x0, y1 = y0, n = 1, cx, cy;
+                for (auto &usr : ni->users)
+                    if (loc(usr.cell, cx, cy)) {
+                        x0 = std::min(x0, cx), x1 = std::max(x1, cx);
+                        y0 = std::min(y0, cy), y1 = std::max(y1, cy);
+                        n++;
+                    }
+                if (n < 2)
+                    continue;
+                const int w = x1 - x0 + 1, h = y1 - y0 + 1;
+                const double q = q_of(n);
+                const double per_tile_h = q * (w - 1) / double(w * h), per_tile_v = q * (h - 1) / double(w * h);
+                for (int by = y0 / B; by <= y1 / B; by++) {
+                    const int oy = overlap(y0, y1, by * B, by * B + B - 1);
+                    for (int bx = x0 / B; bx <= x1 / B; bx++) {
+                        const int area = oy * overlap(x0, x1, bx * B, bx * B + B - 1);
+                        dh[by * BW + bx] += per_tile_h * area;
+                        dv[by * BW + bx] += per_tile_v * area;
+                    }
+                }
+            }
+            // a bin without switchboxes (an I/O or clock column) borrows nothing and reads as uncongested
+            std::vector<double> u(BW * BH, 0), seen;
+            double over = 0, total = 0;
+            int above_target = 0, above_full = 0;
+            for (int b = 0; b < BW * BH; b++) {
+                if (ch[b] <= 0 || cv[b] <= 0)
+                    continue;
+                u[b] = std::max(dh[b] / ch[b], dv[b] / cv[b]);
+                seen.push_back(u[b]);
+                above_target += u[b] > p->cfg.congestionTarget;
+                above_full += u[b] > 1.0;
+                over += std::max(0.0, dh[b] - ch[b]) + std::max(0.0, dv[b] - cv[b]);
+                total += dh[b] + dv[b];
+            }
+            const float target = std::max(1e-3f, p->cfg.congestionTarget);
+            for (int x = 0; x < W; x++)
+                for (int y = 0; y < H; y++)
+                    congestion.at(x).at(y) = float(u[(y / B) * BW + x / B] / target);
+            double p99 = 0, peak = 0;
+            if (!seen.empty()) {
+                std::sort(seen.begin(), seen.end());
+                p99 = seen[std::min(seen.size() - 1, size_t(0.99 * (seen.size() - 1) + 0.5))];
+                peak = seen.back();
+            }
+            log_info("    congestion-spread: wire utilisation in %dx%d bins: p99 %.2f, max %.2f; %d of %d bins above %.2f, "
+                     "%d above 1.00; overflow %.2f%% of demand (weight %.2f)\n",
+                     B, B, p99, peak, above_target, int(seen.size()), p->cfg.congestionTarget, above_full,
+                     total > 0 ? 100.0 * over / total : 0.0, cong_w);
         }
 
         bool is_cell_fixed(const CellInfo &cell) const
@@ -2812,6 +2920,7 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     congestionSpread = ctx->setting<bool>("placerHeap/congestionSpread", false);
     legaliseEffort = setting_by_name<int>(ctx, "placerHeap/legaliseEffort", 8);
     congestionWeight = ctx->setting<float>("placerHeap/congestionWeight", 0.5f);
+    congestionTarget = ctx->setting<float>("placerHeap/congestionTarget", 0.8f);
     parallelRefine = ctx->setting<bool>("placerHeap/parallelRefine", false);
     netShareWeight = ctx->setting<float>("placerHeap/netShareWeight", 0);
     disableCtrlSet = ctx->setting<bool>("placerHeap/noCtrlSet", false);

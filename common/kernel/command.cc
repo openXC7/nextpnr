@@ -378,6 +378,9 @@ po::options_description CommandHandler::getGeneralOptions()
                           "congestion-driven spreading: push cells out of routing-congested regions (prototype)");
     general.add_options()("placer-heap-congestion-weight", po::value<float>(),
                           "how hard congested tiles are penalised under --placer-heap-congestion-spread (default 0.5)");
+    general.add_options()("placer-heap-congestion-target", po::value<float>(),
+                          "under --placer-heap-congestion-spread, with an arch that gives its wire supply: the wire "
+                          "utilisation above which a region is penalised (default 0.8)");
     general.add_options()("placer-heap-legalise-effort", po::value<int>(),
                           "legaliser rip-up budget: give up after max(5000, N * cells) cell legalisations "
                           "(int, default: 8); a tight region constraint can need more");
@@ -564,6 +567,8 @@ void CommandHandler::setupContext(Context *ctx)
     if (vm.count("placer-heap-legalise-effort"))
         ctx->settings[ctx->id("placerHeap/legaliseEffort")] =
                 std::to_string(vm["placer-heap-legalise-effort"].as<int>());
+    if (vm.count("placer-heap-congestion-target"))
+        ctx->settings[ctx->id("placerHeap/congestionTarget")] = std::to_string(vm["placer-heap-congestion-target"].as<float>());
     if (vm.count("placer-heap-congestion-weight"))
         ctx->settings[ctx->id("placerHeap/congestionWeight")] =
                 std::to_string(vm["placer-heap-congestion-weight"].as<float>());

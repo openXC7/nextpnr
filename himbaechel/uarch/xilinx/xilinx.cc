@@ -189,6 +189,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("sparse-refine", po::value<std::string>(),
                            "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
                            "that shortens their nets most (off by default)");
+    specific.add_options()("heap-congestion", po::value<std::string>(),
+                           "with --placer-heap-congestion-spread: absolute (default; demand against the switchboxes' "
+                           "wire supply) or relative (the old map, relative to the median tile)");
     specific.add_options()("ff-x-share-5ff", po::value<std::string>(),
                            "on: a main flip-flop fed through the bypass pin may share its position with a 5FF (as Vivado "
                            "packs it); off by default (an old router fault left such a D unconnected)");
@@ -1438,6 +1441,15 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
     if (beta_is_generic_default)
         cfg.beta = 0.5;
     cfg.placeAllAtOnce = true;
+    // --placer-heap-congestion-spread: the map against the switchboxes' wire supply (the placement metric's), not
+    // relative to the median tile; -o heap-congestion=relative keeps the old map
+    const bool relative_map = ctx->args.options.count("heap-congestion") &&
+                              ctx->args.options.at("heap-congestion").as<std::string>() == "relative";
+    if (cfg.congestionSpread && !relative_map) {
+        xc7_wire_supply(ctx, cfg.congestionCapH, cfg.congestionCapV);
+        cfg.congestionIgnoreDrivers = {id_BUFGCTRL, id_BUFHCE_BUFHCE};
+        cfg.congestionIgnoreNets = {ctx->id("$PACKER_GND_NET"), ctx->id("$PACKER_VCC_NET")};
+    }
     cfg.get_cell_legalisation_weight = [this](Context *, CellInfo *ci) {
         if (ci->type != id_SLICE_LUTX)
             return 1;

@@ -91,6 +91,55 @@ double median_of(std::vector<double> v)
 
 } // namespace
 
+// The wire supply of each tile for a congestion estimate (the placement metric's section 4, and HeAP's
+// congestion map): per 7-series switchbox (INT_L/INT_R), in tile crossings per direction of the wires that start
+// there,
+//   horizontal: singles EL1 ER1 WL1 WR1 4 x 1 each (16), doubles EE2 WW2 4 x 2 (16), quads EE4 WW4 4 x 4 (32),
+//               diagonal doubles NE2 NW2 SE2 SW2 4 x 1 (16), diagonal hexes 4 x 2 (32), long lines LH ~6
+//   vertical:   singles NL1 NR1 SL1 SR1 (16), doubles NN2 SS2 (16), hexes NN6 SS6 4 x 6 (48), diagonal
+//               doubles (16), diagonal hexes 4 x 4 (64), long lines LV/LVB ~15
+//   input pins: IMUX 48, BYP 8, FAN 8
+// Those are crossings of switchbox columns.  Demand is measured in the grid's own columns, and the grid has a
+// column for every tile kind (CLB, INT, BRAM, DSP, interface, I/O), so a wire one switchbox long crosses about
+// cols_per_int grid columns: the horizontal supply is scaled by it (grid width over the number of columns with a
+// switchbox).  Rows match switchboxes one to one.  Approximate (the long lines are reachable only every few
+// tiles), but absolute.  Returns the number of switchboxes.
+int xc7_wire_supply(const Context *ctx, std::vector<float> &cap_h, std::vector<float> &cap_v,
+                    std::vector<float> *cap_pin, double *cols_per_int_out)
+{
+    const double sb_h = 118, sb_v = 175, sb_pin = 64;
+    const int W = ctx->chip_info->width, H = ctx->chip_info->height;
+    cap_h.assign(size_t(W) * H, 0.0f);
+    cap_v.assign(size_t(W) * H, 0.0f);
+    if (cap_pin)
+        cap_pin->assign(size_t(W) * H, 0.0f);
+    std::vector<bool> col_has_sb(W, false);
+    std::vector<int> sbs;
+    for (int t = 0; t < ctx->chip_info->tile_insts.ssize(); t++) {
+        const std::string tt = IdString(chip_tile_info(ctx->chip_info, t).type_name).str(ctx);
+        const bool is_switchbox = tt == "INT_L" || tt == "INT_R" ||
+                                  (tt.rfind("INT_L_", 0) == 0 && tt.find("SLV") != std::string::npos) ||
+                                  (tt.rfind("INT_R_", 0) == 0 && tt.find("SLV") != std::string::npos);
+        if (!is_switchbox)
+            continue;
+        sbs.push_back(t);
+        col_has_sb[t % W] = true;
+    }
+    int sb_cols = 0;
+    for (bool b : col_has_sb)
+        sb_cols += b;
+    const double cols_per_int = sb_cols > 0 ? double(W) / sb_cols : 1.0;
+    for (int t : sbs) {
+        cap_h[t] = float(sb_h * cols_per_int);
+        cap_v[t] = float(sb_v);
+        if (cap_pin)
+            (*cap_pin)[t] = float(sb_pin);
+    }
+    if (cols_per_int_out)
+        *cols_per_int_out = cols_per_int;
+    return int(sbs.size());
+}
+
 void XilinxImpl::place_metrics()
 {
     const ArchArgs &args = ctx->args;
@@ -562,28 +611,16 @@ void XilinxImpl::place_metrics()
             bin = std::max(1, std::atoi(args.options.at("place-metrics-bin").as<std::string>().c_str()));
         const int W = ctx->chip_info->width, H = ctx->chip_info->height;
         const int BW = (W + bin - 1) / bin, BH = (H + bin - 1) / bin;
-        // One 7-series switchbox (INT_L/INT_R), in tile crossings per direction of the wires that start there:
-        //   horizontal: singles EL1 ER1 WL1 WR1 4 x 1 each (16), doubles EE2 WW2 4 x 2 (16), quads EE4 WW4 4 x 4 (32),
-        //               diagonal doubles NE2 NW2 SE2 SW2 4 x 1 (16), diagonal hexes 4 x 2 (32), long lines LH ~6
-        //   vertical:   singles NL1 NR1 SL1 SR1 (16), doubles NN2 SS2 (16), hexes NN6 SS6 4 x 6 (48), diagonal
-        //               doubles (16), diagonal hexes 4 x 4 (64), long lines LV/LVB ~15
-        //   input pins: IMUX 48, BYP 8, FAN 8
-        // Approximate (the long lines are reachable only every few tiles); the same for every placement compared.
-        const double cap_h = 118, cap_v = 175, cap_pin = 64;
+        std::vector<float> sup_h, sup_v, sup_pin;
+        double cols_per_int = 1;
+        const int int_tiles = xc7_wire_supply(ctx, sup_h, sup_v, &sup_pin, &cols_per_int);
         std::vector<double> ch(BW * BH, 0), cv(BW * BH, 0), cp(BW * BH, 0), dh(BW * BH, 0), dv(BW * BH, 0),
                 dp(BW * BH, 0);
-        int int_tiles = 0;
-        for (int t = 0; t < ctx->chip_info->tile_insts.ssize(); t++) {
-            const std::string tt = IdString(chip_tile_info(ctx->chip_info, t).type_name).str(ctx);
-            const bool is_switchbox = tt == "INT_L" || tt == "INT_R" || tt.rfind("INT_L_", 0) == 0 && tt.find("SLV") != std::string::npos ||
-                                      tt.rfind("INT_R_", 0) == 0 && tt.find("SLV") != std::string::npos;
-            if (!is_switchbox)
-                continue;
+        for (int t = 0; t < W * H; t++) {
             const int b = (t / W / bin) * BW + (t % W) / bin;
-            ch[b] += cap_h;
-            cv[b] += cap_v;
-            cp[b] += cap_pin;
-            int_tiles++;
+            ch[b] += sup_h[t];
+            cv[b] += sup_v[t];
+            cp[b] += sup_pin[t];
         }
         // Cheng's Steiner/HPWL ratio for n pins
         auto q_of = [](int n) {
@@ -667,8 +704,9 @@ void XilinxImpl::place_metrics()
                 t += x;
             return v.empty() ? 0.0 : t / v.size();
         };
-        std::fprintf(out, "\n== 4. congestion against wire capacity (bins of %d x %d tiles, %d with switchboxes; %d INT tiles; %d nets) ==\n",
-                     bin, bin, bins, int_tiles, nets_counted);
+        std::fprintf(out, "\n== 4. congestion against wire capacity (bins of %d x %d tiles, %d with switchboxes; %d INT tiles, "
+                     "%.2f grid columns to a switchbox column; %d nets) ==\n",
+                     bin, bin, bins, int_tiles, cols_per_int, nets_counted);
         std::fprintf(out, "utilisation     mean    p50    p90    p99    max\n");
         std::fprintf(out, "horizontal    %6.3f %6.3f %6.3f %6.3f %6.3f\n", meanv(uh), pct(uh, .5), pct(uh, .9), pct(uh, .99),
                      pct(uh, 1));
