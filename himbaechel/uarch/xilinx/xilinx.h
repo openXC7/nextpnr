@@ -109,6 +109,11 @@ struct ContextUnlocked
     ~ContextUnlocked() { ctx->lock(); }
 };
 
+// place_metrics.cc: each tile's wire supply (horizontal, vertical, and optionally input pins) for a congestion
+// estimate, indexed y * width + x; returns the number of switchboxes
+int xc7_wire_supply(const Context *ctx, std::vector<float> &cap_h, std::vector<float> &cap_v,
+                    std::vector<float> *cap_pin = nullptr, double *cols_per_int = nullptr);
+
 struct XilinxImpl : HimbaechelAPI
 {
 

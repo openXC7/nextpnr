@@ -49,6 +49,16 @@ struct PlacerHeapCfg
     bool congestionSpread;
     int legaliseEffort; // rip-up budget: max(5000, legaliseEffort * cells) legalisations
     float congestionWeight;
+    // Wire supply for the congestion map, one entry per tile (y * width + x), in crossings of the grid's own
+    // columns (horizontal) and rows (vertical); set by the arch.  With it the map is absolute: RUDY demand over
+    // supply in bins of congestionBin x congestionBin tiles, and only bins above congestionTarget utilisation
+    // are penalised.  Without it the map is relative to the median tile, as before.
+    std::vector<float> congestionCapH, congestionCapV;
+    int congestionBin = 6;
+    float congestionTarget = 0.8f;
+    // nets left out of the map: those driven by these cell types (the global clock network) or so named (the
+    // constants), which have wire of their own
+    pool<IdString> congestionIgnoreDrivers, congestionIgnoreNets;
     float solverTolerance;
     bool placeAllAtOnce;
     // --placer-heap-seed FILE: lines "cell\tx\ty", the solver's starting
