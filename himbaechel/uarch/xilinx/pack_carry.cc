@@ -25,6 +25,7 @@
 #include "chain_utils.h"
 #include "design_utils.h"
 #include "extra_data.h"
+#include <fstream>
 #include "log.h"
 #include "nextpnr.h"
 #include "pack.h"
@@ -149,6 +150,30 @@ void XC7Packer::pack_carries()
         };
         carry_co_out = on("carry-co-out") || (on("preplaced-share") && !ctx->args.options.count("carry-co-out"));
     }
+    // -o ff-routethru-ref: the positions where the reference passes the top sum through the DFF (mux input XOR),
+    // the carry-out leaving on DMUX: there the chain ends on the CO pin even with its last sum used, as in the
+    // reference, instead of a feed-out stage of its own (which would want the slice above)
+    pool<std::string> sum_passed_at;
+    if (ctx->args.options.count("ff-routethru-ref") && !ctx->cells.empty()) {
+        std::ifstream rin(ctx->args.options.at("ff-routethru-ref").as<std::string>());
+        const CellInfo *any = ctx->cells.begin()->second.get();
+        std::string rl;
+        while (std::getline(rin, rl)) {
+            auto tab = rl.find('\t');
+            if (tab == std::string::npos || rl.substr(tab + 1) != "XOR")
+                continue;
+            sum_passed_at.insert(uarch->bel_name_from_site_form(any, rl.substr(0, tab), false));
+        }
+    }
+    auto sum_passed_here = [&](const CellInfo *last_muxcy) {
+        auto f = last_muxcy->attrs.find(ctx->id("X_CARRY_REF"));
+        if (f == last_muxcy->attrs.end())
+            return false;
+        std::string ref = f->second.as_string(); // "<site>.D6LUT"
+        if (ref.size() < 5 || ref.compare(ref.size() - 4, 4, "6LUT") != 0)
+            return false;
+        return sum_passed_at.count(ref.substr(0, ref.size() - 4) + "FF") > 0;
+    };
     int co_exposed = 0;
     pool<IdString> exposed_nets;
     split_carry4s();
@@ -165,7 +190,7 @@ void XC7Packer::pack_carries()
     }
 
     // Create chains from root MUXCYs
-    pool<IdString> processed_muxcys;
+    pool<IdString> processed_muxcys, xorcys_taken;
     std::vector<CarryGroup> groups;
     int muxcy_count = 0, xorcy_count = 0;
     for (auto root : root_muxcys) {
@@ -181,16 +206,31 @@ void XC7Packer::pack_carries()
             NetInfo *mux_s = muxcy->getPort(id_S);
             group.xorcys.push_back(nullptr);
             if (mux_s != nullptr) {
+                // The XORCY split from the same CARRY4 first: carries that share their S nets and a constant
+                // carry-in (a comparator built twice, say) have XORCYs that match by S and CI alike, and taking
+                // another chain's left this chain's own sum unmatched, blasted into a LUT outside the chain.
+                const std::string mname = muxcy->name.str(ctx);
+                const auto split_at = mname.rfind("$split$muxcy");
+                IdString own_xor = split_at == std::string::npos
+                                           ? IdString()
+                                           : ctx->id(mname.substr(0, split_at) + "$split$xorcy" +
+                                                     mname.substr(split_at + std::string("$split$muxcy").size()));
+                CellInfo *match = nullptr;
                 for (auto &user : mux_s->users) {
-                    if (user.cell->type == id_XORCY && user.port == id_LI) {
-                        CellInfo *xorcy = user.cell;
-                        NetInfo *xor_ci = xorcy->getPort(id_CI);
-                        if (xor_ci == mux_ci) {
-                            group.xorcys.back() = xorcy;
-                            ++xorcy_count;
-                            break;
-                        }
+                    if (user.cell->type != id_XORCY || user.port != id_LI || user.cell->getPort(id_CI) != mux_ci ||
+                        xorcys_taken.count(user.cell->name))
+                        continue;
+                    if (user.cell->name == own_xor) {
+                        match = user.cell;
+                        break;
                     }
+                    if (match == nullptr)
+                        match = user.cell;
+                }
+                if (match != nullptr) {
+                    group.xorcys.back() = match;
+                    xorcys_taken.insert(match->name);
+                    ++xorcy_count;
                 }
             }
 
@@ -221,7 +261,8 @@ void XC7Packer::pack_carries()
                 group.xorcys.push_back(xorcy);
             } else if (mux_ci->users.entries() > 0 && carry_co_out &&
                        (group.xorcys.back() == nullptr || group.xorcys.back()->getPort(id_O) == nullptr ||
-                        group.xorcys.back()->getPort(id_O)->users.empty()) &&
+                        group.xorcys.back()->getPort(id_O)->users.empty() ||
+                        (int(group.muxcys.size()) % 4 == 0 && sum_passed_here(group.muxcys.back()))) &&
                        (int(group.muxcys.size()) % 4 == 0 ||
                         [&]() {
                             // a loop, not std::any_of: indexed_store's iterator has no iterator_category, which
@@ -302,7 +343,7 @@ void XC7Packer::pack_carries()
     int s_kept = 0;
     const bool cyinit_const = opt_on("carry-cyinit-const") ||
                               (opt_on("preplaced-share") && !ctx->args.options.count("carry-cyinit-const"));
-    int cyinit_consts = 0, ref_elsewhere = 0;
+    int cyinit_consts = 0, ref_elsewhere = 0, di_ref_here = 0;
     int di_shared = 0, di_repeated = 0;
 
     for (auto &grp : groups) {
@@ -442,10 +483,12 @@ void XC7Packer::pack_carries()
                     }
                 }
             }
+            CellInfo *di_lut_found = nullptr;
             if (c4_di) {
                 if (c4_di->users.entries() == 1 && c4_di->driver.cell != nullptr &&
                     lut_types.count(c4_di->driver.cell->type)) {
                     di_lut = c4_di->driver.cell;
+                    di_lut_found = di_lut;
                     for (int j = 0; j < 6; j++) {
                         NetInfo *ix = di_lut->getPort(ctx->idf("I%d", j));
                         if (ix) {
@@ -496,7 +539,8 @@ void XC7Packer::pack_carries()
                 };
                 const std::string here = ref_of(muxcy, ctx->id("X_CARRY_REF"));
                 const std::string lut_ref = ref_of(s_dup_source, id_BEL);
-                if (source_is_free && !here.empty() && !lut_ref.empty() && lut_ref != here) {
+                const bool ref_puts_lut_elsewhere = !here.empty() && !lut_ref.empty() && lut_ref != here;
+                if (source_is_free && ref_puts_lut_elsewhere) {
                     source_is_free = false;
                     ++ref_elsewhere;
                 }
@@ -507,7 +551,10 @@ void XC7Packer::pack_carries()
                     s_nets = s_dup_nets;
                     unique_lut_inputs = shared_inputs;
                     ++moved;
-                } else if (duplicate_fits) {
+                } else if (duplicate_fits && !ref_puts_lut_elsewhere) {
+                    // A reference placement with the S LUT elsewhere fed S through this stage's LUT as a
+                    // route-through: no copy then, the feed-through below (a one-input LUT) leaves the 5LUT free,
+                    // which the reference may use (a flip-flop's D passed through it, say).
                     // Named after the carry and the S input it feeds (at most one
                     // duplicate each), not a counter over the design: a block
                     // instantiated many times from one mapped netlist then gets the
@@ -584,6 +631,32 @@ void XC7Packer::pack_carries()
                          ctx->nameOf(c4), z, c4_s ? ctx->nameOf(c4_s) : "-", s_inputs, c4_di ? ctx->nameOf(c4_di) : "-",
                          di_inputs, lut_inp_count, s_lut ? "LUT kept" : (c4_s ? "feed-through" : "unused"),
                          di_lut ? "LUT kept" : (c4_di ? "bypass or feed-through" : "unused"));
+            // A reference placement with the DI LUT in this position's 5LUT feeds DI from O5 (the DI mux), not
+            // through the bypass pin: keep the LUT here when its pins fit beside the S side, or its output would
+            // have to leave the slice through the output mux and come back on the X pin.
+            if (di_lut == nullptr && di_lut_found != nullptr && di_lut_found->cluster == ClusterId()) {
+                auto fh = muxcy->attrs.find(ctx->id("X_CARRY_REF"));
+                auto fl = di_lut_found->attrs.find(id_BEL);
+                if (fh != muxcy->attrs.end() && fl != di_lut_found->attrs.end()) {
+                    std::string here5 = fh->second.as_string();
+                    if (here5.size() > 4 && here5.compare(here5.size() - 4, 4, "6LUT") == 0) {
+                        here5[here5.size() - 4] = '5';
+                        std::vector<NetInfo *> s_side, di_side;
+                        if (s_lut != nullptr)
+                            s_side = s_nets;
+                        else if (c4_s != nullptr)
+                            s_side.push_back(c4_s);
+                        for (int j = 0; j < 6; j++)
+                            if (NetInfo *ix = di_lut_found->getPort(ctx->idf("I%d", j)))
+                                di_side.push_back(ix);
+                        const bool s_uses_a6 = s_lut != nullptr && s_pins >= 6;
+                        if (fl->second.as_string() == here5 && !s_uses_a6 && pins_fit(s_side, di_side)) {
+                            di_lut = di_lut_found;
+                            ++di_ref_here;
+                        }
+                    }
+                }
+            }
             const bool s_lut_is_real = s_lut != nullptr;
             // If LUTs are nullptr, that means we need a feedthrough lut
             if (!s_lut && c4_s) {
@@ -681,6 +754,8 @@ void XC7Packer::pack_carries()
         log_info("   %d S LUTs left where the reference placement puts them (the carry stage takes a feed-through).\n", ref_elsewhere);
     if (cyinit_consts)
         log_info("   carry-cyinit-const: %d chains start from PRECYINIT's constant.\n", cyinit_consts);
+    if (di_ref_here)
+        log_info("   %d carry DI LUTs kept in the 5LUT where the reference placement has them.\n", di_ref_here);
     if (s_kept)
         log_info("   carry-s-keep: %d S LUTs kept in their position with the DI on the bypass pin.\n", s_kept);
     if (di_shared + di_repeated > 0)
@@ -697,6 +772,32 @@ void XC7Packer::pack_carries()
 
     // XORCYs and MUXCYs not part of any chain (and therefore not packed into a CARRY4) must now be blasted
     // to boring soft logic (LUT2 or LUT3 - these will become SLICE_LUTXs later in the flow.)
+    // A leftover MUXCY or XORCY whose output nothing reads (a sum a comparator ignores) is dead logic: removed,
+    // not blasted into a LUT that the placer then has to put somewhere
+    int dead_carry_cells = 0;
+    {
+        std::vector<IdString> dead;
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != id_MUXCY && ci->type != id_XORCY)
+                continue;
+            NetInfo *o = ci->getPort(id_O);
+            if (o == nullptr || o->users.empty())
+                dead.push_back(cell.first);
+        }
+        for (IdString n : dead) {
+            CellInfo *ci = ctx->cells.at(n).get();
+            std::vector<IdString> ports;
+            for (auto &p : ci->ports)
+                ports.push_back(p.first);
+            for (IdString p : ports)
+                ci->disconnectPort(p);
+            ctx->cells.erase(n);
+            ++dead_carry_cells;
+        }
+    }
+    if (dead_carry_cells)
+        log_info("   Removed %d unread non-chain MUXCYs/XORCYs\n", dead_carry_cells);
     int remaining_muxcy = 0, remaining_xorcy = 0;
     for (auto &cell : ctx->cells) {
         if (cell.second->type == id_MUXCY)

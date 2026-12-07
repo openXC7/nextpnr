@@ -162,6 +162,8 @@ struct XilinxImpl : HimbaechelAPI
     // already programs that bit). Report the falling edge for that clock port
     // so a path between opposite edges gets half a period.
     TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const override;
+    // A flip-flop route-through (-o ff-routethru-ref) is a transparent latch: a wire from D to Q for timing
+    TimingPortClass getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const override;
     bool clock_on_falling_edge(const CellInfo *cell, IdString clock_port) const;
     bool bram_clock_on_falling_edge(const CellInfo *cell, IdString clock_port) const;
     bool cell_param_is_one(const CellInfo *cell, const char *name) const;
@@ -273,6 +275,9 @@ struct XilinxImpl : HimbaechelAPI
     void apply_lut_pins();      // vivado_routes.cc
     void apply_preplaced(bool verbose = true);
     void apply_holdbufs();
+    void apply_ff_routethrus();
+    // the attribute marking a flip-flop route-through, made at init (a constid would shift the chipdb's string table)
+    IdString id_x_ff_routethru;
     void close_routed_tiles();
     pool<int> frozen_tiles; // tiles holding -o preplaced cells: no other cell may go there
     void postPlace() override;

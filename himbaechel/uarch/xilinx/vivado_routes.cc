@@ -58,7 +58,7 @@ void XilinxImpl::apply_lut_pins()
     if (!in)
         log_error("cannot read lut-pins file '%s'\n", path.c_str());
     const IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
-    int changed = 0, same = 0, missing = 0, mismatch = 0;
+    int changed = 0, same = 0, missing = 0, mismatch = 0, on5 = 0;
     std::string line;
     while (std::getline(in, line)) {
         std::vector<std::string> f;
@@ -107,6 +107,12 @@ void XilinxImpl::apply_lut_pins()
         for (auto &ph : phys)
             for (auto &lg : ph.second)
                 ok &= lognet.at(lg) == lognet.at(ph.second.front()); // one pin carries one net
+        // a LUT nextpnr has on a 5LUT bel has no A6 (Vivado had it on a 6LUT, or a 5LUT/6LUT pair differs)
+        const bool on_5lut = ci->bel != BelId() && boost::ends_with(ctx->getBelName(ci->bel)[1].str(ctx), "5LUT");
+        if (on_5lut && phys.count(5)) {
+            on5++;
+            continue;
+        }
         if (!ok || phys.empty()) {
             mismatch++;
             continue;
@@ -129,14 +135,17 @@ void XilinxImpl::apply_lut_pins()
             IdString p = ports[ph.first];
             if (!ci->ports.count(p))
                 ci->addInput(p);
+            // a pin the LUT did not have before (assignArchInfo gave the others their 1:1 bel pin)
+            if (!ci->cell_bel_pins.count(p))
+                ci->cell_bel_pins[p].push_back(p);
             ci->connectPort(p, lognet.at(ph.second.front()));
             ci->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))] = boost::join(ph.second, " ");
         }
         changed++;
     }
     log_info("LUT pins: %d LUTs given Vivado's pin assignment, %d had it already, %d not in this design, %d whose "
-             "inputs did not agree (left as they were).\n",
-             changed, same, missing, mismatch);
+             "inputs did not agree (left as they were), %d on a 5LUT where Vivado used A6 (left as they were).\n",
+             changed, same, missing, mismatch, on5);
 }
 
 void XilinxImpl::apply_vivado_routes()

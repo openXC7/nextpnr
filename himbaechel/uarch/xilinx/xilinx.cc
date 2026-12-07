@@ -123,6 +123,9 @@ po::options_description XilinxImpl::getUArchOptions()
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
     specific.add_options()("carry-both-slices", po::value<std::string>(),
                            "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
+    specific.add_options()("ff-routethru-ref", po::value<std::string>(),
+                           "with preplaced=: the main flip-flops the reference uses as route-throughs (vivado_import/"
+                           "ffroutethru.py), \"<site>/<bel>\\t<O5|XOR>\" per line: each gets a transparent latch there");
     specific.add_options()("preplaced-share", po::value<std::string>(),
                            "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
@@ -321,6 +324,7 @@ void XilinxImpl::init(Context *ctx)
     HimbaechelAPI::init(ctx);
     for (int i = 0; i < 6; i++)
         x_orig_port_ids[i] = ctx->id(stringf("X_ORIG_PORT_A%d", i + 1));
+    id_x_ff_routethru = ctx->id("X_FF_ROUTETHRU");
 
     // Resolve the repeated-name bel types once (the placer looks buckets up per
     // cell); everything else buckets as its own type.
@@ -1320,6 +1324,7 @@ void XilinxImpl::prePlace()
     apply_holdbufs();
     check_part_limits();
     apply_preplaced();
+    apply_ff_routethrus();
     close_routed_tiles();
     pr_window_constrain_cells();
     // Before placement, so the measured table reaches the placer (through
@@ -1930,6 +1935,14 @@ bool XilinxImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString 
     // A 5LUT and a 6LUT in one position share pins A1-A5, and fixup_routing connects both cells to every net on them, so a
     // cell can carry nets its function does not read (even its own output, through its partner). The packer names the
     // inputs a LUT does read X_ORIG_PORT_<pin>; when a LUT has them, a pin without one has no arc to the output.
+    // a flip-flop route-through: a transparent latch, D to Q (7-series latch D-to-Q, about 0.3 ns)
+    const bool is_routethru = cell->type == id_SLICE_FFX && cell->attrs.count(id_x_ff_routethru);
+    if (is_routethru) {
+        if (fromPort != id_D || toPort != id_Q)
+            return false;
+        delay = DelayQuad(ctx->getDelayFromNS(0.30));
+        return true;
+    }
     const bool is_lut = cell->type == id_SLICE_LUTX;
     if (is_lut) {
         static const IdString pins[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
@@ -2221,6 +2234,100 @@ bool XilinxImpl::clock_on_falling_edge(const CellInfo *cell, IdString clock_port
     if (is_bram)
         return bram_clock_on_falling_edge(cell, clock_port);
     return false;
+}
+
+// -o ff-routethru-ref=<file>: Vivado passes a signal through a main flip-flop held transparent when the position's
+// output mux is taken -- a 5LUT's O5 out through AQ beside an F7 on AMUX, or a carry's top sum out through DQ beside
+// the carry-out on DMUX.  Its bitstream for such a slice: LATCH, CLKINV, xFF.ZINI/ZRST, xFFMUX on the passed signal,
+// and the CLK pin left undriven (its idle 0, inverted: the latch always open), no CE or SR.  Each line names the
+// flip-flop bel and its mux input; a route-through cell (SLICE_FFX, X_FF_ROUTETHRU) is put there with D on the
+// passed net and Q taking that net's loads.  Its CK, CE and SR stay unconnected, which is what Vivado programs, and
+// for timing it is a wire (getPortTimingClass, getCellDelay).
+void XilinxImpl::apply_ff_routethrus()
+{
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("ff-routethru-ref"))
+        return;
+    std::string path = args.options.at("ff-routethru-ref").as<std::string>();
+    std::ifstream in(path);
+    if (!in)
+        log_error("cannot read ff-routethru-ref file '%s'\n", path.c_str());
+    // the cells the reference pinned, by bel
+    dict<std::string, CellInfo *> at_bel;
+    for (auto &cell : ctx->cells) {
+        auto b = cell.second->attrs.find(id_BEL);
+        if (b != cell.second->attrs.end())
+            at_bel[b->second.as_string()] = cell.second.get();
+    }
+    CellInfo *any = ctx->cells.begin()->second.get();
+    int made = 0, skipped = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        auto tab = line.find('\t');
+        if (tab == std::string::npos)
+            continue;
+        const std::string ff_ref = line.substr(0, tab), mux = line.substr(tab + 1);
+        auto slash = ff_ref.find('/');
+        if (slash == std::string::npos || ff_ref.size() < slash + 4)
+            continue;
+        const std::string site = ff_ref.substr(0, slash);
+        const char pos = ff_ref[slash + 1]; // A..D
+        const std::string ff_bel = bel_name_from_site_form(any, ff_ref, false);
+        NetInfo *d = nullptr;
+        if (mux == "O5") {
+            auto f = at_bel.find(bel_name_from_site_form(any, site + "/" + std::string(1, pos) + "5LUT", false));
+            if (f != at_bel.end())
+                for (auto &p : f->second->ports)
+                    if (p.second.type == PORT_OUT && p.second.net != nullptr)
+                        d = p.second.net;
+        } else if (mux == "XOR") {
+            auto f = at_bel.find(bel_name_from_site_form(any, site + "/CARRY4", false));
+            if (f != at_bel.end())
+                d = f->second->getPort(ctx->idf("O%d", pos - 'A')); // the packer drops the brackets of bus ports
+        }
+        const bool bel_taken = at_bel.count(ff_bel) > 0;
+        if (d == nullptr || bel_taken || ctx->getBelByNameStr(ff_bel) == BelId()) {
+            if (skipped < 20)
+                log_info("ff-routethru: %s (%s) skipped: %s\n", ff_ref.c_str(), ff_bel.c_str(),
+                         d == nullptr ? "no cell pinned to the passed signal's bel" : bel_taken ? "bel taken" : "no such bel");
+            skipped++;
+            continue;
+        }
+        CellInfo *rt = ctx->createCell(ctx->idf("%s$ffrt", d->name.c_str(ctx)), id_SLICE_FFX);
+        rt->addInput(id_D);
+        rt->addOutput(id_Q);
+        NetInfo *q = ctx->createNet(ctx->idf("%s$ffrt_Q", d->name.c_str(ctx)));
+        std::vector<PortRef> loads;
+        for (auto &u : d->users) // a loop: indexed_store's iterator has no iterator_category
+            loads.push_back(u);
+        for (auto &u : loads) {
+            u.cell->disconnectPort(u.port);
+            u.cell->connectPort(u.port, q);
+        }
+        rt->connectPort(id_D, d);
+        rt->connectPort(id_Q, q);
+        rt->attrs[id_X_ORIG_TYPE] = std::string("FF_ROUTETHRU");
+        rt->attrs[id_X_FF_AS_LATCH] = Property(1);
+        rt->attrs[id_x_ff_routethru] = Property(1);
+        rt->attrs[id_BEL] = ff_bel;
+        at_bel[ff_bel] = rt;
+        made++;
+    }
+    if (made) {
+        ctx->assignArchInfo();
+        assign_cell_tags();
+    }
+    log_info("ff-routethru: %d flip-flops made route-throughs as the reference has them, %d skipped\n", made, skipped);
+}
+
+TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const
+{
+    const bool is_routethru = cell->type == id_SLICE_FFX && cell->attrs.count(id_x_ff_routethru);
+    if (is_routethru) {
+        clockInfoCount = 0;
+        return port == id_D ? TMG_COMB_INPUT : port == id_Q ? TMG_COMB_OUTPUT : TMG_IGNORE;
+    }
+    return HimbaechelAPI::getPortTimingClass(cell, port, clockInfoCount);
 }
 
 TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdString port, int index) const

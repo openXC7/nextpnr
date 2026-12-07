@@ -859,6 +859,13 @@ struct FasmBackend
                     SET_CHECK(is_clkinv, true);
                     SET_CHECK(is_latch, false);
                     SET_CHECK(is_sync, false);
+                } else if (type == "FF_ROUTETHRU") {
+                    // a transparent latch (-o ff-routethru-ref): Vivado's bits for it, ZINI ZRST LATCH CLKINV
+                    zinit = true;
+                    zrst = true;
+                    SET_CHECK(is_clkinv, true);
+                    SET_CHECK(is_latch, true);
+                    SET_CHECK(is_sync, false);
                 } else {
                     log_error("unsupported FF type: '%s'\n", type.c_str());
                 }

@@ -399,20 +399,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // Position A of the lower slice has no route-through (its LUT
             // serves the ground driver, see is_pip_unavail).
             const bool route_through_available = ff_routethru_pips && lut6 == nullptr && lut5 == nullptr && i != 0;
-            if (ff2_indirect) {
-                if (x_net == nullptr)
-                    x_net = ff2->ff.d;
-                else if (x_net != ff2->ff.d) {
-                    DBG();
-                    return (last_invalid_line = __LINE__, last_invalid_reason = "X pin: 5FF fed from fabric vs other use", false);
-                }
-            }
-            // -o ff-o5-pass: with the X pin taken, the main FF can still take a fabric signal through the
-            // position's idle 5LUT as a buffer (O5 -> xFFMUX), the 6LUT keeping its function on at most five
-            // inputs with the signal on one of them -- how Vivado packs such a position.  fixup_placement()
-            // makes the buffer a LUT1 cell on the 5LUT bel (insert_ff_o5_passes).
-            auto o5_pass_available = [&]() {
-                if (!ff_o5_pass || lut5 != nullptr)
+            // -o ff-o5-pass: with the X pin taken, a flip-flop -- the main FF or the 5FF -- can still take a
+            // fabric signal through the position's idle 5LUT as a buffer (O5 -> xFFMUX or x5FFMUX), the 6LUT
+            // keeping its function on at most five inputs with the signal on one of them -- how Vivado packs
+            // such a position.  One 5LUT, one buffer.  fixup_placement() makes the buffer a LUT1 cell on the
+            // 5LUT bel (insert_ff_o5_passes).
+            bool o5_pass_taken = false;
+            auto o5_pass_available = [&](const NetInfo *d) {
+                if (!ff_o5_pass || lut5 != nullptr || o5_pass_taken)
                     return false;
                 if (lut6 == nullptr)
                     return true;
@@ -420,18 +414,32 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     return false;
                 bool reads_d = false;
                 for (int k = 0; k < lut6->lut.input_count; k++)
-                    reads_d |= lut6->lut.input_sigs[k] == ff1->ff.d;
+                    reads_d |= lut6->lut.input_sigs[k] == d;
                 return lut6->lut.input_count + (reads_d ? 0 : 1) <= 5;
             };
+            if (ff2_indirect) {
+                if (x_net == nullptr)
+                    x_net = ff2->ff.d;
+                else if (x_net != ff2->ff.d) {
+                    if (!o5_pass_available(ff2->ff.d)) {
+                        DBG();
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "X pin: 5FF fed from fabric vs other use", false);
+                    }
+                    o5_pass_taken = true;
+                    if (o5_pass_record)
+                        o5_pass_wanted.push_back(lts.cells[i << 4 | BEL_FF2]);
+                }
+            }
             if (ff1_indirect) {
                 if (x_net == nullptr || x_net == ff1->ff.d) {
                     x_net = ff1->ff.d;
                     ff1_uses_x = true;
                 } else if (!route_through_available) {
-                    if (!o5_pass_available()) {
+                    if (!o5_pass_available(ff1->ff.d)) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "main FF fed from fabric, X pin taken, no LUT route-through/5LUT pass", false);
                     }
+                    o5_pass_taken = true;
                     if (o5_pass_record)
                         o5_pass_wanted.push_back(lts.cells[i << 4 | BEL_FF]);
                 }
