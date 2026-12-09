@@ -393,6 +393,31 @@ struct XilinxImpl : HimbaechelAPI
     bool place_brams_by_group();
     void replace_around_brams();
     void replicate_merged_ffs(); // replicate.cc
+    // Where a pin's net enters or leaves the general routing, for pins off
+    // the INT tiles.  Keyed by the arch's dense wire index into pin_loc_idx
+    // (-1: none), which selects a PinLoc; one PinLoc is shared by every wire
+    // of a search's backtrace.
+    struct PinLoc
+    {
+        Loc source, sink;
+        bool has_source = false, has_sink = false;
+    };
+    std::vector<int32_t> pin_loc_idx;
+    std::vector<PinLoc> pin_locs;
+    const PinLoc *pin_loc(WireId w) const
+    {
+        int32_t i = pin_loc_idx[ctx->getWireDenseIndex(w)];
+        return i < 0 ? nullptr : &pin_locs[i];
+    }
+    PinLoc &pin_loc_for(WireId w)
+    {
+        int32_t &i = pin_loc_idx[ctx->getWireDenseIndex(w)];
+        if (i < 0) {
+            i = int32_t(pin_locs.size());
+            pin_locs.emplace_back();
+        }
+        return pin_locs[i];
+    }
     void refine_sparse_bels(); // sparse_refine.cc
     void physopt_remap(); // physopt.cc
     void physopt_move(); // physopt_move.cc
