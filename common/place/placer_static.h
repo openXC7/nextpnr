@@ -98,6 +98,11 @@ struct PlacerStaticCfg
     int dp_passes = 6;
     int dp_radius = 3;
     float dp_timing_weight = 1.0f;
+    // global placement: a connection's wirelength gradient is weighted 1 + timing_weight * crit^timing_exp; a driver
+    // takes its loads' criticality only on nets with fewer than timing_drv_fanout loads
+    float timing_weight = 5.0f;
+    float timing_exp = 2.0f;
+    int timing_drv_fanout = 5;
     int dp_crit_exp = 8;
     // Log wirelength and connection-length figures at each stage (end of global placement, after legalisation,
     // after refinement)

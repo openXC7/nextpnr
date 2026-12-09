@@ -968,13 +968,13 @@ class StaticPlacer
                 if (port.second.type == PORT_IN) {
                     crit = tmg.get_criticality(CellPortKey(cell->name, port.first));
                 } else if (port.second.type == PORT_OUT) {
-                    if (ni && ni->users.entries() < 5) {
+                    if (ni && int(ni->users.entries()) < cfg.timing_drv_fanout) {
                         for (auto usr : ni->users)
                             crit = std::max(crit, tmg.get_criticality(CellPortKey(usr)));
                     }
                 }
             }
-            float weight = 1.0 + 5 * std::pow(crit, 2);
+            float weight = 1.0 + cfg.timing_weight * std::pow(crit, cfg.timing_exp);
             gradient += weight * (d_min - d_max);
         }
 

@@ -142,6 +142,12 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("static-dp-radius", po::value<std::string>(),
                            "--placer static: tiles around a cell's optimal region the detailed optimiser tries "
                            "(default 3)");
+    specific.add_options()("static-timing-weight", po::value<std::string>(),
+                           "--placer static: global placement's timing pull, W[,E[,F]]: a connection is weighted "
+                           "1 + W*crit^E, and a driver counts its loads' criticality on nets under F loads (default 5,2,5)");
+    specific.add_options()("static-delay", po::value<std::string>(),
+                           "--placer static: global placement's delay estimate, 'formula' (default) or 'matrix' (the "
+                           "measured -o delay-matrix the timer uses)");
     specific.add_options()("static-dp-timing-weight", po::value<std::string>(),
                            "--placer static: weight of criticality-weighted delay against wirelength in the "
                            "detailed optimiser, 1 being placer1's balance (default 1)");
@@ -1457,6 +1463,17 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
             cfg.dp_radius = std::stoi(*v);
         if (auto v = opt("static-dp-timing-weight"))
             cfg.dp_timing_weight = std::stof(*v);
+        if (auto v = opt("static-timing-weight")) {
+            std::vector<std::string> f;
+            size_t a = 0, b;
+            while ((b = v->find(',', a)) != std::string::npos) { f.push_back(v->substr(a, b - a)); a = b + 1; }
+            f.push_back(v->substr(a));
+            cfg.timing_weight = std::stof(f.at(0));
+            if (f.size() > 1) cfg.timing_exp = std::stof(f.at(1));
+            if (f.size() > 2) cfg.timing_drv_fanout = std::stoi(f.at(2));
+            log_info("static placer: timing weight 1 + %g*crit^%g, driver fanout under %d\n", cfg.timing_weight,
+                     cfg.timing_exp, cfg.timing_drv_fanout);
+        }
     }
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
@@ -1470,10 +1487,19 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     cfg.timing_mx = 25;
     cfg.timing_my = 50;
 
-    cfg.predict_delay = [](Context *ctx, const PlacerStaticCfg &cfg, Loc src_loc, IdString src_pin, Loc dst_loc,
-                           IdString dst_pin) -> delay_t {
+    const bool use_matrix = ctx->args.options.count("static-delay") &&
+                            ctx->args.options.at("static-delay").as<std::string>() == "matrix";
+    if (use_matrix)
+        log_info("static placer: global placement takes its delays from the measured delay matrix\n");
+    cfg.predict_delay = [this, use_matrix](Context *ctx, const PlacerStaticCfg &cfg, Loc src_loc, IdString src_pin,
+                                           Loc dst_loc, IdString dst_pin) -> delay_t {
         if (dst_pin == id_CIN && src_pin == id_CO3)
             return 0;
+        if (use_matrix) {
+            delay_t m = delay_matrix_lookup(dst_loc.x - src_loc.x, dst_loc.y - src_loc.y);
+            if (m >= 0)
+                return m;
+        }
         // TODO: improve sophistication here based on old nextpnr-xilinx code
         int dist_x = std::abs(dst_loc.x - src_loc.x), dist_y = std::abs(dst_loc.y - src_loc.y);
         return 500 + 12 * (2 * std::max(dist_y - 6, 0) + 4 * std::min(dist_y, 6) + std::max(dist_x - 12, 0) +
