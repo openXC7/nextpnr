@@ -26,6 +26,7 @@
 #include "pybindings.h"
 #endif
 
+#include <algorithm>
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/program_options.hpp>
@@ -233,10 +234,16 @@ bool CommandHandler::parseOptions()
     options.add(getGeneralOptions()).add(getArchOptions());
     try {
 #ifdef _WIN32
-        int argc = 0;
-        LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        // The arguments again, as UTF-8 from the wide command line.  The process's command line ends with the
+        // arguments main() was given; a program that calls this main() with its own argv -- synthgui runs
+        // "synthgui --tool nextpnr-himbaechel ARGS" with argv starting at nextpnr-himbaechel -- has more in front
+        // of them, so only the last this->argc are taken.
+        int wargc = 0;
+        LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        int first = std::max(0, wargc - this->argc);
+        int argc = wargc - first;
         std::vector<char*> uargs;
-        for (int i = 0; i < argc; i++) {
+        for (int i = first; i < wargc; i++) {
             int usize = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, NULL, 0, NULL, NULL);
             char *uarg = (char *)malloc(usize);
             WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, uarg, usize, NULL, NULL);
