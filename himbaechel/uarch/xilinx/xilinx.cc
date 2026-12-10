@@ -135,6 +135,10 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("static-window-macros-first", po::value<std::string>(),
                            "--placer static, window legaliser: 1 places every macro before the single cells; 0 "
                            "(default) only the macros spanning tiles");
+    specific.add_options()("sa-directed", po::value<std::string>(),
+                           "on[,C]: the annealer (the refinement after HeAP or the static placer, and --placer sa) adds "
+                           "VPR's directed moves -- median, feasible region and critical-uniform, chosen by an agent -- "
+                           "to its uniform one; C is the criticality from which a cell counts as critical (0.8)");
     specific.add_options()("static-refine", po::value<std::string>(),
                            "--placer static: after legalisation 'sa' (default), 'dp', 'dp+sa', 'sa+dp' or 'none'");
     specific.add_options()("static-dp-passes", po::value<std::string>(),
@@ -358,6 +362,18 @@ void XilinxImpl::init(Context *ctx)
                    ctx->args.options.at(n).as<std::string>() != "off";
         };
         ff_o5_pass = opt("ff-o5-pass") || (opt("preplaced-share") && !ctx->args.options.count("ff-o5-pass"));
+    }
+    // -o sa-directed=on[,C]: VPR's directed moves in the annealer (placer1.cc)
+    if (ctx->args.options.count("sa-directed")) {
+        const std::string v = ctx->args.options.at("sa-directed").as<std::string>();
+        const std::string mode = v.substr(0, v.find(','));
+        if (mode != "on" && mode != "1" && mode != "off" && mode != "0")
+            log_error("-o sa-directed takes on or off, optionally ',<criticality>' ('%s')\n", v.c_str());
+        if (mode == "on" || mode == "1") {
+            ctx->settings[ctx->id("placer1/directedMoves")] = Property(1);
+            if (v.find(',') != std::string::npos)
+                ctx->settings[ctx->id("placer1/directedCrit")] = Property(v.substr(v.find(',') + 1));
+        }
     }
 }
 
