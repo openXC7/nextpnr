@@ -117,7 +117,7 @@ on:
   workflow_dispatch:
     inputs:
       manual:
-        description: Also run the manual-only entries (vc707-heavyhash4, about 6 h)
+        description: Also run the manual-only entries (vc707-heavyhash4, about 6 h; selector-s1..s3, 3-4 h each)
         type: boolean
         default: false
 
@@ -1187,6 +1187,24 @@ jobs:
               sys.exit("::error::congestion got worse: " + "; ".join(bad))
           EOF
 
+      # ---------------- source: selector (manual) ----------------
+
+      # Which placement an outer loop should route: eight placements of
+      # legend64_sonata at one seed, ranked by the routability figures of
+      # merit and by the Fmax estimate, and the two picks routed (and the
+      # directed-move candidate, reported only).  Fails if the routability
+      # ranking's pick routed worse than the estimate's; the recorded
+      # figures are printed beside the new ones.  See
+      # examples/sonata-photoframe/selector/README.md.
+      - name: Place, rank and route (selector)
+        if: matrix.source == 'selector'
+        env:
+          EX: nextpnr/himbaechel/uarch/xilinx/examples/${{ matrix.design }}
+          ROUTE_TIMEOUT: 45m
+        run: |
+          free -h
+          "$EX/selector/run.sh" "$PWD/build/nextpnr-himbaechel" "${{ matrix.seed }}" selector-out
+
       # ---------------- common: assemble ----------------
 
       # An entry may produce FASM the database cannot assemble.  Those are
@@ -1353,6 +1371,8 @@ jobs:
             ${{ matrix.name }}.fasm
             ${{ matrix.name }}.bit
             fom.txt
+            selector-out/*/metrics.txt
+            selector-out/*/*.log
           if-no-files-found: warn
 
   # Entries too long for every push; see "manual" under TIERS.  The steps are
@@ -1394,4 +1414,43 @@ jobs:
             timeout: 360
             pnr_flags: --placer-heap-beta 0.7 --placer-heap-congestion-spread -o replicate=off
 
+          # The placement selector at seeds 1-3 (examples/sonata-photoframe/
+          # selector): eight placements, then up to three 45-minute routes,
+          # about 3-4 hours on a hosted runner.  Placed only in the sense of
+          # the gate: nothing is assembled.
+          - &selector
+            name: selector-s1
+            tier: stretch
+            source: selector
+            design: sonata-photoframe
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 330
+            place_only: true
+            seed: 1
+          - <<: *selector
+            name: selector-s2
+            seed: 2
+          - <<: *selector
+            name: selector-s3
+            seed: 3
+
     steps: *demo-steps
+
+  # The selector's recorded results (examples/sonata-photoframe/selector):
+  # seconds, on every pull request.  rank --recorded (C++, on
+  # common/place/fom_rank.h) ranks the 24 recorded
+  # placements again and fails if the picks are no longer the ones picks.txt
+  # names -- a change to the ranking rules, or to results.tsv, has to say what
+  # it does to them.
+  selector-recorded:
+    name: selector / recorded
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rank the recorded placements again
+        run: |
+          d=himbaechel/uarch/xilinx/examples/sonata-photoframe/selector
+          c++ -std=c++17 -O2 -Wall -Icommon/place "$d/rank.cc" -o rank
+          ./rank --recorded "$d"
