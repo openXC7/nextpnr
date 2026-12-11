@@ -108,6 +108,33 @@ def timing_pip_classs(pip: xilinx_device.PIP):
 seen_pip_timings = set()
 seen_node_timings = set()
 
+# Without --timing or --timing-cal, the pip into or out of a site carries the delay X-Ray gives its site pin (the
+# tile type's site_pins), in place of the SITE_NULL stub: a LUT input costs from a few ps (A6) to hundreds (A1), and
+# Vivado counts that in the net's delay, not in the LUT's. A LUT route-through enters on an input pin, crosses the
+# 6-LUT (its stub arc) and leaves by the output pin.
+seen_site_pin_timings = set()
+def site_pin_timing(ch, pins, lut_arc=None):
+    lo = sum(int(pin.min_delay() * 1000) for pin in pins) # ps
+    hi = sum(int(pin.max_delay() * 1000) for pin in pins)
+    if lut_arc is not None:
+        lo, hi = lo + lut_arc.slow_min, hi + lut_arc.slow_max
+    name = f"SITE_PIN_d{lo}_{hi}"
+    if name not in seen_site_pin_timings:
+        ch.timing.set_pip_class("DEFAULT", name, delay=TimingValue(lo, hi))
+        seen_site_pin_timings.add(name)
+    return name
+
+def lut_stub_arc(ch):
+    """The arc of a LUT input to O6 (add_lut_timing)"""
+    if "xc7v" in ch.name: return TimingValue(45, 124)
+    return KINTEX7_LUT_ARC if "xc7k" in ch.name else TimingValue(100, 125)
+
+# X-Ray has no timings/ for kintex7, and the 100/125 ps stub of the other families is the artix7 -1 figure (124 ps in
+# its slicel.sdf). Vivado's write_sdf gives every input of a LUT6 on an xc7k70t-2, the grade of X-Ray's kintex7
+# interconnect delays, 36 to 43 ps in the slow corner (53 ps on a -1), and up to 55 ps for a LUT5.
+KINTEX7_LUT_ARC = TimingValue(36, 43)
+KINTEX7_LUT5_ARC = TimingValue(36, 55)
+
 # --- measured timing calibration (--timing-cal) ------------------------------
 # A JSON written by a fit of nextpnr's own pip delays to silicon (synthgui runs/2026-11-09-npcal/calfit.py):
 #   classes: {class: {rise: f, fall: f}}  scale factor on nextpnr's delay for pips into that wire class
@@ -329,6 +356,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
         site_key = (s.index << 8)
         if pin.tile_wire() is None:
             return None
+        # X-Ray's site pin delays, unless --timing or --timing-cal times the site
+        site_pins_timed = site_timing is None and TIMING_CAL is None
         # TODO: timing class
         if pin.dir() in ("OUTPUT", "BIDIR"):
             if s.primary.site_type() == "IPAD" and pn == "O":
@@ -339,7 +368,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             #     #    pip_type=NextpnrPipType.CONST_DRIVER)
             #     pass
             add_pip(lookup_site_wire(pin.site_wire()), pin.tile_wire().name(),
-                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else
+                    (site_pin_timing(ch, [pin]) if site_pins_timed else "SITE_NULL"))
         else:
             if s.site_type() in ("SLICEL", "SLICEM"):
                 # Add permuation pseudo-pips for LUT inputs
@@ -358,7 +388,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                             pip_config=pip_config,
                             site_key=(s.index << 8),
                             timing=site_timing.entrance(f"{swn[0]}{j}") if site_timing else
-                                (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
+                                (site_pin_timing(ch, [s.pin(f"{swn[0]}{j}")]) if site_pins_timed else
+                                (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
                     # Add LUT route-through pseudo-pip
                     rt_config = ("ABCDEFGH".index(swn[0]) << 8)
@@ -371,13 +402,15 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                             site_key=(s.index << 8),
                             # with --timing-cal a route-through on physical pin i costs a stage on that pin (LUTRT<i>)
                             timing=site_timing.route_through(swn[0], i) if site_timing else
-                                (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
+                                (site_pin_timing(ch, [pin, s.pin(f"{swn[0]}")], lut_stub_arc(ch)) if site_pins_timed else
+                                (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
 
                     return
 
             add_pip(pin.tile_wire().name(), lookup_site_wire(pin.site_wire()),
-                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else
+                    (site_pin_timing(ch, [pin]) if site_pins_timed else "SITE_NULL"))
 
     # TODO: ground/vcc
     tile_wire_count = len(tt.wires)
@@ -509,15 +542,18 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             forward = pip_timing_class(dst)
             backward = pip_timing_class(src) if pip.is_bidi() else forward
         rt = PIP_CFG_ROUTETHRU if pip.is_route_thru() else 0
-        # Route-thru pips are not tile config bits at all (they borrow a site
-        # bel), so the segbits/ppips test does not apply to them.
-        fwd_nb = 0 if rt else (
-            0 if pip_has_bits(tile_type, dst, src) else PIP_CFG_NO_BITS)
+        # A route-thru pip borrows a site bel, and the FASM writer configures
+        # it from its own table (fasm.cc, xlnx_build_pseudo_pip_config).  One
+        # that is in neither that table nor the database comes out as a plain
+        # pip feature that fasm2frames refuses (the IDELAY's IDATAIN to
+        # DATAOUT, the OLOGIC's D1 and OQ to OFB), so a route-thru takes the
+        # segbits/ppips test like any other pip: is_pip_unavail keeps the
+        # flagged ones the table knows and rejects the rest.
+        fwd_nb = 0 if pip_has_bits(tile_type, dst, src) else PIP_CFG_NO_BITS
         add_pip(src, dst, pip_class=PipClass.TILE_ROUTING, timing=forward,
             pip_config=rt | fwd_nb)
         if pip.is_bidi():
-            rev_nb = 0 if rt else (
-                0 if pip_has_bits(tile_type, src, dst) else PIP_CFG_NO_BITS)
+            rev_nb = 0 if pip_has_bits(tile_type, src, dst) else PIP_CFG_NO_BITS
             add_pip(dst, src, pip_class=PipClass.TILE_ROUTING, timing=backward,
                 pip_config=rt | rev_nb)
 
@@ -675,6 +711,42 @@ def import_bram_timings(timing, sdf, device):
             if isinstance(entry, parse_sdf.IOPath):
                 if entry.to_pin == "DOBDOU": import_bus_clkq(bram36, "DOBDO", 32, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
                 if entry.to_pin == "DOPBDOPU": import_bus_clkq(bram36, "DOPBDOP", 4, "CLKARDCLKL" if rsdp else "CLKBWRCLKL", entry)
+
+def add_speed_grades(ch, family, die):
+    """X-Ray's delays are those of one speed grade per family, the grade of the part its fuzzers ran on. On another
+    grade Vivado times the same route by a nearly constant factor (speed-grades.json: per family, X-Ray's grade and
+    the factor of every other grade measured). Each grade in that file gets its own tables in the chipdb, DEFAULT's
+    with every delay and resistance scaled; the part's suffix picks them (XilinxImpl::init), and a grade without a
+    row keeps DEFAULT, as before. A die of another fabric than the one the family's delays were measured on has
+    its own factors ("dies": the xc7z030 and up are kintex7 fabric, and zynq7's delays are an xc7z010's)."""
+    import json
+    with open(path.join(path.dirname(__file__), "speed-grades.json")) as f:
+        of_family = json.load(f).get(family, {})
+    grades = of_family.get("dies", {}).get(die, of_family).get("grades", {})
+    default = ch.timing.get_speed_grade("DEFAULT")
+    def scaled(v, k):
+        tv = TimingValue()
+        tv.fast_min, tv.fast_max = int(round(v.fast_min * k)), int(round(v.fast_max * k))
+        tv.slow_min, tv.slow_max = int(round(v.slow_min * k)), int(round(v.slow_max * k))
+        return tv
+    for grade, k in sorted(grades.items()):
+        sg = SpeedGrade(name=ch.strs.id(grade))
+        # delay = own delay + R*C: scaling the resistances scales every RC term with the grade
+        sg.pip_classes = [PipTiming(int_delay=scaled(p.int_delay, k), in_cap=p.in_cap, out_res=scaled(p.out_res, k), flags=p.flags)
+                          for p in default.pip_classes]
+        sg.node_classes = [NodeTiming(res=scaled(n.res, k), cap=n.cap, delay=scaled(n.delay, k)) for n in default.node_classes]
+        # the cell arcs as well: Vivado's own change with the grade by about the same factor (speed-grades.json, note)
+        for ct in default.cell_types:
+            cell = CellTiming.__new__(CellTiming)
+            cell.strs, cell.type_variant, cell.pin_data = ct.strs, ct.type_variant, {}
+            for name, pin in ct.pin_data.items():
+                cell.pin_data[name] = CellPinTiming(pin=pin.pin, flags=pin.flags,
+                    comb_arcs=[CellPinCombArc(from_pin=a.from_pin, delay=scaled(a.delay, k)) for a in pin.comb_arcs],
+                    reg_arcs=[CellPinRegArc(clock=a.clock, edge=a.edge, setup=scaled(a.setup, k), hold=scaled(a.hold, k),
+                                            clk_q=scaled(a.clk_q, k)) for a in pin.reg_arcs])
+            sg.cell_types.append(cell)
+        ch.timing.speed_grade_idx[grade] = len(ch.timing.speed_grades)
+        ch.timing.speed_grades.append(sg)
 
 def main():
     xlbase = path.join(path.dirname(path.realpath(__file__)), "..")
@@ -932,9 +1004,11 @@ def main():
         # (docs/extracted-timing.md): nextpnr's generic guesses of 0.30 ns
         # clk->Q and 0.20 ns FF hold measured as low by 3x and 2x respectively
         # against Vivado's own probed paths.
-        lut_delay = TimingValue(45, 124) if is_virtex7 else None
+        is_kintex7 = "xc7k" in args.device
+        lut_delay = TimingValue(45, 124) if is_virtex7 else (KINTEX7_LUT_ARC if is_kintex7 else None)
+        lut5_delay = KINTEX7_LUT5_ARC if is_kintex7 else lut_delay
         if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
-            lut_delay = TimingValue(LUT_CAL_BASE, LUT_CAL_BASE)  # the pin-dependent part is on the permutation pips
+            lut_delay = lut5_delay = TimingValue(LUT_CAL_BASE, LUT_CAL_BASE)  # the pin-dependent part is on the permutation pips
         ff_d_setup = TimingValue(34) if is_virtex7 else TimingValue(100, 100)
         ff_d_hold = TimingValue(87) if is_virtex7 else TimingValue(200, 200)
         ff_clk_q = TimingValue(100, 303) if is_virtex7 else TimingValue(300, 350)
@@ -944,7 +1018,7 @@ def main():
         def add_lut_timing(lut):
             for i in range(1, 6+1):
                 lut.add_comb_arc(f"A{i}", "O6", lut_delay or TimingValue(100, 125))
-                if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut_delay or TimingValue(120, 150))
+                if i <= 5: lut.add_comb_arc(f"A{i}", "O5", lut5_delay or TimingValue(120, 150))
             for i in range(1, 8+1):
                 lut.add_setup_hold("CLK", f"WA{i}", ClockEdge.RISING, cal_pair("setup", "WA", TimingValue(100, 500)),
                     cal_pair("hold", "WA", TimingValue(100, 200)))
@@ -1057,6 +1131,9 @@ def main():
         print("    no bits: %-28s %6d pips" % (t, c), file=sys.stderr)
     if timing_file:
         timing_file.report(sys.stderr)
+    # X-Ray's delays alone (no --timing, which brings its own grades, and no --timing-cal, fitted on one grade)
+    if not timing_file and TIMING_CAL is None:
+        add_speed_grades(ch, path.basename(path.normpath(xraydb_root)), args.device)
     ch.write_bba(args.bba)
 
 if __name__ == '__main__':

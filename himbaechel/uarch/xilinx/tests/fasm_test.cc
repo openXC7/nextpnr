@@ -257,6 +257,38 @@ TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alo
     }
 }
 
+// A route-through that is in neither the writer's table nor the database is written as a plain pip line, and
+// fasm2frames refuses a line it does not have: the IDELAY's IDATAIN to DATAOUT, on the way from a pad to its ILOGIC. The
+// router must not be offered it. The route-through of the ILOGIC next to it, which the table knows, stays.
+TEST_F(XilinxFasmTest, a_route_through_nobody_can_write_is_not_offered_to_the_router)
+{
+    int tile = -1;
+    const int ntiles = ctx->chip_info->width * ctx->chip_info->height;
+    for (int t = 0; t < ntiles && tile < 0; t++) {
+        const bool is_lioi3 = IdString(chip_tile_info(ctx->chip_info, t).type_name).str(ctx) == "LIOI3";
+        if (is_lioi3)
+            tile = t;
+    }
+    ASSERT_GE(tile, 0);
+    const auto &tile_data = chip_tile_info(ctx->chip_info, tile);
+    auto pip_between = [&](const std::string &src, const std::string &dst) {
+        for (int i = 0; i < tile_data.pips.ssize(); i++) {
+            const auto &pip_data = tile_data.pips[i];
+            const bool is_the_pip = IdString(tile_data.wires[pip_data.src_wire].name).str(ctx) == src &&
+                                    IdString(tile_data.wires[pip_data.dst_wire].name).str(ctx) == dst;
+            if (is_the_pip)
+                return PipId(tile, i);
+        }
+        return PipId();
+    };
+    const PipId through_idelay = pip_between("LIOI_IDELAY0_IDATAIN", "LIOI_IDELAY0_DATAOUT");
+    const PipId through_ilogic = pip_between("LIOI_ILOGIC0_D", "IOI_ILOGIC0_O");
+    ASSERT_NE(through_idelay, PipId());
+    ASSERT_NE(through_ilogic, PipId());
+    EXPECT_FALSE(ctx->checkPipAvail(through_idelay));
+    EXPECT_TRUE(ctx->checkPipAvail(through_ilogic));
+}
+
 // An LVCMOS18 output at its default 12 mA on each side of a Virtex-7. The database of the right-hand banks has no
 // I12_I8 row, and fasm2frames refuses a line it does not have.
 class XilinxFasmVirtex7Test : public XilinxFasmTest

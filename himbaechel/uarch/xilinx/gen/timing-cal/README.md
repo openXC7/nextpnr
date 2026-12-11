@@ -27,6 +27,8 @@ This is the VC707 (xc7vx485t-2). It is the 2026-11-09 fit of nextpnr's pip delay
 
 In the `dsp48e1` table only A->P and B->P are read off Vivado; the other entries are estimates from the -2 data sheet's ratios. These are typical delays of one part, for steering place and route, not for timing sign-off.
 
+**Not fitted again (2026-12-10).** Like the first fit of the xc7a50t-1 file below, this one was made against the STA of the time: no load term in the reported delays, and a node's resistance and capacitance read in each other's place. With both fixed, its `classes`, `per_use` and `lut_pin` over-correct, as the xc7a50t-1 entries did before they were fitted again: a chipdb built with this file reports longer delays and a lower Fmax than it did. Fitting it again takes Vivado's interconnect delay per connection on a route of an xc7vx485t-2 (step 1 of the method below), on a Vivado licensed for that part.
+
 ## xc7a50t-1.slow.cal.json
 
 This is the Artix-7 xc7a50t-1 (Sonata board). The aim is consistency: on the same routed design, nextpnr's post-route STA should report what Vivado's slow corner reports for the json2dcp conversion of that route, endpoint by endpoint and above all on the worst path. Where the two cannot agree exactly, nextpnr comes out slightly high, never low. Setup, hold and clock-to-out stay at Vivado's library or measured values; only the routing parameters are fitted, so this is not margin added on top.
@@ -59,3 +61,14 @@ On every route, the worst endpoint is the same in both tools.
 - The fast-corner (rise, min) figures of the wire classes, LUT pins and FAN/BYP are estimated from the VC707 ratio. They are not measured.
 
 As with the VC707 file, these are typical delays of one part, for steering place and route, not for timing sign-off.
+
+**Routing entries fitted again (2026-12-10).** The method and the table above are those of the first fit, made against the STA of the time: no load term in the reported delays, and a node's resistance and capacitance read in each other's place. With both fixed, those `classes`, `per_use` and `lut_pin` over-correct. They were fitted again by step 1 alone (least squares with no negative coefficient on the per-connection decomposition), against Vivado 2026.1's interconnect delay per connection on Vivado's own route of a two-core picorv32 on xc7a50tfgg484-1 (20,394 connections). Step 2 needs json2dcp conversions of nextpnr's routes and was not repeated; the other entries are untouched.
+
+Per connection, nextpnr against Vivado's interconnect delay (the LUT's own arc, which `lut_pin` carries on the pip into the LUT, taken off):
+
+| route | earlier entries | fitted again |
+|---|---|---|
+| xc7a50tfgg484-1 (fitted) | 340 ps RMS, +265 ps, 24% | 35 ps RMS, +6 ps, 3.7% |
+| xc7a50tcsg324 timed as a -1 (held out) | 347 ps RMS, +278 ps, 25% | 36 ps RMS, +8 ps, 3.9% |
+
+The wire classes come back to about 1: `sgl` 1.31 to 1.00, `dbl` 1.33 to 1.00, `quad` 1.45 to 1.02, `hex` 1.32 to 1.01.

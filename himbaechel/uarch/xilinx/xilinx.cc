@@ -217,19 +217,23 @@ void XilinxImpl::init_database(Arch *arch)
     if (!package.empty())
         arch->set_package(package);
     // A chipdb timed per speed grade names them as the part does (`1`, `2L`);
-    // one with X-Ray's delays alone has just DEFAULT, for every grade.
+    // one with X-Ray's delays has DEFAULT, X-Ray's grade, and the grades the
+    // generator has a measured factor for: a part of any other grade, or
+    // named without one, takes DEFAULT.
     std::string speed = match[3].str(), grades;
-    bool graded = false;
+    bool graded = false, has_default_grade = false;
     for (const auto &grade : arch->chip_info->speed_grades) {
         // As text: interning the grade would shift every later IdString.
-        graded |= IdString(grade.name).str(arch) == speed;
-        grades += (grades.empty() ? "" : ", ") + IdString(grade.name).str(arch);
+        const std::string name = IdString(grade.name).str(arch);
+        graded |= name == speed;
+        has_default_grade |= name == "DEFAULT";
+        grades += (grades.empty() ? "" : ", ") + name;
     }
-    const bool chipdb_has_only_default_grade = grades == "DEFAULT";
+    const bool falls_back_to_default = has_default_grade && !graded;
     const bool part_names_no_grade = speed.empty();
     const bool grade_is_not_in_chipdb = !graded;
-    if (chipdb_has_only_default_grade)
-        speed = grades;
+    if (falls_back_to_default)
+        speed = "DEFAULT";
     else if (part_names_no_grade)
         log_error("The chipdb is timed per speed grade (%s): name the part with its grade, as %s-1.\n",
                   grades.c_str(), args.device.c_str());

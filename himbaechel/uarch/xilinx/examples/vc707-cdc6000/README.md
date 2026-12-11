@@ -67,6 +67,13 @@ results reported:
     clk_mac       255.56 MHz  (PASS at 125)
     Hold-fix: no hold violations to fix.
 
+Those figures are from a timing model that left out the delay of the site
+pins and the load on each wire. With both counted, nextpnr reports 43 MHz on
+`clk_sys` for its route of this netlist, and `--tmg-ripup` does not end
+while an arc misses its target. So the XDC gives `clk_sys` a target of
+43 MHz, with a `create_clock` on the net, which takes over from the 50 MHz
+derived from the MMCM. The netlist, the MMCM and the board are as they were.
+
 The entry pins the placer flags that run used:
 `--placer-heap-timingweight 60 --placer-heap-congestion-spread --tmg-ripup`.
 On this design, the congestion spread and timing-driven rip-up measured
