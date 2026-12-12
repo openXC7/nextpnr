@@ -247,7 +247,19 @@ void XC7Packer::pack_carries()
     pool<IdString> lut_types{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5};
 
     pool<IdString> folded_nets;
-    int moved = 0, duplicated = 0;
+    int moved = 0, duplicated = 0, bypassed = 0;
+    // A DI input's mux has two legs: the position's O5, or the AX/BX/CX/DX
+    // bypass pin straight from the fabric.  A net that is not a LUT output
+    // fitting beside the S LUT used to get a buffer LUT in the 5LUT (9,000
+    // of them on a 4-lane miner, each spending the position's 5LUT and a
+    // LUT input); Vivado routes it to the bypass pin.  The bypass pin is
+    // shared with the flip-flop's own bypass and the F7/F8 select, which
+    // the legality model already arbitrates through x_sigs, so the choice is
+    // recorded on the CARRY4 for the tag builder.  -o carry-di-bypass=off
+    // restores the buffers.
+    const bool di_bypass_allowed = !(ctx->args.options.count("carry-di-bypass") &&
+                                     ctx->args.options.at("carry-di-bypass").as<std::string>() == "off");
+    const IdString gnd_net = ctx->id("$PACKER_GND_NET"), vcc_net = ctx->id("$PACKER_VCC_NET");
 
     for (auto &grp : groups) {
         std::vector<CellInfo *> carry4s;
@@ -374,9 +386,13 @@ void XC7Packer::pack_carries()
                     unique_lut_inputs = shared_inputs;
                     ++moved;
                 } else if (duplicate_fits) {
-                    CellInfo *dup = ctx->createCell(ctx->idf("%s$S_DUP%d", s_dup_source->name.c_str(ctx), ++autoidx),
-                                                    s_dup_source->type);
-                    NetInfo *dup_out = ctx->createNet(ctx->idf("%s$S_DUP%d", c4_s->name.c_str(ctx), ++autoidx));
+                    // Named after the carry and the S input it feeds (at most one
+                    // duplicate each), not a counter over the design: a block
+                    // instantiated many times from one mapped netlist then gets the
+                    // same names in every instance, which placing it by template
+                    // relies on.
+                    CellInfo *dup = ctx->createCell(ctx->idf("%s$S%d_DUP", c4->name.c_str(ctx), z), s_dup_source->type);
+                    NetInfo *dup_out = ctx->createNet(ctx->idf("%s$S%d_DUP_O", c4->name.c_str(ctx), z));
                     for (int j = 0; j < 5; j++) {
                         IdString ip = ctx->idf("I%d", j);
                         const bool source_has_input = s_dup_source->ports.count(ip);
@@ -396,15 +412,22 @@ void XC7Packer::pack_carries()
                     ++duplicated;
                 }
             }
+            // A DI with no LUT beside the S LUT takes the bypass pin unless it is a constant (a LUT INIT, see
+            // below) or position 0's bypass pin carries CYINIT: then it needs no LUT input in the budget, and
+            // the S LUT keeps the 6LUT whatever its input count
+            const bool di_is_constant = c4_di != nullptr && (c4_di->name == gnd_net || c4_di->name == vcc_net);
+            NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
+            const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
+            const bool di_takes_bypass = c4_di != nullptr && di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit;
             int lut_inp_count = int(unique_lut_inputs.size());
             if (!s_lut)
                 ++lut_inp_count; // for feedthrough
-            if (!di_lut)
+            if (!di_lut && !di_takes_bypass)
                 ++lut_inp_count; // for feedthrough
             if (lut_inp_count > 5) {
-                // Must use feedthrough for at least one LUT
+                // Must use feedthrough (or the bypass pin) for at least one LUT
                 di_lut = nullptr;
-                if (s_inputs > 4)
+                if (s_inputs > 4 && !di_takes_bypass)
                     s_lut = nullptr;
             }
             // If LUTs are nullptr, that means we need a feedthrough lut
@@ -416,11 +439,24 @@ void XC7Packer::pack_carries()
                 s_lut = s_feed;
             }
             if (!di_lut && c4_di) {
-                PortRef pr;
-                pr.cell = c4;
-                pr.port = ctx->idf("DI[%d]", z);
-                auto di_feed = feed_through_lut(c4_di, {pr});
-                di_lut = di_feed;
+                // A constant keeps its LUT: the bit is a LUT INIT, not a route.
+                // Position 0's bypass pin carries CYINIT when there is one --
+                // a constant too, since PRECYINIT's hard 0/1 legs are only
+                // usable while position A's LUTs are free, which the S LUT
+                // rules out, so the router brings the constant in on AX.
+                if (di_takes_bypass) {
+                    // named here, when first used: not a constid, which would renumber every IdString after it
+                    const IdString id_di_bypass = ctx->id("DI_BYPASS");
+                    int mask = int_or_default(c4->params, id_di_bypass, 0) | (1 << z);
+                    c4->params[id_di_bypass] = Property(mask, 4);
+                    ++bypassed;
+                } else {
+                    PortRef pr;
+                    pr.cell = c4;
+                    pr.port = ctx->idf("DI[%d]", z);
+                    auto di_feed = feed_through_lut(c4_di, {pr});
+                    di_lut = di_feed;
+                }
             }
             // Constrain LUTs relative to root CARRY4
             if (s_lut) {
@@ -446,6 +482,8 @@ void XC7Packer::pack_carries()
         log_info("   Moved %d shared LUTs driving carry S inputs into the carry site.\n", moved);
     if (duplicated > 0)
         log_info("   Duplicated %d shared LUTs driving carry S inputs.\n", duplicated);
+    if (bypassed > 0)
+        log_info("   %d carry DI inputs take the bypass pin instead of a buffer LUT.\n", bypassed);
 
     for (auto net : folded_nets)
         ctx->nets.erase(net);
