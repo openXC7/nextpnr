@@ -284,21 +284,27 @@ void XilinxImpl::init(Context *ctx)
     }
     init_part_resources();
     init_pr_window();
-    // Whether the chipdb has LUT route-through pips into the flip-flop mux (bit 0 of pip_config)
-    for (int t = 0; t < ctx->chip_info->tile_types.ssize() && !ff_routethru_pips; t++) {
+    // The tile types with LUT route-through pips into the flip-flop mux (bit 0 of pip_config)
+    for (int t = 0; t < ctx->chip_info->tile_types.ssize(); t++) {
         const auto &tt = ctx->chip_info->tile_types[t];
-        for (int p = 0; p < tt.pips.ssize() && !ff_routethru_pips; p++) {
+        for (int p = 0; p < tt.pips.ssize(); p++) {
             const auto &pd = tt.pips[p];
             const auto &xd = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
-            if (pd.flags == PIP_LUT_ROUTETHRU && (xd.pip_config & 1))
-                ff_routethru_pips = true;
+            const bool is_ff_mux_routethru = pd.flags == PIP_LUT_ROUTETHRU && (xd.pip_config & 1);
+            if (is_ff_mux_routethru) {
+                ff_routethru_tile_types.insert(IdString(tt.type_name));
+                break;
+            }
         }
     }
+    ff_routethru_pips = !ff_routethru_tile_types.empty();
     // -o ff-routethru=off: the slice model no longer counts on feeding a main flip-flop through an idle LUT
     // beside a bypass-fed 5FF.  The route-through pips stay in the graph (fabric buffering), so the router may
     // still reach a flip-flop mux through a LUT nothing occupies, which is a legal configuration.
-    if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off")
+    if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off") {
         ff_routethru_pips = false;
+        ff_routethru_tile_types.clear();
+    }
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const

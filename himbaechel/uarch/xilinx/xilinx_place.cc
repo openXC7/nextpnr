@@ -395,7 +395,9 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // Vivado packs two fabric-fed flip-flops into one position.
             // Position A of the lower slice has no route-through (its LUT
             // serves the ground driver, see is_pip_unavail).
-            const bool route_through_available = ff_routethru_pips && lut6 == nullptr && lut5 == nullptr && i != 0;
+            // The tile's own type decides: a chipdb may have the route-through in one logic tile type only.
+            const bool route_through_available =
+                    ff_routethru_tile_types.count(tile_type) && lut6 == nullptr && lut5 == nullptr && i != 0;
             if (ff2_indirect) {
                 if (x_net == nullptr)
                     x_net = ff2->ff.d;

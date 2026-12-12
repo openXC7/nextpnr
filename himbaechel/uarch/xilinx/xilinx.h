@@ -234,8 +234,10 @@ struct XilinxImpl : HimbaechelAPI
     void pr_window_report();
     // The chipdb has LUT route-through pips into the flip-flop mux (bit 0 of
     // pip_config), so a main FF can be fed through an idle LUT; older
-    // databases only route through to the slice output pin.
+    // databases only route through to the slice output pin.  ff_routethru_pips: some tile type has them;
+    // ff_routethru_tile_types: the tile types that do, which the slice model asks for the tile it checks.
     bool ff_routethru_pips = false;
+    pool<IdString> ff_routethru_tile_types;
 
     // Flow management
     void parse_xdc(const std::string &filename);
