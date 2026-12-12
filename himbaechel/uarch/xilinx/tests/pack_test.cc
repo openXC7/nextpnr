@@ -1683,6 +1683,31 @@ TEST_F(XilinxRouteThruTest, carry_di_mux_has_a_bypass_leg)
     }
 }
 
+// Whether a site wire reaches a tile-routing wire by available pips uphill: the walk must leave the site within a
+// few hops.  stuck_at names the wire it ended on.
+static bool reaches_interconnect(Context *ctx, WireId start, std::string &stuck_at)
+{
+    WireId cursor = start;
+    for (int hops = 0; hops < 4 && cursor != WireId(); hops++) {
+        PipId up;
+        int n = 0;
+        for (PipId pip : ctx->getPipsUphill(cursor)) {
+            if (ctx->checkPipAvailForNet(pip, nullptr)) {
+                up = pip;
+                n++;
+            }
+        }
+        log_info("    %s has %d available uphill pips\n", ctx->nameOfWire(cursor), n);
+        if (n == 0)
+            break;
+        cursor = ctx->getPipSrcWire(up);
+        if (ctx->getWireName(cursor)[1].str(ctx).find("SLICE_") == std::string::npos)
+            break; // out of the site
+    }
+    stuck_at = cursor == WireId() ? "-" : ctx->nameOfWire(cursor);
+    return cursor != WireId() && ctx->getWireName(cursor)[1].str(ctx).find("SLICE_") == std::string::npos;
+}
+
 TEST_F(XilinxRouteThruTest, carry_di_bypass_pips_stay_available_with_the_carry_placed)
 {
     // The site pips a bypassed DI needs, with a CARRY4 bound in the slice
@@ -1723,15 +1748,10 @@ TEST_F(XilinxRouteThruTest, carry_di_bypass_pips_stay_available_with_the_carry_p
     }
     // the bypassed DI2's mux takes CX, with the carry bound
     EXPECT_EQ(di2_from_cx, 1);
-    // and the X pin itself is reachable from the interconnect
-    int n = 0;
-    for (PipId pip : ctx->getPipsUphill(cx)) {
-        const bool avail = !xil->is_pip_unavail(pip);
-        log_info("    CX <- %s%s\n", ctx->nameOfWire(ctx->getPipSrcWire(pip)), avail ? "" : " (unavailable)");
-        if (avail)
-            n++;
-    }
-    EXPECT_GT(n, 0);
+    // and the X pin itself is reachable from the interconnect, not only from a pip inside the site (review of #331)
+    std::string stuck_at;
+    EXPECT_TRUE(reaches_interconnect(ctx, cx, stuck_at))
+            << "the bypass pin does not reach the interconnect: stuck at " << stuck_at;
 }
 
 TEST_F(XilinxRouteThruTest, carry_di_bypass_pips_in_a_slicem)
@@ -1780,29 +1800,10 @@ TEST_F(XilinxRouteThruTest, carry_di_bypass_pips_in_a_slicem)
     }
     EXPECT_GE(avail, 2);
     EXPECT_EQ(from_bypass, 1) << "the DI mux has no available leg from the CX bypass pin";
-    // and from the X pin back to the interconnect: the walk must leave the
-    // site and reach a tile-routing wire within a few hops
-    WireId cursor = cx;
-    int hops = 0;
-    for (; hops < 4 && cursor != WireId(); hops++) {
-        PipId up;
-        int n = 0;
-        for (PipId pip : ctx->getPipsUphill(cursor)) {
-            if (ctx->checkPipAvailForNet(pip, nullptr)) {
-                up = pip;
-                n++;
-            }
-        }
-        log_info("    %s has %d available uphill pips\n", ctx->nameOfWire(cursor), n);
-        if (n == 0)
-            break;
-        cursor = ctx->getPipSrcWire(up);
-        if (ctx->getWireName(cursor)[1].str(ctx).find("SLICE_") == std::string::npos)
-            break; // out of the site
-    }
-    ASSERT_NE(cursor, WireId());
-    EXPECT_EQ(ctx->getWireName(cursor)[1].str(ctx).find("SLICE_"), std::string::npos)
-            << "the bypass pin does not reach the interconnect: stuck at " << ctx->nameOfWire(cursor);
+    // and from the X pin back to the interconnect
+    std::string stuck_at;
+    EXPECT_TRUE(reaches_interconnect(ctx, cx, stuck_at))
+            << "the bypass pin does not reach the interconnect: stuck at " << stuck_at;
 }
 
 TEST_F(XilinxRouteThruTest, precyinit_legs)
