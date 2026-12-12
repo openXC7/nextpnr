@@ -171,12 +171,13 @@ env:
   # Pinned to make the gate reproducible: the chipdb is generated from
   # prjxray-db and the frames from prjxray's fasm2frames, so a moving
   # database or tool revision would change what is measured.
-  # 837a9631 has ILOGIC ZINV_D in the right-hand tiles of virtex7, the fast slew
-  # of HP LVCMOS outputs in kintex7 and zynq7, and the N half of a TMDS_33 input.
-  PRJXRAY_DB_REV: 837a9631e18f0ee28bd90036653787da19308bfb
-  # virtex7-capable fasm2frames, used for every family; what 9999f883 changes
-  # is in the header
-  PRJXRAY_REV: 9999f883874b620a5d33aa3791bfe102a618b632
+  # 61b0b32f adds the artix7 rows a BUFMR needs: the BUFMRCE sites and their
+  # inputs in HCLK_CMT (openXC7/prjxray-db#46), and the PHASER_IN reference muxes
+  # and route-throughs of the CMT_TOP tiles (openXC7/prjxray-db#48).
+  PRJXRAY_DB_REV: 61b0b32f79d3b6d71f5731429916bd8908c55812
+  # virtex7-capable fasm2frames, used for every family; d599ac68 adds only
+  # fuzzers (openXC7/prjxray#120, #128), fasm2frames is the same
+  PRJXRAY_REV: d599ac685a9b8595ea28da3b02429e91b01e3702
   # demo-projects commit carrying the five pre-synthesized .json netlists
   # (yosys 0.67 synthesis outputs; the gate reuses them, no yosys needed
   # for those entries)
@@ -262,6 +263,44 @@ jobs:
             part: xc7vx485tffg1761-2
             die: xc7vx485t
             timeout: 90
+
+          # BUFMR -> BUFR/BUFIO (#15): the BUFMRCE site, its packer rule and
+          # FASM, the placement of the BUFMR at its pad and of its BUFRs and
+          # BUFIOs within its reach, and the route through a PHASER_IN of the
+          # CMT column.  cmoda7-bufmr ran on the board (both regional clocks
+          # measured over the UART); cmoda7-bufmr-bufio is #15's own case,
+          # bit-compared with Vivado.  The check step below looks for the
+          # whole path in the FASM.
+          - name: cmoda7-bufmr
+            tier: essential
+            source: example
+            design: cmoda7-bufmr
+            family: artix7
+            part: xc7a35tcpg236-1
+            die: xc7a50t
+            timeout: 60
+
+          - name: cmoda7-bufmr-bufio
+            tier: essential
+            source: example
+            design: cmoda7-bufmr-bufio
+            family: artix7
+            part: xc7a35tcpg236-1
+            die: xc7a50t
+            timeout: 60
+
+          # A pad clock to a BUFG next to a BUFR elsewhere in the design.
+          # With any BUFR in the design the router used to take the pad's way
+          # to the BUFG through an unused BUFR site that nobody configures (a
+          # dead clock); the check step below fails on such a route.
+          - name: cmoda7-bufr-bufg
+            tier: essential
+            source: example
+            design: cmoda7-bufr-bufg
+            family: artix7
+            part: xc7a35tcpg236-1
+            die: xc7a50t
+            timeout: 60
 
           # ROUTES NOW.  This was a recorded P&R failure: the design could not
           # be routed, on the hypothesis that three signals contend for two
@@ -1361,6 +1400,17 @@ jobs:
       - name: HP-bank parity against the legacy flow
         if: always() && matrix.name == 'vc707-johnson' && env.PNR_KNOWN_FAILURE != '1'
         run: nextpnr/.github/scripts/check-vc707-iob-parity.sh "${{ matrix.name }}.fasm"
+
+      # BUFMR -> PHASER_IN -> BUFR/BUFIO; see examples/cmoda7-bufmr*.
+      - name: BUFMR path in the FASM
+        if: always() && startsWith(matrix.name, 'cmoda7-bufmr')
+        run: nextpnr/.github/scripts/check-bufmr-path.sh "${{ matrix.name }}.fasm" 1
+
+      # A clock routed through an unused BUFR site carries nothing on
+      # hardware; see examples/cmoda7-bufr-bufg.
+      - name: No clock through an unused BUFR
+        if: always() && matrix.name == 'cmoda7-bufr-bufg'
+        run: nextpnr/.github/scripts/check-bufr-routethru.sh "${{ matrix.name }}.fasm"
 
       - name: Upload outputs
         if: always()

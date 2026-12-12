@@ -366,6 +366,11 @@ void XC7Packer::prepare_clocking()
             if (ce_is_connected)
                 ci->disconnectPort(id_CE);
             tie_port(ci, "CE", true, true);
+        } else if (ci->type == id_BUFMR) {
+            // BUFMR is a BUFMRCE with CE tied active: the same site, and the
+            // same bits (Vivado folds a constant CE, see prjxray 045b).
+            ci->type = id_BUFMRCE;
+            tie_port(ci, "CE", true, true);
         } else if (ci->type == id_BUFR) {
             // BUFR pins (I/CE/CLR/O) match the BUFR_BUFR bel one-to-one
             ci->type = id_BUFR_BUFR;
@@ -448,6 +453,9 @@ void XC7Packer::pack_gbs()
     // but this is where the clock buffers get their bels and it has to run
     // after pack_io() has placed the pads it reads.
     constrain_bufios();
+    // The BUFIOs and BUFRs a BUFMR drives, now that the BUFMR has its site
+    // and pack_iologic() has put the I/O logic at its pads.
+    constrain_bufmr_sinks();
 }
 
 void XC7Packer::preplace_clocking()
@@ -496,13 +504,64 @@ void XC7Packer::preplace_clocking()
 // A table of pad->site pairs would answer the same question for artix7 today
 // and be wrong for the next family; the graph is per-part data and already
 // knows.
+// A regional buffer's LOC or BEL is applied after packing, at prePlace and in
+// the placer.  Everything here that depends on the buffer's site runs before
+// that: the clock rectangle of its sinks (constrain_regional_clock_sinks) is
+// only made for a buffer that has a bel by then, so a LOC'd BUFR fed from
+// anything but a pad got none, and its sinks were placed anywhere.  A pad-fed
+// one was bound to the pad's dedicated site and then moved by its LOC,
+// leaving the rectangle on the old site.  Bind the user's sites first.
+void XC7Packer::bind_constrained_regional_buffers()
+{
+    const pool<IdString> regional_types{id_BUFIO_BUFIO, id_BUFR_BUFR, id_BUFMRCE};
+    const bool a_regional_buffer_has_a_loc = std::any_of(ctx->cells.begin(), ctx->cells.end(), [&](const auto &cell) {
+        return regional_types.count(cell.second->type) && cell.second->attrs.count(id_LOC);
+    });
+    if (a_regional_buffer_has_a_loc)
+        uarch->apply_loc_constraints(regional_types);
+
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        const bool is_regional_buffer = regional_types.count(ci->type) > 0;
+        auto attr = ci->attrs.find(id_BEL);
+        const bool has_a_bel_attribute = attr != ci->attrs.end();
+        if (!is_regional_buffer || !has_a_bel_attribute)
+            continue;
+        // A bel that does not exist, is of another type or is taken is
+        // reported by the placer, which checks every BEL attribute.
+        BelId bel = ctx->getBelByNameStr(attr->second.as_string());
+        // Nothing binds a regional buffer before this but its LOC, just
+        // above: a BEL elsewhere contradicts it, and the clock region would
+        // be worked out from a site the placer then has to leave.
+        const bool is_bound = ci->bel != BelId();
+        const bool loc_and_bel_disagree = is_bound && bel != BelId() && bel != ci->bel;
+        if (loc_and_bel_disagree)
+            log_error("%s '%s' has LOC '%s' and BEL '%s', which name different bels\n", ci->type.c_str(ctx),
+                      ctx->nameOf(ci), ci->attrs.count(id_LOC) ? ci->attrs.at(id_LOC).as_string().c_str() : "?",
+                      attr->second.as_string().c_str());
+        if (is_bound)
+            continue;
+        const bool bel_can_take_the_cell =
+                bel != BelId() && ctx->isValidBelForCellType(ci->type, bel) && ctx->checkBelAvail(bel);
+        if (!bel_can_take_the_cell)
+            continue;
+        ctx->bindBel(bel, ci, STRENGTH_LOCKED);
+        log_info("    Constrained %s '%s' to bel '%s' (its BEL attribute)\n", ci->type.c_str(ctx), ctx->nameOf(ci),
+                 ctx->nameOfBel(bel));
+    }
+}
+
 void XC7Packer::constrain_bufios()
 {
+    bind_constrained_regional_buffers();
     const pool<IdString> inbuf_types{id_IOB33M_INBUF_EN, id_IOB33S_INBUF_EN, id_IOB33_INBUF_EN,
                                      id_IOB18_INBUF_DCIEN, id_IOB18M_INBUF_DCIEN};
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        const bool is_regional_buffer = ci->type == id_BUFIO_BUFIO || ci->type == id_BUFR_BUFR;
+        // A BUFMR's dedicated input is the clock-capable pad of its own
+        // region (HCLK_CMT_CCIO* -> BUFMR_INP*); left alone, the placer puts
+        // it anywhere and the router feeds it through the fabric.
+        const bool is_regional_buffer = ci->type.in(id_BUFIO_BUFIO, id_BUFR_BUFR, id_BUFMRCE);
         if (!is_regional_buffer)
             continue;
 
@@ -547,6 +606,121 @@ void XC7Packer::constrain_bufios()
     }
 }
 
+// Whether a clock can get from src to dst over the wires route_clocks() may
+// use: the same breadth-first walk as find_bel_with_short_route().
+static bool clock_route_exists(Context *ctx, WireId src, WireId dst)
+{
+    const size_t max_visit = 200000;
+    pool<WireId> visited;
+    std::queue<WireId> visit;
+    visit.push(src);
+    visited.insert(src);
+    while (!visit.empty() && visited.size() < max_visit) {
+        WireId cursor = visit.front();
+        visit.pop();
+        const bool reached_dst = cursor == dst;
+        if (reached_dst)
+            return true;
+        for (auto pip : ctx->getPipsDownhill(cursor)) {
+            WireId w = ctx->getPipDstWire(pip);
+            IdString intent = ctx->getWireType(w);
+            const bool wire_is_not_clock_routing =
+                    intent.in(id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD,
+                              id_NODE_SINGLE, id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG,
+                              id_HQUAD, id_OPTDELAY, id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+            const bool not_to_visit = wire_is_not_clock_routing || visited.count(w);
+            if (not_to_visit)
+                continue;
+            visited.insert(w);
+            visit.push(w);
+        }
+    }
+    return false;
+}
+
+// A BUFMR reaches the BUFRs and BUFIOs of its own clock region and of the
+// regions above and below it, through the PHASER_IN reference muxes of the
+// CMT column -- and nothing else.  The placer knows none of this and puts a
+// BUFR or BUFIO it drives in any region, which the router then cannot reach.
+// So bind each such buffer, once the BUFMR has its site and pack_iologic() has
+// put the I/O logic at its pads: to a free site the BUFMR's output reaches whose own output
+// reaches the clock pins of every placed sink (a BUFIO's IDDR/ISERDES sits at
+// its data pad, so this picks the pad's region), or, when no sink is placed,
+// to the nearest such site.
+void XC7Packer::constrain_bufmr_sinks()
+{
+    for (auto &cell : ctx->cells) {
+        CellInfo *mr = cell.second.get();
+        const bool is_placed_bufmr = mr->type == id_BUFMRCE && mr->bel != BelId();
+        if (!is_placed_bufmr)
+            continue;
+        NetInfo *mr_out = mr->getPort(id_O);
+        const bool bufmr_drives_nothing = mr_out == nullptr;
+        if (bufmr_drives_nothing)
+            continue;
+        WireId mr_wire = ctx->getBelPinWire(mr->bel, id_O);
+        for (auto &usr : mr_out->users) {
+            CellInfo *ci = usr.cell;
+            const bool is_unbound_regional_buffer =
+                    ci->type.in(id_BUFIO_BUFIO, id_BUFR_BUFR) && usr.port == id_I && ci->bel == BelId();
+            if (!is_unbound_regional_buffer)
+                continue;
+
+            std::vector<WireId> sink_wires;
+            NetInfo *out = ci->getPort(id_O);
+            const bool buffer_drives_a_net = out != nullptr;
+            if (buffer_drives_a_net)
+                for (auto &s : out->users) {
+                    const bool sink_is_placed = s.cell->bel != BelId();
+                    if (sink_is_placed) {
+                        WireId w = ctx->getBelPinWire(s.cell->bel, s.port);
+                        const bool sink_pin_has_a_wire = w != WireId();
+                        if (sink_pin_has_a_wire)
+                            sink_wires.push_back(w);
+                    }
+                }
+
+            BelId chosen;
+            // Nothing placed to aim for: the nearest site, as for a pad.
+            const bool no_sink_is_placed = sink_wires.empty();
+            if (no_sink_is_placed)
+                chosen = find_bel_with_short_route(mr_wire, ci->type, id_I);
+            for (BelId b : ctx->getBels()) {
+                const bool a_site_is_chosen = chosen != BelId();
+                if (a_site_is_chosen)
+                    break;
+                const bool bel_is_not_a_free_candidate = ctx->getBelType(b) != ci->type || !ctx->checkBelAvail(b);
+                if (bel_is_not_a_free_candidate)
+                    continue;
+                WireId in = ctx->getBelPinWire(b, id_I), o = ctx->getBelPinWire(b, id_O);
+                const bool bufmr_reaches_the_site = clock_route_exists(ctx, mr_wire, in);
+                if (!bufmr_reaches_the_site)
+                    continue;
+                bool reaches_sinks = true;
+                for (auto w : sink_wires) {
+                    const bool site_reaches_the_sink = clock_route_exists(ctx, o, w);
+                    if (!site_reaches_the_sink) {
+                        reaches_sinks = false;
+                        break;
+                    }
+                }
+                if (!reaches_sinks)
+                    continue;
+                chosen = b;
+                break;
+            }
+            const bool no_site_is_reachable = chosen == BelId();
+            if (no_site_is_reachable)
+                log_error("%s '%s': no free site is reachable from BUFMR '%s' at %s that also reaches its "
+                          "placed sinks\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci), ctx->nameOf(mr), ctx->nameOfBel(mr->bel));
+            ctx->bindBel(chosen, ci, STRENGTH_LOCKED);
+            log_info("    Constrained %s '%s' to bel '%s' (reached from BUFMR '%s')\n", ci->type.c_str(ctx),
+                     ctx->nameOf(ci), ctx->nameOfBel(chosen), ctx->nameOf(mr));
+        }
+    }
+}
+
 // Binding the buffer to the right site fixes the arc into it.  The arc out of
 // it is a separate problem: a regional buffer drives one clock region, and
 // nothing tells the placer that the flops it clocks have to live there.  The
@@ -588,8 +762,10 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
                 // every bel pin the walk touches returns the whole die: a wire
                 // brushing some bel's data input says nothing about the clock
                 // reaching its CLK, and the resulting rectangle was the whole
-                // die -- no constraint at all.
-                const bool pin_is_a_clock = bp.pin == id_CLK;
+                // die -- no constraint at all.  A slice flop's clock pin is
+                // CK, not CLK: counting only CLK left out every slice column
+                // past the region's last DSP, BRAM or I/O column.
+                const bool pin_is_a_clock = bp.pin == id_CLK || bp.pin == id_CK;
                 if (!pin_is_a_clock)
                     continue;
                 Loc l = ctx->getBelLocation(bp.bel);
@@ -610,6 +786,33 @@ void XC7Packer::constrain_regional_clock_sinks(CellInfo *buf)
         for (WireId w : frontier)
             for (auto pip : ctx->getPipsDownhill(w)) {
                 WireId dst = ctx->getPipDstWire(pip);
+                // Only the clock network: through the fabric a clock reaches
+                // the CLK pin of any slice (an INT tile's CLK_L0 has a single
+                // among its inputs), so the walk ran on, until its effort cap,
+                // into the rows of the next region and gave them to the
+                // rectangle.  A flop placed there gets its clock over general
+                // routing, with a skew that hold fixing cannot repair.
+                IdString intent = ctx->getWireType(dst);
+                const bool wire_is_not_clock_routing = intent.in(
+                        id_NODE_DOUBLE, id_NODE_HLONG, id_NODE_HQUAD, id_NODE_VLONG, id_NODE_VQUAD, id_NODE_SINGLE,
+                        id_NODE_CLE_OUTPUT, id_NODE_OPTDELAY, id_BENTQUAD, id_DOUBLE, id_HLONG, id_HQUAD, id_OPTDELAY,
+                        id_SINGLE, id_VLONG, id_VLONG12, id_VQUAD, id_PINBOUNCE);
+                if (wire_is_not_clock_routing)
+                    continue;
+                // Nor through another buffer: a regional clock can feed a
+                // BUFG or BUFH, and past one it is a different clock on the
+                // global network, which reaches the whole die.  A pip through
+                // a site (its exit) or a tile route-through leads there; the
+                // buffer's own exit from its site, at the start, does not.
+                const auto &pd = chip_pip_info(ctx->chip_info, pip);
+                const bool leaves_a_site = pd.flags == PIP_SITE_EXIT;
+                const bool is_the_buffers_own_exit = w == src;
+                const auto &pex = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+                const bool is_a_tile_routethru =
+                        pd.flags == PIP_TILE_ROUTING && (pex.pip_config & PIP_CFG_ROUTETHRU) != 0;
+                const bool passes_another_buffer = (leaves_a_site && !is_the_buffers_own_exit) || is_a_tile_routethru;
+                if (passes_another_buffer)
+                    continue;
                 const bool already_visited = visited.count(dst) > 0;
                 if (already_visited)
                     continue;

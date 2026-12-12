@@ -243,6 +243,24 @@ struct XilinxImpl : HimbaechelAPI
 
     // Flow management
     void parse_xdc(const std::string &filename);
+    // set_clock_groups and set_false_path between clocks: read with the XDC, applied before placement, once packing has
+    // made the clock buffers and the cells have their timing classes (apply_clock_exceptions, from prePlace): the timing
+    // analysis does not time a path from a launch clock to a capture clock the XDC excludes.
+    struct XdcClockSet
+    {
+        std::vector<IdString> nets; // the nets the clocks are defined on, or are named after, or the selector names
+        bool with_generated = false; // -include_generated_clocks: also the clocks a PLL, an MMCM or a BUFR makes
+        bool complement = false;     // every clock but these
+    };
+    struct XdcFalseClockPath
+    {
+        XdcClockSet from, to;
+        bool between_groups; // set_clock_groups: a clock is never excluded from itself
+        int line;
+    };
+    std::vector<XdcFalseClockPath> xdc_false_clock_paths;
+    dict<std::string, std::vector<IdString>> xdc_clock_names; // create_clock -name
+    void apply_clock_exceptions();
     void pack() override;
     void apply_loc_constraints(const pool<IdString> &only_types = {});
     std::string bel_name_from_site_form(const CellInfo *ci, const std::string &name) const;

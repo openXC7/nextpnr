@@ -21,6 +21,7 @@
 #include <boost/algorithm/string.hpp>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <regex>
 
@@ -342,6 +343,122 @@ void XilinxImpl::parse_xdc(const std::string &filename)
         return tgt_nets;
     };
 
+    // A net by name, without interning the name: a set_clock_groups or set_false_path that names no net of the
+    // design leaves the IdString table as it was. As get_nets does: a trailing "[0]" stripped, then lowercase.
+    auto find_net = [&](std::string name) -> NetInfo * {
+        auto by_name = [&](const std::string &str) -> NetInfo * {
+            auto known = ctx->idstring_str_to_idx->find(str);
+            const bool is_interned = known != ctx->idstring_str_to_idx->end();
+            return is_interned ? ctx->getNetByAlias(IdString(known->second)) : nullptr;
+        };
+        NetInfo *net = by_name(name);
+        const bool try_debussed = net == nullptr && !debus_zero(name).empty();
+        if (try_debussed)
+            net = by_name(debus_zero(name));
+        const bool try_lowercase = net == nullptr;
+        if (try_lowercase) {
+            boost::algorithm::to_lower(name);
+            net = by_name(name);
+        }
+        return net;
+    };
+
+    // The clocks of a -group, -from or -to: [get_clocks <names>] (a create_clock -name, or a net name: Vivado names
+    // a clock without -name after its source, and a generated clock after the net it drives),
+    // [get_clocks -of [get_nets|get_ports <names>]] (the clock a net carries), [get_clocks] (every clock), a bare
+    // list of clock names; -include_generated_clocks and -quiet. False, with what is not taken, for another form.
+    auto select_clocks = [&](const std::string &sel, XdcClockSet &clocks, std::string &unsupported) {
+        const bool is_command = sel.size() >= 2 && sel.front() == '[' && sel.back() == ']';
+        // brackets group here: -of [get_nets <name>] is one word
+        const std::vector<std::string> words =
+                is_command ? split_to_args(sel.substr(1, sel.size() - 2), true) : tcl_words(strip_quotes(sel));
+        int cursor = 0;
+        if (is_command) {
+            const bool is_get_clocks = !words.empty() && words.front() == "get_clocks";
+            if (!is_get_clocks) {
+                unsupported = "selector '" + sel + "' (only get_clocks)";
+                return false;
+            }
+            cursor = 1;
+        }
+        bool has_names = false;
+        for (; cursor < int(words.size()); cursor++) {
+            const std::string &w = words.at(cursor);
+            const bool is_quiet = w == "-quiet";
+            const bool is_generated = w == "-include_generated_clocks";
+            const bool is_of = (w == "-of" || w == "-of_objects") && cursor + 1 < int(words.size());
+            if (is_quiet)
+                continue;
+            if (is_generated) {
+                clocks.with_generated = true;
+                continue;
+            }
+            if (is_of) {
+                const std::string &obj = words.at(++cursor);
+                const bool obj_is_command = obj.size() >= 2 && obj.front() == '[' && obj.back() == ']';
+                const std::vector<std::string> obj_words =
+                        obj_is_command ? tcl_words(obj.substr(1, obj.size() - 2)) : std::vector<std::string>();
+                const bool names_nets =
+                        !obj_words.empty() && (obj_words.front() == "get_nets" || obj_words.front() == "get_ports");
+                if (!names_nets) {
+                    unsupported = "selector '" + sel + "' (-of takes get_nets or get_ports)";
+                    return false;
+                }
+                for (size_t k = 1; k < obj_words.size(); k++) {
+                    const std::string &ow = obj_words.at(k);
+                    const bool is_option = !ow.empty() && ow.front() == '-';
+                    const bool is_flat_option = ow == "-quiet" || ow == "-hier" || ow == "-hierarchical";
+                    const bool is_unsupported_option = is_option && !is_flat_option;
+                    if (is_unsupported_option) {
+                        unsupported = "selector '" + sel + "' (option " + ow + ")";
+                        return false;
+                    }
+                    if (is_option)
+                        continue;
+                    for (const std::string &name : tcl_words(strip_quotes(ow))) {
+                        NetInfo *net = find_net(name);
+                        const bool is_missing = net == nullptr;
+                        if (is_missing)
+                            log_warning("%s: no net or port named '%s' (on line %d)\n", sel.c_str(), name.c_str(),
+                                        lineno);
+                        else
+                            clocks.nets.push_back(net->name);
+                    }
+                }
+                has_names = true;
+                continue;
+            }
+            const bool is_other_option = !w.empty() && w.front() == '-';
+            if (is_other_option) {
+                unsupported = "selector '" + sel + "' (option " + w + ")";
+                return false;
+            }
+            for (const std::string &name : tcl_words(strip_quotes(w))) {
+                const bool is_glob = name.find_first_of("*?") != std::string::npos;
+                if (is_glob) {
+                    unsupported = "selector '" + sel + "' (a wildcard)";
+                    return false;
+                }
+                auto named = xdc_clock_names.find(name);
+                const bool is_clock_name = named != xdc_clock_names.end();
+                NetInfo *net = is_clock_name ? nullptr : find_net(name);
+                const bool is_net_name = net != nullptr;
+                if (is_clock_name)
+                    clocks.nets.insert(clocks.nets.end(), named->second.begin(), named->second.end());
+                else if (is_net_name)
+                    clocks.nets.push_back(net->name);
+                else
+                    log_warning("%s: no clock named '%s' (on line %d)\n", sel.c_str(), name.c_str(), lineno);
+            }
+            has_names = true;
+        }
+        // get_clocks with no name: every clock
+        const bool every_clock = is_command && !has_names;
+        if (every_clock)
+            clocks.complement = true;
+        return true;
+    };
+
     while (std::getline(in, line)) {
         ++lineno;
         // Trim comments, from # until end of the line
@@ -504,12 +621,20 @@ void XilinxImpl::parse_xdc(const std::string &filename)
         } else if (cmd == "create_clock") {
             double period = 0;
             bool got_period = false;
+            std::string clock_name;
             int cursor = 1;
             for (cursor = 1; cursor < int(arguments.size()); cursor++) {
                 std::string opt = arguments.at(cursor);
                 if (opt == "-add") {
                     log_warning("ignoring unsupported XDC option '%s' (on line %d)\n", opt.c_str(), lineno);
-                } else if (opt == "-name" || opt == "-waveform") {
+                } else if (opt == "-name") {
+                    // the name get_clocks finds the clock by; without it, Vivado names a clock after its source,
+                    // which get_clocks finds as a net name
+                    const bool has_value = cursor + 1 < int(arguments.size());
+                    if (!has_value)
+                        log_error("create_clock -name without a value (on line %d)\n", lineno);
+                    clock_name = strip_quotes(arguments.at(++cursor));
+                } else if (opt == "-waveform") {
                     log_warning("ignoring unsupported XDC option '%s' (on line %d)\n", opt.c_str(), lineno);
                     cursor++;
                 } else if (opt == "-period") {
@@ -568,6 +693,134 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 n->clkconstr->period = DelayPair(ctx->getDelayFromNS(period));
                 n->clkconstr->high = DelayPair(ctx->getDelayFromNS(period / 2));
                 n->clkconstr->low = DelayPair(ctx->getDelayFromNS(period / 2));
+            }
+            const bool is_named = !clock_name.empty();
+            if (is_named) {
+                auto &named_nets = xdc_clock_names[clock_name];
+                for (auto n : dest)
+                    named_nets.push_back(n->name);
+            }
+        } else if (cmd == "set_clock_groups" || cmd == "set_false_path") {
+            // set_clock_groups -asynchronous (or -physically_exclusive, -logically_exclusive) -group <clocks> ...:
+            // no path between two groups is timed, either way; one group alone, against every other clock.
+            // set_false_path -from <clocks> -to <clocks>: no path from the one to the other is timed; a side left out
+            // is every clock. Applied before placement (apply_clock_exceptions). A form this reader does not take is
+            // skipped whole, with a warning: its paths stay timed.
+            const bool is_groups = cmd == "set_clock_groups";
+            std::vector<XdcClockSet> groups;
+            XdcClockSet from, to;
+            bool has_from = false, has_to = false, has_kind = false, to_or_from_a_port = false;
+            std::string unsupported;
+            for (int c = 1; c < int(arguments.size()) && unsupported.empty(); c++) {
+                const std::string &a = arguments.at(c);
+                const bool has_value = c + 1 < int(arguments.size());
+                const bool takes_no_value = a == "-quiet" || a == "-reset_path";
+                const bool is_kind =
+                        a == "-asynchronous" || a == "-physically_exclusive" || a == "-logically_exclusive";
+                const bool is_group = is_groups && a == "-group" && has_value;
+                const bool is_side = !is_groups && (a == "-from" || a == "-to") && has_value;
+                const bool is_name = is_groups && a == "-name" && has_value;
+                const bool is_group_kind = is_groups && is_kind;
+                const bool is_taken = is_group || is_side;
+                if (takes_no_value)
+                    continue;
+                if (is_group_kind) {
+                    has_kind = true;
+                    continue;
+                }
+                if (is_name) {
+                    c++;
+                    continue;
+                }
+                if (!is_taken) {
+                    unsupported = "argument '" + a + "'";
+                    break;
+                }
+                const std::string &sel = arguments.at(++c);
+                // only clocks: the timing analysis has no path from or to a top-level port, and an exception on
+                // cells, pins or nets would need one per path
+                const bool is_command = sel.size() >= 2 && sel.front() == '[' && sel.back() == ']';
+                const std::vector<std::string> words = tcl_words(is_command ? sel.substr(1, sel.size() - 2) : "");
+                const std::string kind = words.empty() ? std::string() : words.front();
+                const bool names_ports = kind == "get_ports";
+                const bool side_is_a_port = is_side && names_ports;
+                if (side_is_a_port) {
+                    to_or_from_a_port = true;
+                    continue;
+                }
+                XdcClockSet clocks;
+                const bool is_selected = select_clocks(sel, clocks, unsupported);
+                if (!is_selected)
+                    break;
+                const bool is_from = a == "-from";
+                if (is_group) {
+                    groups.push_back(clocks);
+                } else if (is_from) {
+                    from = clocks;
+                    has_from = true;
+                } else {
+                    to = clocks;
+                    has_to = true;
+                }
+            }
+            const bool no_group = is_groups && groups.empty();
+            const bool no_kind = is_groups && !has_kind;
+            const bool no_side = !is_groups && !has_from && !has_to;
+            const bool lacks_a_kind = unsupported.empty() && no_kind;
+            if (lacks_a_kind)
+                unsupported = "a set_clock_groups without -asynchronous, -physically_exclusive or "
+                              "-logically_exclusive";
+            const bool lacks_a_group = unsupported.empty() && no_group;
+            if (lacks_a_group)
+                unsupported = "a set_clock_groups without -group";
+            const bool is_unsupported = !unsupported.empty();
+            if (is_unsupported) {
+                log_warning("ignoring %s with unsupported %s: these paths stay timed (on line %d)\n", cmd.c_str(),
+                            unsupported.c_str(), lineno);
+                goto nextline;
+            }
+            if (to_or_from_a_port) {
+                log_info("%s to or from a port: the timing analysis times no path that starts or ends at a "
+                         "top-level port, nothing to exclude (on line %d)\n",
+                         cmd.c_str(), lineno);
+                goto nextline;
+            }
+            if (no_side) {
+                log_warning("ignoring set_false_path without -from or -to (on line %d)\n", lineno);
+                goto nextline;
+            }
+            if (is_groups) {
+                const bool one_group = groups.size() == 1;
+                // [get_clocks] alone is every clock: no clock is left outside the group, and Vivado times every path
+                const bool one_group_of_every_clock = one_group && groups.front().complement;
+                if (one_group_of_every_clock) {
+                    log_warning("ignoring set_clock_groups with one group of every clock: no other clock to exclude, "
+                                "these paths stay timed (on line %d)\n",
+                                lineno);
+                    goto nextline;
+                }
+                if (one_group) {
+                    // one group: asynchronous to every other clock
+                    XdcClockSet others = groups.front();
+                    others.complement = true;
+                    groups.push_back(others);
+                }
+                for (size_t i = 0; i < groups.size(); i++)
+                    for (size_t j = 0; j < groups.size(); j++) {
+                        const bool two_groups = i != j;
+                        if (two_groups)
+                            xdc_false_clock_paths.push_back(
+                                    XdcFalseClockPath{groups.at(i), groups.at(j), true, lineno});
+                    }
+            } else {
+                // a side left out is every clock
+                const bool from_every_clock = !has_from;
+                if (from_every_clock)
+                    from.complement = true;
+                const bool to_every_clock = !has_to;
+                if (to_every_clock)
+                    to.complement = true;
+                xdc_false_clock_paths.push_back(XdcFalseClockPath{from, to, false, lineno});
             }
         } else if (cmd == "set_multicycle_path") {
             // set_multicycle_path [-setup|-hold] [-end] <N> -to <sel>: the -to cells carry N (NEXTPNR_MCP_SETUP)
@@ -752,6 +1005,251 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                  missing_targets);
     if (num_errors > 0) {
         log_error("Stopping the program after %u errors found in XDC file\n", num_errors);
+    }
+}
+
+// set_clock_groups and set_false_path between clocks, before placement (prePlace: after packing, and after
+// assignArchInfo() has given each cell its timing class): each capture clock net gets, in its
+// NEXTPNR_FALSE_PATH_FROM attribute, the launch clock nets whose paths to it are not timed (one per line); the timing
+// analysis reads it (common/kernel/timing.cc). A clock is a net on the clock port of a register, as the timing
+// analysis has it, and it carries the clock of its source: up through the buffers that pass a clock unchanged (the
+// ones pack_clocking.cc copies a constraint through) to a port, a PLL or MMCM output, a dividing BUFR or logic.
+void XilinxImpl::apply_clock_exceptions()
+{
+    const bool nothing_to_apply = xdc_false_clock_paths.empty();
+    if (nothing_to_apply)
+        return;
+
+    std::vector<IdString> clocks;
+    pool<IdString> known_clocks;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        for (auto &port : ci->ports) {
+            const bool is_connected = port.second.net != nullptr;
+            if (!is_connected)
+                continue;
+            int count = 0;
+            const TimingPortClass cls = ctx->getPortTimingClass(ci, port.first, count);
+            const bool is_register_port = cls == TMG_REGISTER_INPUT || cls == TMG_REGISTER_OUTPUT;
+            if (!is_register_port)
+                continue;
+            for (int i = 0; i < count; i++) {
+                const NetInfo *clk = ci->getPort(ctx->getPortClockingInfo(ci, port.first, i).clock_port);
+                const bool is_new_clock = clk != nullptr && known_clocks.insert(clk->name).second;
+                if (is_new_clock)
+                    clocks.push_back(clk->name);
+            }
+        }
+    }
+
+    auto unchanged_inputs = [&](const CellInfo *ci, IdString port) -> std::vector<IdString> {
+        const bool is_bufgctrl = ci->type == id_BUFGCTRL && port == id_O;
+        const bool is_buffer = ci->type.in(id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE) && port == id_O;
+        const bool is_bufr = ci->type == id_BUFR_BUFR && port == id_O;
+        const bool is_input_buffer = ci->type.in(id_IOB33M_INBUF_EN, id_IOB33S_INBUF_EN, id_IOB33_INBUF_EN,
+                                                 id_IOB18_INBUF_DCIEN, id_IOB18M_INBUF_DCIEN) &&
+                                     port == id_OUT;
+        if (is_bufgctrl)
+            return {id_I0, id_I1};
+        if (is_buffer)
+            return {id_I};
+        if (is_bufr) {
+            const bool divides = str_or_default(ci->params, ctx->id("BUFR_DIVIDE"), "BYPASS") != "BYPASS";
+            if (divides)
+                return {};
+            return {id_I};
+        }
+        if (is_input_buffer)
+            return {id_PAD};
+        return {};
+    };
+    // the sources of the clocks a net carries (a BUFGCTRL with both inputs carries both clocks)
+    dict<IdString, pool<IdString>> source_cache;
+    std::function<pool<IdString>(IdString, int)> sources = [&](IdString name, int depth) -> pool<IdString> {
+        auto cached = source_cache.find(name);
+        const bool is_cached = cached != source_cache.end();
+        if (is_cached)
+            return cached->second;
+        pool<IdString> found;
+        const NetInfo *net = ctx->nets.count(name) ? ctx->nets.at(name).get() : nullptr;
+        const CellInfo *driver = net != nullptr ? net->driver.cell : nullptr;
+        const bool can_go_up = driver != nullptr && depth < 32;
+        if (can_go_up) {
+            for (IdString input : unchanged_inputs(driver, net->driver.port)) {
+                const NetInfo *up = driver->getPort(input);
+                const bool is_connected = up != nullptr;
+                if (is_connected) {
+                    for (IdString src : sources(up->name, depth + 1))
+                        found.insert(src);
+                }
+            }
+        }
+        const bool is_source = found.empty();
+        if (is_source)
+            found.insert(name);
+        source_cache[name] = found;
+        return found;
+    };
+
+    // the sources of a set of clocks, with the clocks a PLL, an MMCM or a dividing BUFR makes from them if asked
+    auto set_sources = [&](const XdcClockSet &set, int line) {
+        pool<IdString> roots;
+        for (IdString name : set.nets) {
+            const bool still_there = ctx->nets.count(name) != 0;
+            if (!still_there) {
+                log_warning("XDC clock exceptions: net '%s' (on line %d) is gone after packing\n", name.c_str(ctx),
+                            line);
+                continue;
+            }
+            for (IdString src : sources(name, 0))
+                roots.insert(src);
+        }
+        bool grew = set.with_generated;
+        while (grew) {
+            grew = false;
+            for (auto &cell : ctx->cells) {
+                CellInfo *ci = cell.second.get();
+                const bool is_pll = ci->type.in(id_MMCME2_ADV_MMCME2_ADV, id_PLLE2_ADV_PLLE2_ADV);
+                const bool is_bufr = ci->type == id_BUFR_BUFR;
+                const bool makes_clocks = is_pll || is_bufr;
+                if (!makes_clocks)
+                    continue;
+                bool from_these = false;
+                for (IdString input : {id_CLKIN1, id_CLKIN2, id_I}) {
+                    const NetInfo *in_net = ci->getPort(input);
+                    const bool is_connected = in_net != nullptr;
+                    if (is_connected) {
+                        for (IdString src : sources(in_net->name, 0))
+                            from_these = from_these || roots.count(src);
+                    }
+                }
+                const bool not_from_these = !from_these;
+                if (not_from_these)
+                    continue;
+                for (auto &port : ci->ports) {
+                    const std::string port_name = port.first.str(ctx);
+                    const bool is_clock_output =
+                            port.second.type == PORT_OUT && port.second.net != nullptr &&
+                            (is_bufr || port_name.rfind("CLKOUT", 0) == 0 || port_name.rfind("CLKFBOUT", 0) == 0);
+                    if (is_clock_output) {
+                        for (IdString src : sources(port.second.net->name, 0)) {
+                            const bool is_new = roots.insert(src).second;
+                            grew = grew || is_new;
+                        }
+                    }
+                }
+            }
+        }
+        return roots;
+    };
+    auto members = [&](const XdcClockSet &set, const pool<IdString> &roots) {
+        std::vector<IdString> in_set;
+        for (IdString clk : clocks) {
+            bool shares_a_source = false;
+            for (IdString src : sources(clk, 0))
+                shares_a_source = shares_a_source || roots.count(src);
+            const bool is_member = shares_a_source != set.complement;
+            if (is_member)
+                in_set.push_back(clk);
+        }
+        return in_set;
+    };
+
+    // Vivado times each pair of clocks on its own; a net here is timed or not as a whole. A net that carries two clocks
+    // (a BUFGMUX) is left out against another only if each pair of their clocks is excluded: the pairs of sources the
+    // exceptions exclude.
+    pool<IdString> all_sources;
+    for (IdString clk : clocks)
+        for (IdString src : sources(clk, 0))
+            all_sources.insert(src);
+    std::vector<std::pair<pool<IdString>, pool<IdString>>> roots_of;
+    pool<std::pair<IdString, IdString>> excluded_sources;
+    for (const auto &fp : xdc_false_clock_paths) {
+        roots_of.push_back(std::make_pair(set_sources(fp.from, fp.line), set_sources(fp.to, fp.line)));
+        const auto &roots = roots_of.back();
+        for (IdString launch : all_sources)
+            for (IdString capture : all_sources) {
+                const bool from_takes_it = (roots.first.count(launch) != 0) != fp.from.complement;
+                const bool to_takes_it = (roots.second.count(capture) != 0) != fp.to.complement;
+                const bool is_one_clock = launch == capture;
+                const bool excludes = from_takes_it && to_takes_it && !(fp.between_groups && is_one_clock);
+                if (excludes)
+                    excluded_sources.insert(std::make_pair(launch, capture));
+            }
+    }
+    auto each_pair_of_clocks_excluded = [&](IdString launch, IdString capture) {
+        for (IdString a : sources(launch, 0))
+            for (IdString b : sources(capture, 0)) {
+                const bool is_timed = excluded_sources.count(std::make_pair(a, b)) == 0;
+                if (is_timed)
+                    return false;
+            }
+        return true;
+    };
+
+    dict<IdString, std::vector<IdString>> launches_of;
+    std::vector<std::pair<std::pair<IdString, IdString>, std::vector<int>>> excluded;
+    dict<std::pair<IdString, IdString>, int> excluded_index;
+    pool<std::pair<IdString, IdString>> stays_timed;
+    for (size_t k = 0; k < xdc_false_clock_paths.size(); k++) {
+        const auto &fp = xdc_false_clock_paths.at(k);
+        const std::vector<IdString> launches = members(fp.from, roots_of.at(k).first);
+        const std::vector<IdString> captures = members(fp.to, roots_of.at(k).second);
+        const bool matches_nothing = launches.empty() || captures.empty();
+        if (matches_nothing)
+            log_warning("XDC clock exceptions: the exception on line %d matches no %s clock of the design\n", fp.line,
+                        launches.empty() ? "launch" : "capture");
+        for (IdString launch : launches)
+            for (IdString capture : captures) {
+                const bool is_one_clock = launch == capture;
+                const bool skip = fp.between_groups && is_one_clock;
+                if (skip)
+                    continue;
+                auto key = std::make_pair(launch, capture);
+                const bool partly_timed = !each_pair_of_clocks_excluded(launch, capture);
+                if (partly_timed) {
+                    const bool first_time = stays_timed.insert(key).second;
+                    if (first_time)
+                        log_info("XDC clock exceptions: %s -> %s stays timed: one of the clocks they carry is timed "
+                                 "against the other (on line %d)\n",
+                                 launch.c_str(ctx), capture.c_str(ctx), fp.line);
+                    continue;
+                }
+                auto seen = excluded_index.find(key);
+                const bool is_new_pair = seen == excluded_index.end();
+                if (is_new_pair) {
+                    excluded_index[key] = int(excluded.size());
+                    excluded.push_back(std::make_pair(key, std::vector<int>{fp.line}));
+                    launches_of[capture].push_back(launch);
+                } else {
+                    auto &lines = excluded.at(seen->second).second;
+                    const bool new_line = std::find(lines.begin(), lines.end(), fp.line) == lines.end();
+                    if (new_line)
+                        lines.push_back(fp.line);
+                }
+            }
+    }
+    const bool nothing_excluded = excluded.empty();
+    if (nothing_excluded)
+        return;
+    const IdString attr = ctx->id("NEXTPNR_FALSE_PATH_FROM");
+    for (IdString capture : clocks) {
+        auto found = launches_of.find(capture);
+        const bool has_launches = found != launches_of.end();
+        if (!has_launches)
+            continue;
+        std::string list;
+        for (IdString launch : found->second)
+            list += (list.empty() ? "" : "\n") + launch.str(ctx);
+        ctx->nets.at(capture)->attrs[attr] = list;
+    }
+    log_info("XDC clock exceptions: %d pair(s) of clocks are not timed:\n", int(excluded.size()));
+    for (auto &pair : excluded) {
+        std::string lines;
+        for (int l : pair.second)
+            lines += (lines.empty() ? "" : ", ") + std::to_string(l);
+        log_info("    %s -> %s (on line %s)\n", pair.first.first.c_str(ctx), pair.first.second.c_str(ctx),
+                 lines.c_str());
     }
 }
 

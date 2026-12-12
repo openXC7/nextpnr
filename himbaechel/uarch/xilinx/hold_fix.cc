@@ -455,7 +455,9 @@ void XilinxImpl::fixup_hold()
         return chain;
     };
 
-    int total_buffers = 0, total_detours = 0;
+    // total_buffers numbers the buffers' names and counts the splices, undone ones too; total_placed counts the
+    // buffers that stayed
+    int total_buffers = 0, total_detours = 0, total_placed = 0;
     for (int pass = 0; pass < max_passes; pass++) {
         const auto &violations = ctx->timing_result.min_delay_violations;
         if (violations.empty()) {
@@ -681,21 +683,14 @@ void XilinxImpl::fixup_hold()
             ctx->assignArchInfo();
             assign_cell_tags();
 
-            // Place each buffer near its sink; on the rare failure, undo the
-            // splice so the netlist stays consistent.
-            for (auto &p : pending) {
-                BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin);
-                if (bel != BelId()) {
-                    placed++;
-                    continue;
-                }
-                failed++;
-                // reconnect the sink, and the ports moved with it, to the original input net; drop the buffer
-                NetInfo *orig = p.buf->getPort(id_A1);
-                NetInfo *buf_out = p.buf->getPort(id_O6);
-                p.buf->disconnectPort(id_A1);
-                p.buf->disconnectPort(id_O6);
-                for (const PortRef &pr : p.moved) {
+            // Undo one splice: reconnect the sink, and the ports moved with it,
+            // to the original input net, and drop the buffer.
+            auto undo_splice = [&](Pending &q) {
+                NetInfo *orig = q.buf->getPort(id_A1);
+                NetInfo *buf_out = q.buf->getPort(id_O6);
+                q.buf->disconnectPort(id_A1);
+                q.buf->disconnectPort(id_O6);
+                for (const PortRef &pr : q.moved) {
                     const bool port_is_on_the_buffer = pr.cell->getPort(pr.port) == buf_out;
                     const bool port_is_not_on_the_buffer = !port_is_on_the_buffer;
                     if (port_is_not_on_the_buffer)
@@ -705,8 +700,8 @@ void XilinxImpl::fixup_hold()
                     if (the_original_net_exists)
                         pr.cell->connectPort(pr.port, orig);
                 }
-                companions -= int(p.moved.size()) - 1;
-                ctx->cells.erase(p.buf->name);
+                companions -= int(q.moved.size()) - 1;
+                ctx->cells.erase(q.buf->name);
                 if (buf_out)
                     erase_net(buf_out);
                 // The net is as it was, so it is not one of the touched: a
@@ -714,6 +709,73 @@ void XilinxImpl::fixup_hold()
                 const bool the_sink_was_reconnected_to_a_net = (orig != nullptr);
                 if (the_sink_was_reconnected_to_a_net)
                     unbuffered_nets.insert(orig->name);
+            };
+
+            // The sink's own slice must still be legal with its port on the
+            // buffer's net.  A flop that took D straight from a LUT in its own
+            // position now needs the position's X bypass, which the
+            // position's 5FF, an F7/F8 select, a carry input or a LUT RAM
+            // address may already hold: router2 then cannot reach the flop
+            // ("Failed to route arc ... to ...DFFMUX_OUT").  The tags were
+            // refreshed above, so ask the tile checker, and leave such an arc
+            // unbuffered.
+            // Check every sink first, then undo: an undo erases the buffer's
+            // net, which the tags of other cells in the tile still point to
+            // until the tags are rebuilt.
+            // The ports moved with the sink are checked too: a companion can
+            // sit in another position, whose state changes with its port.
+            int sink_blocked = 0;
+            std::vector<bool> sink_slice_is_illegal(pending.size(), false);
+            for (size_t k = 0; k < pending.size(); k++) {
+                for (const PortRef &pr : pending[k].moved) {
+                    CellInfo *ci = pr.cell;
+                    const bool port_is_in_a_logic_tile = ci != nullptr && ci->bel != BelId() && is_logic_tile(ci->bel);
+                    if (!port_is_in_a_logic_tile)
+                        continue;
+                    update_logic_bel(ci->bel, ci);
+                }
+                for (const PortRef &pr : pending[k].moved) {
+                    CellInfo *ci = pr.cell;
+                    const bool port_is_in_a_logic_tile = ci != nullptr && ci->bel != BelId() && is_logic_tile(ci->bel);
+                    if (port_is_in_a_logic_tile && !isBelLocationValid(ci->bel))
+                        sink_slice_is_illegal[k] = true;
+                }
+            }
+            std::vector<Pending> kept;
+            for (size_t k = 0; k < pending.size(); k++) {
+                if (!sink_slice_is_illegal[k]) {
+                    kept.push_back(pending[k]);
+                    continue;
+                }
+                if (getenv("HOLDFIX_VERBOSE") != nullptr)
+                    log_info("Hold-fix: %s left: its slice has no bypass free for a buffer's net\n",
+                             pending[k].sink_cell.c_str(ctx));
+                undo_splice(pending[k]);
+                sink_blocked++;
+            }
+            pending.swap(kept);
+            if (sink_blocked != 0) {
+                ctx->assignArchInfo();
+                assign_cell_tags();
+                for (auto &c : ctx->cells) {
+                    CellInfo *ci = c.second.get();
+                    if (ci->bel != BelId() && is_logic_tile(ci->bel))
+                        update_logic_bel(ci->bel, ci);
+                }
+                log_warning("Hold-fix pass %d: %d arc(s) left unbuffered, their sink's slice has no bypass free.\n",
+                            pass, sink_blocked);
+            }
+
+            // Place each buffer near its sink; on the rare failure, undo the
+            // splice so the netlist stays consistent.
+            for (auto &p : pending) {
+                BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin);
+                if (bel != BelId()) {
+                    placed++;
+                    continue;
+                }
+                failed++;
+                undo_splice(p);
             }
             for (IdString nn : unbuffered_nets) {
                 bool still_buffered = false;
@@ -837,15 +899,16 @@ void XilinxImpl::fixup_hold()
                      companions);
         log_info("Hold-fix pass %d: %d detour(s), %d feedthrough buffer(s); %zu hold violation(s) remain.\n", pass,
                  detoured, placed, ctx->timing_result.min_delay_violations.size());
+        total_placed += placed;
         bool pass_changed_nothing = detoured == 0 && placed == 0;
         if (pass_changed_nothing)
             break;
     }
 
-    bool anything_was_fixed = total_detours > 0 || total_buffers > 0;
+    bool anything_was_fixed = total_detours > 0 || total_placed > 0;
     if (anything_was_fixed) {
         log_info("Hold-fix: %d detour(s) + %d feedthrough buffer(s) total; %zu hold violation(s) remain.\n",
-                 total_detours, total_buffers, ctx->timing_result.min_delay_violations.size());
+                 total_detours, total_placed, ctx->timing_result.min_delay_violations.size());
 
         // The timing analysis in Arch::route ran BEFORE this pass and flagged the
         // hold violations we have now fixed as a nonfatal error -- a sticky flag

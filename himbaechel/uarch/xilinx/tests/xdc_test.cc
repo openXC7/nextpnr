@@ -26,7 +26,10 @@
 #include "gtest/gtest.h"
 #include "log.h"
 #include "nextpnr.h"
+#include "timing.h"
 #include "uarch/xilinx/xilinx.h"
+#define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
+#include "himbaechel_constids.h"
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -294,4 +297,336 @@ TEST_F(XilinxXdcTest, dci_cascade_in_lowercase_or_in_a_dict_is_an_error)
                                 "and VRP pins (on line 1)\n")
                 << constraint;
     }
+}
+
+// ---------------------------------------------------------------------------
+// set_clock_groups and set_false_path between clocks: what the reader keeps for apply_clock_exceptions()
+
+class XilinxClockExceptionXdcTest : public XilinxXdcTest
+{
+  protected:
+    const std::vector<XilinxImpl::XdcFalseClockPath> &paths()
+    {
+        return static_cast<XilinxImpl *>(ctx->uarch.get())->xdc_false_clock_paths;
+    }
+    std::vector<IdString> nets(std::initializer_list<const char *> names)
+    {
+        std::vector<IdString> ids;
+        for (const char *n : names)
+            ids.push_back(ctx->id(n));
+        return ids;
+    }
+    void add_clk2() { clk2 = ctx->createNet(ctx->id("clk2")); }
+    NetInfo *clk2 = nullptr;
+};
+
+TEST_F(XilinxClockExceptionXdcTest, two_groups_exclude_each_other_both_ways)
+{
+    add_clk2();
+    parse("set_clock_groups -asynchronous -group [get_clocks -of [get_nets clk]] -group [get_clocks -of "
+          "[get_nets clk2]]\n");
+    ASSERT_EQ(paths().size(), size_t(2));
+    EXPECT_EQ(paths().at(0).from.nets, nets({"clk"}));
+    EXPECT_EQ(paths().at(0).to.nets, nets({"clk2"}));
+    EXPECT_EQ(paths().at(1).from.nets, nets({"clk2"}));
+    EXPECT_EQ(paths().at(1).to.nets, nets({"clk"}));
+    for (const auto &p : paths()) {
+        EXPECT_TRUE(p.between_groups);
+        EXPECT_FALSE(p.from.complement);
+        EXPECT_FALSE(p.to.complement);
+        EXPECT_EQ(p.line, 1);
+    }
+}
+
+// Vivado: with one group, the clocks of the group are asynchronous to every other clock
+TEST_F(XilinxClockExceptionXdcTest, one_group_is_asynchronous_to_every_other_clock)
+{
+    parse("set_clock_groups -group [get_clocks clk] -asynchronous\n");
+    ASSERT_EQ(paths().size(), size_t(2));
+    EXPECT_EQ(paths().at(0).from.nets, nets({"clk"}));
+    EXPECT_FALSE(paths().at(0).from.complement);
+    EXPECT_TRUE(paths().at(0).to.complement);
+    EXPECT_TRUE(paths().at(1).from.complement);
+    EXPECT_FALSE(paths().at(1).to.complement);
+}
+
+// The exclusive kinds are not timed either; -name is a label
+TEST_F(XilinxClockExceptionXdcTest, exclusive_groups_are_taken_as_asynchronous_ones)
+{
+    add_clk2();
+    parse("set_clock_groups -name excl -physically_exclusive -group clk -group clk2\n"
+          "set_clock_groups -logically_exclusive -group {clk} -group {clk2}\n");
+    EXPECT_EQ(paths().size(), size_t(4));
+}
+
+// get_clocks finds a clock by its create_clock -name, and by the name of a net (a clock without -name is named
+// after its source, a generated clock after the net it drives)
+TEST_F(XilinxClockExceptionXdcTest, get_clocks_finds_a_clock_by_name)
+{
+    add_clk2();
+    parse("create_clock -period 10.000 -name sys [get_nets clk]\n"
+          "set_false_path -from [get_clocks sys] -to [get_clocks clk2]\n");
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    ASSERT_EQ(paths().size(), size_t(1));
+    EXPECT_EQ(paths().at(0).from.nets, nets({"clk"}));
+    EXPECT_EQ(paths().at(0).to.nets, nets({"clk2"}));
+    EXPECT_FALSE(paths().at(0).between_groups);
+    EXPECT_EQ(paths().at(0).line, 2);
+}
+
+TEST_F(XilinxClockExceptionXdcTest, a_side_set_false_path_leaves_out_is_every_clock)
+{
+    parse("set_false_path -to [get_clocks -of_objects [get_ports clk]]\n"
+          "set_false_path -quiet -from [get_clocks]\n");
+    ASSERT_EQ(paths().size(), size_t(2));
+    EXPECT_TRUE(paths().at(0).from.complement);
+    EXPECT_EQ(paths().at(0).to.nets, nets({"clk"}));
+    EXPECT_TRUE(paths().at(1).from.complement); // [get_clocks]: every clock
+    EXPECT_TRUE(paths().at(1).to.complement);
+}
+
+TEST_F(XilinxClockExceptionXdcTest, include_generated_clocks_is_kept)
+{
+    add_clk2();
+    parse("set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks clk] -group [get_clocks clk2]\n");
+    ASSERT_EQ(paths().size(), size_t(2));
+    EXPECT_TRUE(paths().at(0).from.with_generated);
+    EXPECT_FALSE(paths().at(0).to.with_generated);
+}
+
+// A form the reader does not take is skipped whole with a warning naming the line: its paths stay timed. Never an
+// error: a design that builds today keeps building.
+TEST_F(XilinxClockExceptionXdcTest, forms_it_does_not_take_are_warnings_and_stay_timed)
+{
+    add_clk2();
+    const std::vector<std::pair<std::string, std::string>> cases = {
+            {"set_false_path -to [get_cells -hierarchical -filter {mr_ff == TRUE}]\n", "get_cells"},
+            {"set_false_path -to [get_pins -filter {REF_PIN_NAME == PRE} -of_objects [get_cells x]]\n", "get_pins"},
+            {"set_false_path -from [get_clocks clk] -through [get_nets n] -to [get_clocks clk2]\n", "-through"},
+            {"set_false_path -setup -from [get_clocks clk] -to [get_clocks clk2]\n", "-setup"},
+            {"set_false_path -hold -from [get_clocks clk] -to [get_clocks clk2]\n", "-hold"},
+            {"set_clock_groups -group [get_clocks clk] -group [get_clocks clk2]\n", "-asynchronous"},
+            {"set_clock_groups -asynchronous\n", "without -group"},
+            {"set_clock_groups -asynchronous -group [get_clocks -of [get_pins pll/CLKOUT0]] -group clk2\n",
+             "get_pins"},
+            {"set_clock_groups -asynchronous -group [get_clocks clk*] -group clk2\n", "wildcard"},
+            {"set_false_path\n", "without -from or -to"},
+    };
+    for (const auto &c : cases) {
+        std::ostringstream warnings;
+        log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+        EXPECT_NO_THROW(parse(c.first)) << c.first;
+        log_streams.pop_back();
+        EXPECT_NE(warnings.str().find("(on line 1)"), std::string::npos) << c.first << warnings.str();
+        EXPECT_NE(warnings.str().find(c.second), std::string::npos) << c.first << warnings.str();
+        EXPECT_EQ(paths().size(), size_t(0)) << c.first;
+    }
+}
+
+// The timing analysis times no path that starts or ends at a top-level port: nothing to exclude, and no warning
+TEST_F(XilinxClockExceptionXdcTest, a_false_path_to_a_port_excludes_nothing)
+{
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    parse("set_false_path -to [get_ports clk]\nset_false_path -from [get_ports clk] -to [get_clocks clk]\n");
+    log_streams.pop_back();
+    EXPECT_EQ(warnings.str(), "");
+    EXPECT_EQ(paths().size(), size_t(0));
+}
+
+// Names the design does not have are looked up without being interned: a new IdString renumbers every later one,
+// and the placement and routing of the design move with them
+TEST_F(XilinxClockExceptionXdcTest, names_the_design_lacks_make_no_idstring)
+{
+    const size_t before = ctx->idstring_str_to_idx->size();
+    parse("set_clock_groups -asynchronous -group [get_clocks -of [get_nets no_such_net_0454]] -group [get_clocks "
+          "no_such_clock_0454]\n"
+          "set_false_path -to [get_cells -hierarchical no_such_cell_0454]\n");
+    EXPECT_EQ(ctx->idstring_str_to_idx->size(), before);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("no_such_net_0454"), size_t(0));
+}
+
+// ---------------------------------------------------------------------------
+// The exceptions in the timing analysis: packed flip-flops in one slice, a path each way between clk and clk2
+
+class XilinxClockExceptionTimingTest : public XilinxClockExceptionXdcTest
+{
+  protected:
+    CellInfo *ff(const char *name, const char *bel, NetInfo *clock, NetInfo *d)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_SLICE_FFX);
+        for (auto p : {id_D, id_CK, id_CE, id_SR})
+            ci->addInput(p);
+        ci->addOutput(id_Q);
+        ci->attrs[id_X_ORIG_TYPE] = Property("FDRE");
+        ci->connectPort(id_CK, clock);
+        if (d != nullptr)
+            ci->connectPort(id_D, d);
+        ci->connectPort(id_Q, ctx->createNet(ctx->idf("%s_q", name)));
+        placement.push_back(std::make_pair(ci, std::string(bel)));
+        return ci;
+    }
+    // a (clk) -> b (clk2) -> c (clk) -> d (clk)
+    void build()
+    {
+        add_clk2();
+        a = ff("a", "SLICE_X0Y0.AFF", clk, nullptr);
+        b = ff("b", "SLICE_X0Y0.BFF", clk2, a->getPort(id_Q));
+        c = ff("c", "SLICE_X0Y0.CFF", clk, b->getPort(id_Q));
+        d = ff("d", "SLICE_X0Y0.DFF", clk, c->getPort(id_Q));
+    }
+    // as the flow does after packing, then the analysis the placer and the routers read
+    void apply_and_time()
+    {
+        XilinxImpl *xil = static_cast<XilinxImpl *>(ctx->uarch.get());
+        ctx->assignArchInfo();
+        xil->assign_cell_tags();
+        xil->cell_tags_set = true;
+        for (auto &p : placement) {
+            BelId found;
+            for (BelId bel : ctx->getBels())
+                if (xil->is_logic_tile(bel) && ctx->getBelName(bel)[1] == ctx->id(p.second))
+                    found = bel;
+            ASSERT_NE(found, BelId()) << p.second;
+            ctx->bindBel(found, p.first, STRENGTH_WEAK);
+        }
+        xil->apply_clock_exceptions();
+        ctx->settings[ctx->id("target_freq")] = std::to_string(100e6); // as the command line sets it
+        tmg = std::unique_ptr<TimingAnalyser>(new TimingAnalyser(ctx));
+        tmg->setup();
+    }
+    float crit(CellInfo *ci) { return tmg->get_criticality(CellPortKey(ci->name, id_D)); }
+    std::vector<std::pair<CellInfo *, std::string>> placement;
+    std::unique_ptr<TimingAnalyser> tmg;
+    CellInfo *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr;
+};
+
+// Without an exception each crossing is the worst path of its pair of clocks, as critical as any
+TEST_F(XilinxClockExceptionTimingTest, without_an_exception_a_crossing_is_timed)
+{
+    build();
+    apply_and_time();
+    EXPECT_FLOAT_EQ(crit(b), 1.0f);
+    EXPECT_FLOAT_EQ(crit(c), 1.0f);
+    EXPECT_FLOAT_EQ(crit(d), 1.0f);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
+}
+
+TEST_F(XilinxClockExceptionTimingTest, asynchronous_groups_take_both_crossings_out_of_the_timing)
+{
+    build();
+    parse("set_clock_groups -asynchronous -group [get_clocks -of [get_nets clk]] -group [get_clocks -of "
+          "[get_nets clk2]]\n");
+    apply_and_time();
+    EXPECT_FLOAT_EQ(crit(b), 0.0f);
+    EXPECT_FLOAT_EQ(crit(c), 0.0f);
+    EXPECT_FLOAT_EQ(crit(d), 1.0f); // clk to clk stays timed
+    EXPECT_EQ(clk2->attrs.at(ctx->id("NEXTPNR_FALSE_PATH_FROM")).as_string(), "clk");
+    EXPECT_EQ(clk->attrs.at(ctx->id("NEXTPNR_FALSE_PATH_FROM")).as_string(), "clk2");
+}
+
+TEST_F(XilinxClockExceptionTimingTest, set_false_path_between_clocks_is_one_way)
+{
+    build();
+    parse("set_false_path -from [get_clocks clk] -to [get_clocks clk2]\n");
+    apply_and_time();
+    EXPECT_FLOAT_EQ(crit(b), 0.0f); // clk -> clk2
+    EXPECT_FLOAT_EQ(crit(c), 1.0f); // clk2 -> clk
+    EXPECT_FLOAT_EQ(crit(d), 1.0f);
+}
+
+// One group alone: its clocks against every other, never against themselves
+TEST_F(XilinxClockExceptionTimingTest, one_group_keeps_its_own_paths)
+{
+    build();
+    parse("set_clock_groups -asynchronous -group [get_clocks clk]\n");
+    apply_and_time();
+    EXPECT_FLOAT_EQ(crit(b), 0.0f);
+    EXPECT_FLOAT_EQ(crit(c), 0.0f);
+    EXPECT_FLOAT_EQ(crit(d), 1.0f);
+}
+
+// Vivado: one group of every clock leaves no other clock, and every path stays timed. Taking the clocks outside the
+// group as every clock again excluded every crossing.
+TEST_F(XilinxClockExceptionTimingTest, one_group_of_every_clock_excludes_nothing)
+{
+    build();
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    parse("set_clock_groups -asynchronous -group [get_clocks]\n"
+          "set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks]\n");
+    log_streams.pop_back();
+    EXPECT_EQ(paths().size(), size_t(0));
+    EXPECT_NE(warnings.str().find("one group of every clock"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(on line 1)"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(on line 2)"), std::string::npos) << warnings.str();
+    apply_and_time();
+    EXPECT_FLOAT_EQ(crit(b), 1.0f);
+    EXPECT_FLOAT_EQ(crit(c), 1.0f);
+    EXPECT_FLOAT_EQ(crit(d), 1.0f);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
+}
+
+// One group whose selector finds no clock (a misspelled name, a net the design lacks) is an empty group: no clock in
+// it, nothing excluded, and a warning naming the line, as Vivado
+TEST_F(XilinxClockExceptionTimingTest, one_group_that_finds_no_clock_excludes_nothing)
+{
+    build();
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    parse("set_clock_groups -asynchronous -group [get_clocks clk_misspelled]\n"
+          "set_clock_groups -asynchronous -group [get_clocks -of [get_nets no_such_net]]\n");
+    apply_and_time();
+    log_streams.pop_back();
+    EXPECT_NE(warnings.str().find("no clock named 'clk_misspelled' (on line 1)"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("matches no launch clock"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(on line 2)"), std::string::npos) << warnings.str();
+    EXPECT_FLOAT_EQ(crit(b), 1.0f);
+    EXPECT_FLOAT_EQ(crit(c), 1.0f);
+    EXPECT_FLOAT_EQ(crit(d), 1.0f);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
+}
+
+// A BUFGMUX output carries both its clocks, and Vivado times each pair of clocks on its own: with clk and clk2 in two
+// groups, the paths between clk and the mux's clock stay timed (clk to clk), while clk to clk2 is left out
+TEST_F(XilinxClockExceptionTimingTest, a_net_with_two_clocks_stays_timed_against_one_of_them)
+{
+    build();
+    NetInfo *mclk = ctx->createNet(ctx->id("mclk"));
+    CellInfo *mux = ctx->createCell(ctx->id("mux"), id_BUFGCTRL);
+    for (auto p : {id_I0, id_I1})
+        mux->addInput(p);
+    mux->addOutput(id_O);
+    mux->connectPort(id_I0, clk);
+    mux->connectPort(id_I1, clk2);
+    mux->connectPort(id_O, mclk);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_a_free_bufgctrl = ctx->getBelType(bel) == id_BUFGCTRL && mux->bel == BelId();
+        if (is_a_free_bufgctrl)
+            ctx->bindBel(bel, mux, STRENGTH_WEAK);
+    }
+    ASSERT_NE(mux->bel, BelId());
+    CellInfo *e = ff("e", "SLICE_X1Y0.AFF", mclk, a->getPort(id_Q)); // clk -> mclk
+    CellInfo *f = ff("f", "SLICE_X1Y0.BFF", clk, e->getPort(id_Q));  // mclk -> clk
+    parse("set_clock_groups -asynchronous -group [get_clocks clk] -group [get_clocks clk2]\n");
+    apply_and_time();
+    EXPECT_EQ(mclk->attrs.count(ctx->id("NEXTPNR_FALSE_PATH_FROM")), size_t(0));
+    EXPECT_EQ(clk->attrs.at(ctx->id("NEXTPNR_FALSE_PATH_FROM")).as_string(), "clk2");
+    EXPECT_EQ(clk2->attrs.at(ctx->id("NEXTPNR_FALSE_PATH_FROM")).as_string(), "clk");
+    EXPECT_FLOAT_EQ(crit(b), 0.0f); // clk -> clk2
+    EXPECT_FLOAT_EQ(crit(c), 0.0f); // clk2 -> clk
+    EXPECT_FLOAT_EQ(crit(e), 1.0f); // clk -> mclk
+    EXPECT_FLOAT_EQ(crit(f), 1.0f); // mclk -> clk
+}
+
+// An exception whose clocks clock no register excludes nothing, and leaves no attribute
+TEST_F(XilinxClockExceptionTimingTest, an_exception_on_no_register_clock_excludes_nothing)
+{
+    build();
+    ctx->createNet(ctx->id("unused_clk"));
+    parse("set_clock_groups -asynchronous -group [get_clocks -of [get_nets unused_clk]] -group [get_clocks clk]\n");
+    apply_and_time();
+    EXPECT_FLOAT_EQ(crit(b), 1.0f);
+    EXPECT_FLOAT_EQ(crit(c), 1.0f);
+    EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
 }

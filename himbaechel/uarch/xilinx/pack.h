@@ -233,10 +233,14 @@ struct XC7Packer : public XilinxPacker
     void pack_plls();
     void pack_gbs();
     void preplace_clocking();
+    // Bind the BUFIOs, BUFRs and BUFMRs a LOC or BEL places, before
+    // constrain_bufios() picks sites for the others.
+    void bind_constrained_regional_buffers();
     // Bind every pad-fed BUFIO/BUFR to the one site its pad can reach, and
     // keep each such buffer's sinks inside the clock region it drives; run
     // from pack_gbs(), after pack_io() has placed the pads.
     void constrain_bufios();
+    void constrain_bufmr_sinks();
     void constrain_regional_clock_sinks(CellInfo *buf);
     // Move a BUFH clocking a GT channel, and its PLL/MMCM, to the GT's clock
     // region; run after pack_gt(), which places the GT channels.

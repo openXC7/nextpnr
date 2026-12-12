@@ -23,13 +23,27 @@ function build_nextpnr {
     cmake .. -DARCH=himbaechel -DHIMBAECHEL_UARCH="gowin;xilinx;example;gatemate" -DHIMBAECHEL_EXAMPLE_DEVICES=example \
         -D HIMBAECHEL_XILINX_DEVICES="xc7a50t" -D HIMBAECHEL_PRJXRAY_DB=${XRAY_DB_PATH} \
         -D HIMBAECHEL_GOWIN_DEVICES="GW1N-9C;GW5A-25A" \
-        -D HIMBAECHEL_PEPPERCORN_PATH=${PEPPERCORN_PATH}
-    make nextpnr-himbaechel -j`nproc`
+        -D HIMBAECHEL_PEPPERCORN_PATH=${PEPPERCORN_PATH} -DBUILD_TESTS=on
+    make nextpnr-himbaechel nextpnr-himbaechel-test -j`nproc`
     popd
 }
 
+# The unit tests this job leaves out: the ones on a die it builds no chipdb
+# for (it builds the xc7a50t's).  A suite named after another die or family
+# is left out whole; the rest are on an xc7k160t, an xc7k325t or an xc7a100t.
+TESTS_WITHOUT_A_CHIPDB=(
+    '*K325t*' '*Vx485t*' '*Kintex7*' '*Virtex7*'
+    'XilinxFasmDciTest.*' 'XilinxFasmHpSlewTest.*' 'XilinxFasmHpTest.*' 'XilinxFasmTristateTest.*'
+    'XilinxFasmVrefTest.an_hp_bank_gets_the_vref_of_its_standard'
+    'XilinxFasmVrefTest.hstl_and_hsul_inputs_get_their_vref'
+    'XilinxIoStandardTest.a_standard_a_high_performance_bank_cannot_write_is_an_error'
+    'XilinxPartResourcesTest.pad_available_is_the_user_io'
+    'XilinxPartResourcesTest.report_counts_a_placed_cell_on_its_bel'
+)
+
 function run_tests {
     export PATH=${GITHUB_WORKSPACE}/.yosys/bin:${PATH}
+    (cd build && ./nextpnr-himbaechel-test --gtest_filter=-$(IFS=:; echo "${TESTS_WITHOUT_A_CHIPDB[*]}"))
     pushd himbaechel/uarch/xilinx/examples/arty-a35
     yosys -p "synth_xilinx -flatten -abc9 -nobram -arch xc7 -top top; write_json blinky.json" blinky.v
     ${GITHUB_WORKSPACE}/build/nextpnr-himbaechel --device xc7a35tcsg324-1 -o xdc=arty.xdc --json blinky.json -o fasm=blinky.fasm --router router2

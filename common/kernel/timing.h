@@ -117,6 +117,8 @@ struct TimingAnalyser
     void topo_sort();
     void setup_port_domains();
     void identify_related_domains();
+    void find_false_clock_pairs();
+    bool is_false_pair(domain_id_t launch, domain_id_t capture) const;
 
     void reset_times();
 
@@ -245,6 +247,9 @@ struct TimingAnalyser
     std::vector<PerDomain> domains;
     std::vector<PerDomainPair> domain_pairs;
     dict<std::pair<IdString, IdString>, delay_t> clock_delays;
+    // (launch clock net, capture clock net): set_clock_groups and set_false_path between clocks, as the xilinx XDC
+    // reader leaves them on the capture clock nets (find_false_clock_pairs)
+    pool<std::pair<IdString, IdString>> false_clock_pairs;
 
     std::vector<CellPortKey> topological_order;
 

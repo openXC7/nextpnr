@@ -726,6 +726,15 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;
+        // Never route THROUGH a BUFR site (its I -> O site pip).  A placed BUFR's nets end
+        // at I and start at O, so they never need it, and the FASM writer configures a
+        // BUFR from its cell only: an unbound site crossed as routing gets no IN_USE and
+        // passes nothing on hardware. The BUFR-datapath guard above holds only while the
+        // design has no BUFR; with one anywhere, a pad -> BUFG clock was routed through an
+        // unused BUFR next to its pad (examples/cmoda7-bufr-bufg).
+        const bool crosses_bufr_site = extra_data.bel_name == ID_BUFR;
+        if (crosses_bufr_site)
+            return true;
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {
@@ -1322,6 +1331,9 @@ void XilinxImpl::close_routed_tiles()
 
 void XilinxImpl::prePlace()
 {
+    // set_clock_groups, set_false_path: here, not in pack(), because a cell has its timing class (which ports are a
+    // register's, and their clock) only once assignArchInfo() has run after packing
+    apply_clock_exceptions();
     // After apply_holdbufs(): its buffers are LUT cells too.
     apply_holdbufs();
     check_part_limits();
