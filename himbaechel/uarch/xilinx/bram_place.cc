@@ -68,6 +68,7 @@ struct BramGroup
     std::vector<CellInfo *> members;
     float tx = 0, ty = 0; // the consumers' centroid
     std::vector<BelId> candidates;
+    IdString candidate_type; // the cell type the candidates were listed for
     size_t placed = 0;
 };
 
@@ -260,7 +261,8 @@ bool XilinxImpl::place_brams_by_group()
     // Each group's sites of its first member's type, cheapest first; a
     // member of another type only keeps its own site
     for (auto &g : groups) {
-        g.candidates = bels_for_type.at(g.members.front()->type);
+        g.candidate_type = g.members.front()->type;
+        g.candidates = bels_for_type.at(g.candidate_type);
         std::vector<std::pair<delay_t, BelId>> costed;
         for (auto bel : g.candidates)
             costed.emplace_back(site_cost(g, bel), bel);
@@ -288,8 +290,9 @@ bool XilinxImpl::place_brams_by_group()
         });
     }
     auto try_bind = [&](CellInfo *ci, BelId bel) {
+        const bool wrong_type = !ctx->isValidBelForCellType(ci->type, bel);
         const bool site_taken = !ctx->checkBelAvail(bel);
-        if (site_taken)
+        if (wrong_type || site_taken)
             return false;
         ctx->bindBel(bel, ci, STRENGTH_USER);
         const bool location_invalid = !ctx->isBelLocationValid(bel);
@@ -311,7 +314,9 @@ bool XilinxImpl::place_brams_by_group()
             CellInfo *ci = g.members.at(g.placed++);
             BelId old_bel = ci->bel;
             const delay_t old_cost = site_cost(g, old_bel);
-            const bool same_type_as_group = ci->type == g.members.front()->type;
+            // members are sorted worst-placed first, so front() need not be the type the candidates were
+            // listed for; a member of another type keeps its site
+            const bool same_type_as_group = ci->type == g.candidate_type;
             ctx->unbindBel(old_bel);
             bool bound = false;
             for (size_t i = 0; same_type_as_group && !bound && i < g.candidates.size(); i++) {
