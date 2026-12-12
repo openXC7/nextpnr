@@ -45,6 +45,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
     std::string line;
     std::string linebuf;
     int lineno = 0;
+    int continuation_lines = 0;
     unsigned num_errors = 0;
     int missing_targets = 0;
 
@@ -460,11 +461,49 @@ void XilinxImpl::parse_xdc(const std::string &filename)
     };
 
     while (std::getline(in, line)) {
-        ++lineno;
-        // Trim comments, from # until end of the line
-        size_t cstart = line.find('#');
-        if (cstart != std::string::npos)
-            line = line.substr(0, cstart);
+        lineno += 1 + continuation_lines;
+        continuation_lines = 0;
+        // A backslash at the end of a line continues the command on the next line, as Vivado reads an XDC file: the
+        // backslash and the newline become a space. Vivado takes any backslash there, also the second of two and the
+        // last character of the file. At the end of a comment it continues the comment, and the next line is comment
+        // too: the backslash is looked for in the line as read, before the comment is cut. The messages name the line
+        // the command starts on.
+        auto continuation_at = [](const std::string &str) {
+            const size_t end = str.find_last_not_of('\r');
+            const bool ends_with_a_backslash = end != std::string::npos && str.at(end) == '\\';
+            return ends_with_a_backslash ? end : std::string::npos;
+        };
+        bool in_a_comment = false;
+        // Cuts a line as read to what it adds to the command: no comment, and no backslash that continues it. True if
+        // the next line belongs to this command, or to its comment.
+        auto cut = [&](std::string &str) {
+            const size_t backslash = continuation_at(str);
+            const bool goes_on = backslash != std::string::npos;
+            const bool comment_goes_on = in_a_comment;
+            if (comment_goes_on) {
+                str.clear();
+                return goes_on;
+            }
+            // Trim comments, from # until end of the line
+            const size_t cstart = str.find('#');
+            const bool has_a_comment = cstart != std::string::npos;
+            if (has_a_comment)
+                str = str.substr(0, cstart);
+            in_a_comment = has_a_comment;
+            const bool command_goes_on = goes_on && !has_a_comment;
+            if (command_goes_on)
+                str = str.substr(0, backslash) + " ";
+            return goes_on;
+        };
+        bool continues = cut(line);
+        std::string next;
+        while (continues && std::getline(in, next)) {
+            ++continuation_lines;
+            // the spaces and tabs that start the next line go too: one space in all, also inside braces or quotes
+            next.erase(0, next.find_first_not_of(" \t"));
+            continues = cut(next);
+            line += next;
+        }
         if (isempty(line))
             continue;
         // a ';' ends a Tcl command; the Digilent master XDCs end every line with one

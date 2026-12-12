@@ -119,6 +119,128 @@ TEST_F(XilinxXdcTest, a_positive_clock_period_constrains_the_net)
     EXPECT_EQ(clk->clkconstr->low.minDelay(), 5000);
 }
 
+// A backslash at the end of a line continues the command on the next line, as Tcl and Vivado read it. Each line was
+// a command of its own: the first one took the backslash as its target. A message names the line a command starts on.
+TEST_F(XilinxXdcTest, a_backslash_continues_the_command_on_the_next_line)
+{
+    CellInfo *a = ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_ibuf"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    EXPECT_NO_THROW(parse("create_clock -period 10.000 \\\n"
+                          "    [get_nets clk]\n"
+                          "set_property -dict {PACKAGE_PIN E3 \\\r\n"
+                          "    IOSTANDARD LVCMOS33} \\\r\n"
+                          "    [get_ports a]\n"
+                          "\n"
+                          "no_such_command \\\n"
+                          "    x\n"));
+    log_streams.pop_back();
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
+    EXPECT_EQ(a->attrs.at(ctx->id("PACKAGE_PIN")).as_string(), "E3");
+    EXPECT_EQ(a->attrs.at(ctx->id("IOSTANDARD")).as_string(), "LVCMOS33");
+    EXPECT_NE(warnings.str().find("ignoring unsupported XDC command 'no_such_command' (on line 7)"), std::string::npos)
+            << warnings.str();
+}
+
+TEST_F(XilinxXdcTest, a_backslash_on_the_last_line_ends_the_command)
+{
+    EXPECT_NO_THROW(parse("create_clock -period 8.000 [get_nets clk] \\\n"));
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 8000);
+}
+
+// A backslash at the end of a comment makes the next line comment too, also after a ';' and on a continued command:
+// Vivado does not apply it. The reader cut the comment first, never saw the backslash, and took the next line for a
+// command.
+TEST_F(XilinxXdcTest, a_comment_that_ends_in_a_backslash_goes_on_to_the_next_line)
+{
+    NetInfo *clk2 = ctx->createNet(ctx->id("clk2"));
+    NetInfo *clk3 = ctx->createNet(ctx->id("clk3"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    bool threw = false;
+    try {
+        parse("# 100 MHz \\\n"
+              "create_clock -period 5.000 [get_nets clk]\n"
+              "create_clock -period 8.000 \\\n"
+              "    [get_nets clk2] ;# 125 MHz \\\r\n"
+              "create_clock -period 6.000 [get_nets clk]\r\n"
+              "create_clock -period 10.000 [get_nets clk3]\n"
+              "no_such_command\n");
+    } catch (const log_execution_error_exception &) {
+        threw = true;
+    }
+    log_streams.pop_back();
+    EXPECT_FALSE(threw) << warnings.str();
+    EXPECT_EQ(clk->clkconstr.get(), nullptr);
+    ASSERT_NE(clk2->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk2->clkconstr->period.minDelay(), 8000);
+    ASSERT_NE(clk3->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk3->clkconstr->period.minDelay(), 10000);
+    EXPECT_NE(warnings.str().find("ignoring unsupported XDC command 'no_such_command' (on line 7)"), std::string::npos)
+            << warnings.str();
+}
+
+// A backslash before a # escapes it. The reader cuts the line at that #, and the backslash it left at the end of the
+// line joined the next command to this one. Vivado reads the two lines as two commands.
+TEST_F(XilinxXdcTest, an_escaped_hash_does_not_continue_the_line)
+{
+    ctx->createCell(ctx->id("a"), ctx->id("$nextpnr_ibuf"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    bool threw = false;
+    try {
+        parse("set_property IOSTANDARD LVCMOS33 [get_ports a\\#1]\n"
+              "create_clock -period 10.000 [get_nets clk]\n");
+    } catch (const log_execution_error_exception &) {
+        threw = true;
+    }
+    log_streams.pop_back();
+    EXPECT_FALSE(threw) << warnings.str();
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
+}
+
+// Vivado takes any backslash at the end of a line as a continuation, also where Tcl reads an escaped backslash (the
+// second of two) or a backslash (the last character of the file): the line after "set dir C:\\boards\\" is part of
+// that command, the line after a comment that ends that way is comment, and the last command is read without its
+// backslash.
+TEST_F(XilinxXdcTest, any_backslash_at_the_end_of_a_line_continues_it_as_in_vivado)
+{
+    NetInfo *clk2 = ctx->createNet(ctx->id("clk2"));
+    NetInfo *clk3 = ctx->createNet(ctx->id("clk3"));
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    bool threw = false;
+    try {
+        parse("set dir C:\\\\boards\\\\\n"
+              "create_clock -period 5.000 [get_nets clk2]\n"
+              "# in C:\\\\boards\\\\\n"
+              "create_clock -period 6.000 [get_nets clk3]\n"
+              "create_clock -period 10.000 [get_nets clk] \\");
+    } catch (const log_execution_error_exception &) {
+        threw = true;
+    }
+    log_streams.pop_back();
+    EXPECT_FALSE(threw) << warnings.str();
+    EXPECT_EQ(clk2->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk3->clkconstr.get(), nullptr);
+    ASSERT_NE(clk->clkconstr.get(), nullptr);
+    EXPECT_EQ(clk->clkconstr->period.minDelay(), 10000);
+}
+
+// The backslash, the newline and the spaces and tabs that start the next line are one space, also inside braces, as
+// Tcl and Vivado read them. The reader kept the indentation: a value split over two lines was another value than on
+// one line.
+TEST_F(XilinxXdcTest, a_continued_line_loses_its_indentation)
+{
+    CellInfo *lut = ctx->createCell(ctx->id("lut"), ctx->id("LUT2"));
+    parse("set_property LOCK_PINS {I0:A6\\\n"
+          "    \tI1:A5} [get_cells lut]\n");
+    EXPECT_EQ(lut->attrs.at(ctx->id("LOCK_PINS")).as_string(), "I0:A6 I1:A5");
+}
+
 // Vivado's PULLUP/PULLDOWN/KEEPER TRUE on a port: the pull resistor the bitstream writer reads
 // from PULLTYPE. Without it, an open-drain bus with no external pull-up (I2C) floated.
 TEST_F(XilinxXdcTest, pullup_true_selects_the_pull_up)
