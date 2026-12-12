@@ -412,15 +412,22 @@ void XC7Packer::pack_carries()
                     ++duplicated;
                 }
             }
+            // A DI with no LUT beside the S LUT takes the bypass pin unless it is a constant (a LUT INIT, see
+            // below) or position 0's bypass pin carries CYINIT: then it needs no LUT input in the budget, and
+            // the S LUT keeps the 6LUT whatever its input count
+            const bool di_is_constant = c4_di != nullptr && (c4_di->name == gnd_net || c4_di->name == vcc_net);
+            NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
+            const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
+            const bool di_takes_bypass = c4_di != nullptr && di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit;
             int lut_inp_count = int(unique_lut_inputs.size());
             if (!s_lut)
                 ++lut_inp_count; // for feedthrough
-            if (!di_lut)
+            if (!di_lut && !di_takes_bypass)
                 ++lut_inp_count; // for feedthrough
             if (lut_inp_count > 5) {
-                // Must use feedthrough for at least one LUT
+                // Must use feedthrough (or the bypass pin) for at least one LUT
                 di_lut = nullptr;
-                if (s_inputs > 4)
+                if (s_inputs > 4 && !di_takes_bypass)
                     s_lut = nullptr;
             }
             // If LUTs are nullptr, that means we need a feedthrough lut
@@ -437,10 +444,7 @@ void XC7Packer::pack_carries()
                 // a constant too, since PRECYINIT's hard 0/1 legs are only
                 // usable while position A's LUTs are free, which the S LUT
                 // rules out, so the router brings the constant in on AX.
-                const bool di_is_constant = c4_di->name == gnd_net || c4_di->name == vcc_net;
-                NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
-                const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
-                if (di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit) {
+                if (di_takes_bypass) {
                     // named here, when first used: not a constid, which would renumber every IdString after it
                     const IdString id_di_bypass = ctx->id("DI_BYPASS");
                     int mask = int_or_default(c4->params, id_di_bypass, 0) | (1 << z);

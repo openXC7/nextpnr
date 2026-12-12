@@ -1460,6 +1460,41 @@ TEST_F(XilinxPackTest, carry_di_from_fabric_takes_the_bypass_pin)
     EXPECT_EQ(tags->carry.x_sigs[3], nullptr);
 }
 
+// Review of #331 (Sourcery): a five-input S LUT beside a DI from the fabric.  The input budget counted a
+// feed-through for the DI (5 + 1 > 5) and gave up the S LUT for a feed-through of its own, though the DI then took
+// the bypass pin and needed no LUT input: one LUT wasted, and one more LUT delay on S.
+TEST_F(XilinxPackTest, carry_s_lut5_keeps_its_place_when_the_di_takes_the_bypass_pin)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di[4] = {gnd, fabric_net(ctx, "x1"), gnd, gnd};
+    create_carry4(ctx, "add", di, gnd);
+    // S[1] from a LUT5 on five fabric nets instead of the helper's LUT2
+    CellInfo *s1 = ctx->cells.at(ctx->id("add_s1")).get();
+    s1->type = id_LUT5;
+    for (int j = 2; j < 5; j++) {
+        s1->addInput(ctx->idf("I%d", j));
+        s1->connectPort(ctx->idf("I%d", j), fabric_net(ctx, stringf("add_c%d", j).c_str()));
+    }
+    s1->params[id_INIT] = Property(0x96969696, 32);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), 1 << 1);
+    // the LUT5 sits in position 1's 6LUT, and S[1] has no feed-through LUT
+    EXPECT_EQ(s1->cluster, c4->cluster);
+    EXPECT_TRUE(s1->constr_abs_z);
+    EXPECT_EQ(s1->constr_z, (1 << 4) | BEL_6LUT);
+    int s1_feeds = 0;
+    for (auto &cell : ctx->cells)
+        if (cell.second->name.str(ctx).find("$S[1]") != std::string::npos)
+            s1_feeds++;
+    EXPECT_EQ(s1_feeds, 0);
+}
+
 TEST_F(XilinxPackTest, carry_di_from_a_single_load_lut_packs_the_lut)
 {
     // A LUT whose only load is DI goes into the position's 5LUT as before
