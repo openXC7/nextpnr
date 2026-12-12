@@ -101,6 +101,9 @@ void XilinxPacker::split_carry4s()
                 co = create_internal_net(ci->name, stringf("$split$co%d", i), false);
             muxcy->connectPort(id_O, co);
             cin = co;
+            const bool carry4_has_a_bel = i == 0 && ci->attrs.count(id_BEL);
+            if (carry4_has_a_bel)
+                placed_carry4_of_muxcy[muxcy->name] = std::make_pair(ci->name, ci->attrs.at(id_BEL).as_string());
         }
         packed_cells.insert(ci->name);
     }
@@ -138,6 +141,53 @@ void XC7Packer::tie_open_carry_inputs()
     const bool any_tied = tied > 0;
     if (any_tied)
         log_info("   Tied %d open MUXCY and XORCY inputs to ground.\n", tied);
+}
+
+// A BEL on a CARRY4 of a chain places the whole chain: the placer binds a
+// cluster around its root, so the root gets the BEL that puts each placed
+// CARRY4 where its own BEL says, and the placed CARRY4s must agree on it.
+void XC7Packer::place_chain_by_carry4_bels(const std::vector<CellInfo *> &carry4s,
+                                           const std::vector<std::pair<int, std::string>> &placed_carry4s)
+{
+    if (placed_carry4s.empty())
+        return;
+    CellInfo *root = carry4s.front();
+    // The BEL as the design wrote it, for messages
+    auto design_bel = [&](const CellInfo *c4, const std::string &bel) {
+        auto user_bel = uarch->user_bels.find(c4->name);
+        return user_bel == uarch->user_bels.end() ? bel : user_bel->second.first;
+    };
+    BelId root_bel;
+    const CellInfo *root_set_by = nullptr;
+    std::string root_set_by_bel;
+    for (const auto &placed : placed_carry4s) {
+        const CellInfo *c4 = carry4s.at(placed.first);
+        BelId bel = ctx->getBelByNameStr(placed.second);
+        const bool bel_exists = bel != BelId();
+        if (!bel_exists)
+            log_error("No Bel named '%s' located for this chip (processing BEL attribute on '%s')\n",
+                      placed.second.c_str(), c4->name.c_str(ctx));
+        Loc loc = ctx->getBelLocation(bel);
+        loc.y -= c4->constr_y;
+        loc.z = BEL_CARRY4;
+        BelId wanted_root_bel = ctx->getBelByLocation(loc);
+        const bool chain_fits_below_the_bel = wanted_root_bel != BelId();
+        if (!chain_fits_below_the_bel)
+            log_error("CARRY4 '%s' has BEL '%s', but there is no CARRY4 for the start of its chain %d row(s) "
+                      "below it\n",
+                      c4->name.c_str(ctx), design_bel(c4, placed.second).c_str(), -c4->constr_y);
+        const bool bels_disagree = root_set_by != nullptr && wanted_root_bel != root_bel;
+        if (bels_disagree)
+            log_error("CARRY4s '%s' and '%s' are in one carry chain, but their BELs '%s' and '%s' do not place "
+                      "them one after the other\n",
+                      root_set_by->name.c_str(ctx), c4->name.c_str(ctx),
+                      design_bel(root_set_by, root_set_by_bel).c_str(), design_bel(c4, placed.second).c_str());
+        root_bel = wanted_root_bel;
+        root_set_by = c4;
+        root_set_by_bel = placed.second;
+    }
+    // The placer binds the root, and the cluster around it, by the root's BEL.
+    root->attrs[id_BEL] = ctx->getBelName(root_bel).str(ctx);
 }
 
 void XC7Packer::pack_carries()
@@ -251,11 +301,29 @@ void XC7Packer::pack_carries()
 
     for (auto &grp : groups) {
         std::vector<CellInfo *> carry4s;
+        // (index in carry4s, BEL) of each CARRY4 the netlist placed
+        std::vector<std::pair<int, std::string>> placed_carry4s;
         for (int i = 0; i < int(grp.muxcys.size()); i++) {
             int z = i % 4;
             CellInfo *muxcy = grp.muxcys.at(i), *xorcy = grp.xorcys.at(i);
-            if (z == 0)
+            auto placed = placed_carry4_of_muxcy.find(muxcy->name);
+            const bool muxcy_starts_a_placed_carry4 = placed != placed_carry4_of_muxcy.end();
+            if (muxcy_starts_a_placed_carry4 && z != 0)
+                log_error("CARRY4 '%s' has BEL '%s', but its carry chain starts %d position(s) into a CARRY4, "
+                          "so it cannot be packed back on its own\n",
+                          placed->second.first.c_str(ctx),
+                          uarch->user_bels.count(placed->second.first)
+                                  ? uarch->user_bels.at(placed->second.first).first.c_str()
+                                  : placed->second.second.c_str(),
+                          z);
+            if (z == 0 && muxcy_starts_a_placed_carry4) {
+                // The netlist's own CARRY4, rebuilt: it keeps the name and the BEL,
+                // and check_user_bels() checks it under that name.
+                carry4s.push_back(create_cell(id_CARRY4, placed->second.first));
+                placed_carry4s.emplace_back(i / 4, placed->second.second);
+            } else if (z == 0) {
                 carry4s.push_back(create_cell(id_CARRY4, ctx->idf("%s$PACKED_CARRY4$", muxcy->name.c_str(ctx))));
+            }
             CellInfo *c4 = carry4s.back();
             CellInfo *root = carry4s.front();
             if (i == 0) {
@@ -440,6 +508,7 @@ void XC7Packer::pack_carries()
                 di_lut->constr_z = (z << 4 | BEL_5LUT);
             }
         }
+        place_chain_by_carry4_bels(carry4s, placed_carry4s);
     }
     flush_cells();
     if (moved > 0)

@@ -875,8 +875,8 @@ void XilinxImpl::resolve_user_bels()
 
 // A BEL attribute is a requirement: a cell the placement left elsewhere (a
 // member of a cluster the placer moved, say), or one the packer replaced and
-// did not carry the BEL over (an instantiated CARRY4 is split and packed
-// again), used to be accepted in silence. Checked once placement is final.
+// did not carry the BEL over, used to be accepted in silence. Checked once
+// placement is final.
 void XilinxImpl::check_user_bels() const
 {
     for (const auto &entry : user_bels) {
