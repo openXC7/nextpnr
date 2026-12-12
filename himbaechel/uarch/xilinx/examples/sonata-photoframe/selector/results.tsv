@@ -1,0 +1,28 @@
+# legend64_sonata on xc7a50tcsg324-1, recorded 10 Dec 2026 with run.sh's commands (all, ROUTE_TIMEOUT=45m), four
+# jobs at a time on a 24-thread desktop.  routed: clk Fmax after routing, '-' if router2 had not converged at the
+# cut-off; iters/overused: router2's last iteration and its overused wires.  place_s/route_s: wall seconds.
+# columns: config	seed	est	hot	over250	turn	routed	iters	overused	place_s	route_s
+ci	1	44.62	0.042	0.25	11.56	35.62	110	-	147	265
+ci	2	43.89	0	0.19	12.36	35.33	109	-	144	223
+ci	3	42.14	0.309	0.97	14.476	-	100	1887	142	2700
+h_board	1	52.77	10.25	12.77	7.963	-	1	97847	605	2700
+h_board	2	50.48	6.462	7.86	6.702	-	2	45765	512	2700
+h_board	3	49.2	4.206	7.29	5.788	-	2	46451	451	2700
+h_cs	1	43.51	7.509	8.93	8.399	-	3	26238	355	2700
+h_cs	2	48.37	5.392	7.99	10.604	-	29	5942	452	2700
+h_cs	3	44.33	5.585	7.77	7.27	-	25	3373	440	2700
+s_dpsa_pm	1	48.57	0.002	0.14	10.857	40.03	54	-	241	189
+s_dpsa_pm	2	49.5	0	0.21	9.082	38.9	101	-	264	195
+s_dpsa_pm	3	49.9	0.305	0.79	9.835	-	155	984	270	2700
+s_dpsa	1	48.57	0.002	0.14	10.857	40.03	54	-	237	189
+s_dpsa	2	46.48	0	0.21	12.46	38	67	-	274	189
+s_dpsa	3	46.31	0.305	0.79	11.712	-	1147	32	263	2700
+sd_h_board	1	49.76	8.246	12.29	10.266	-	2	42901	499	2700
+sd_h_board	2	53.1	4.157	6.08	9.553	-	103	1296	438	2700
+sd_h_board	3	50.95	3.812	5.58	5.391	-	170	788	411	2700
+sd_s_dpsa	1	51.67	0.034	0.18	6.757	43.81	87	-	256	160
+sd_s_dpsa	2	51.65	0.044	0.33	9.122	38.95	48	-	299	153
+sd_s_dpsa	3	51.66	0.214	0.77	9.259	-	188	1099	205	2700
+t_w20	1	42.07	0.693	1.2	12.875	-	171	1836	145	2700
+t_w20	2	49.72	0	0.35	10.799	36.78	224	-	144	652
+t_w20	3	42.65	0.712	1.77	13.443	-	14	4729	139	2700

@@ -1,0 +1,4 @@
+# seed  FOM ranking pick  estimate ranking pick  (rank --recorded checks the ranking still makes these)
+1 s_dpsa h_board
+2 s_dpsa_pm h_board
+3 s_dpsa_pm s_dpsa_pm

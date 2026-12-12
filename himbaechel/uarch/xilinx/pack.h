@@ -124,6 +124,7 @@ struct XilinxPacker
     void pack_ffs();
     bool can_add_ff_to_cluster(const CellInfo *lut, const CellInfo *ff);
     void pack_lutffs();
+    void pair_luts();
 
     bool is_constrained(const CellInfo *cell);
     void pack_muxfs();
@@ -183,6 +184,7 @@ struct XC7Packer : public XilinxPacker
     // Carries
     bool has_illegal_fanout(NetInfo *carry);
     void tie_open_carry_inputs();
+    bool carry_co_out = false; // -o carry-co-out (on with preplaced-share)
     void pack_carries();
 
     // IO

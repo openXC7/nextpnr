@@ -304,15 +304,18 @@ class Site:
             return self.named(into, f"into {dst}")
         return self.exit(src)
 
-    def route_through(self, lut, i):
+    def route_through(self, lut, i, out=True):
         """LUT `lut`'s input `i` (`A`, 3) to its 6-LUT's output, out of the
-        site: in, through, out."""
-        parts = [self.way_in(f"{lut}{i}"), self.least([f"out:{self.st}/{lut}6LUT/O6"])]
+        site: in, through, out. With `out` False, to the 6-LUT's O6 site
+        wire only: the site pips from that wire carry the way out."""
+        parts = [self.way_in(f"{lut}{i}"), self.least([f"out:{self.st}/{lut}6LUT/O6"]) if out else None]
         arcs = {}
         for g, entries in self.t.cells.get(("LUT6", f"{self.st}/{lut}6LUT"), {}).items():
             for e in entries:
                 if isinstance(e, parse_sdf.IOPath) and e.from_pin == f"A{i}" and e.to_pin == "O6":
                     arcs[g] = corners(e)
+        if not out:
+            parts = parts[:1]
         if None in parts or not self.t.timed(arcs):
             return self.t.stub((self.st, f"{lut}{i} through {lut}6LUT"))
-        return self.t.pip_class({g: [parts[0][g][k] + parts[1][g][k] + arcs[g][k] for k in range(4)] for g in self.t.grades})
+        return self.t.pip_class({g: [sum(p[g][k] for p in parts) + arcs[g][k] for k in range(4)] for g in self.t.grades})

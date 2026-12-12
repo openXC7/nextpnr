@@ -338,8 +338,12 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
             #     # self.add_pseudo_pip(self.row_gnd_wire_index, self.sitewire_to_tilewire(pin.site_wire()),
             #     #    pip_type=NextpnrPipType.CONST_DRIVER)
             #     pass
+            # The carry chain's link from one slice to the next is hard wiring: Vivado reports a zero net delay
+            # for it, and the 20 ps stub at each end made every CARRY4 of a chain cost twice what it does.
+            carry_link = s.site_type() in ("SLICEL", "SLICEM") and pn == "COUT"
             add_pip(lookup_site_wire(pin.site_wire()), pin.tile_wire().name(),
-                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_EXIT, timing=site_timing.exit(pin.site_wire().name()) if site_timing else
+                    ("SITE_ZERO" if carry_link else "SITE_NULL"))
         else:
             if s.site_type() in ("SLICEL", "SLICEM"):
                 # Add permuation pseudo-pips for LUT inputs
@@ -360,24 +364,40 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                             timing=site_timing.entrance(f"{swn[0]}{j}") if site_timing else
                                 (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
                         )
-                    # Add LUT route-through pseudo-pip
+                    # Add LUT route-through pseudo-pip: the input straight to the
+                    # 6LUT's O6 site wire, from which the site's own pips reach
+                    # the output pin (a fabric buffer) and the flip-flop mux (how
+                    # a fabric signal reaches the main FF of a position whose
+                    # bypass pin the 5FF already uses: Vivado's route-through).
+                    # Ending at the O6 wire rather than at the output pin keeps
+                    # the two uses on one resource, so one LUT never carries two
+                    # route-throughs, whose INITs could not coexist.  Bit 0 of
+                    # the config marks this form for the uarch.
                     rt_config = ("ABCDEFGH".index(swn[0]) << 8)
                     if s.rel_xy()[0] == 1:
                         rt_config |= (4 << 8)
                     rt_config |= ((i - 1) << 1)
-                    add_pip(pin.tile_wire().name(), s.pin(f"{swn[0]}").tile_wire().name(),
+                    o6 = None
+                    for b in s.bels():
+                        if b.name() == f"{swn[0]}6LUT":
+                            for bp in b.pins():
+                                if bp.name == "O6":
+                                    o6 = bp.site_wire()
+                    assert o6 is not None, f"no O6 on {swn[0]}6LUT"
+                    add_pip(pin.tile_wire().name(), lookup_site_wire(o6),
                             pip_class=PipClass.LUT_ROUTETHRU,
-                            pip_config=rt_config,
+                            pip_config=rt_config | 1,
                             site_key=(s.index << 8),
-                            # with --timing-cal a route-through on physical pin i costs a stage on that pin (LUTRT<i>)
-                            timing=site_timing.route_through(swn[0], i) if site_timing else
+                            timing=site_timing.route_through(swn[0], i, out=False) if site_timing else
                                 (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL")
                         )
 
                     return
 
+            carry_link = s.site_type() in ("SLICEL", "SLICEM") and pn == "CIN"
             add_pip(pin.tile_wire().name(), lookup_site_wire(pin.site_wire()),
-                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else "SITE_NULL")
+                pip_class=PipClass.SITE_ENTRANCE, timing=site_timing.entrance(pin.site_wire().name()) if site_timing else
+                    ("SITE_ZERO" if carry_link else "SITE_NULL"))
 
     # TODO: ground/vcc
     tile_wire_count = len(tt.wires)
@@ -911,8 +931,9 @@ def main():
     else:
         # Stub timing class
         ch.timing.set_pip_class("DEFAULT", "SITE_NULL", delay=TimingValue(20))
+        # the carry chain's slice-to-slice link (COUT/CIN) is always free; --timing-cal site_zero adds more site pips
+        ch.timing.set_pip_class("DEFAULT", "SITE_ZERO", delay=TimingValue(0))
         if TIMING_CAL is not None and TIMING_CAL.get("site_zero"):
-            ch.timing.set_pip_class("DEFAULT", "SITE_ZERO", delay=TimingValue(0))
             print(f"--timing-cal site_zero: {sorted(SITE_ZERO_SEEN)}", file=sys.stderr)
         if TIMING_CAL is not None and "lut_pin" in TIMING_CAL:
             # a stage on pin j costs lut_pin[Aj] beyond its IMUX pip: LUTPIN<j> + the LUT arc (LUT_CAL_BASE) + what nextpnr already

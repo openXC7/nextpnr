@@ -268,6 +268,29 @@ void XilinxPacker::pack_dram()
             int z = height - 1;
             CellInfo *base = nullptr;
             const CellInfo *base_macro = nullptr;
+            // A reference placement (-o preplaced, naming the macro at its SP LUT) decides which macros share a
+            // slice: group them by its sites, the one whose SP is highest first, so the cluster is what it placed.
+            auto ref_site = [&](const CellInfo *c) -> std::pair<std::string, int> {
+                auto f = c->attrs.find(id_BEL);
+                if (f == c->attrs.end())
+                    return {"", 0};
+                std::string b = f->second.as_string();
+                auto dot = b.rfind('.');
+                if (dot == std::string::npos || dot + 1 >= b.size())
+                    return {"", 0};
+                return {b.substr(0, dot), b[dot + 1] - 'A'};
+            };
+            bool have_ref = !group.second.empty();
+            for (auto cell : group.second)
+                have_ref &= !ref_site(cell).first.empty();
+            if (have_ref)
+                std::stable_sort(group.second.begin(), group.second.end(), [&](const CellInfo *a, const CellInfo *b) {
+                    auto ra = ref_site(a), rb = ref_site(b);
+                    if (ra.first != rb.first)
+                        return ra.first < rb.first;
+                    return ra.second > rb.second;
+                });
+            std::string cur_site;
             for (auto cell : group.second) {
                 NPNR_ASSERT(cell->type == id_RAM64X1D); // FIXME
 
@@ -277,7 +300,10 @@ void XilinxPacker::pack_dram()
                 if (cell->getPort(id_DPO) != nullptr)
                     z_size++;
 
-                if (z == (height - 1) || (z - z_size + 1) < 0) {
+                const bool ref_starts_a_slice = have_ref && ref_site(cell).first != cur_site;
+                if (have_ref)
+                    cur_site = ref_site(cell).first;
+                if (z == (height - 1) || (z - z_size + 1) < 0 || ref_starts_a_slice) {
                     z = (height - 1);
                     // Topmost cell is the write address input
                     std::vector<NetInfo *> address(cs.wa.begin(), cs.wa.begin() + std::min<size_t>(cs.wa.size(), 6));

@@ -34,6 +34,7 @@
 #include <fstream>
 
 #include "log.h"
+#include "place_fom.h"
 #include "nextpnr.h"
 #include "timing.h"
 #include "util.h"
@@ -519,6 +520,113 @@ void XilinxImpl::place_metrics()
                          lh->from.y, lh->to.x, lh->to.y, lh->fanout, ctx->nameOf(lh->net));
     }
 
+    // 4. path winding (place_fom.h): the N worst paths as polylines through their cells' tiles
+    double w_tort = 0, w_revs = 0, w_turn = 0;
+    {
+        std::vector<double> tort, revs, turn;
+        for (auto &p : paths) {
+            std::vector<Loc> pts;
+            pts.push_back(p.hops.front().from);
+            for (auto &h : p.hops)
+                pts.push_back(h.to);
+            const PlaceFom::Winding w = PlaceFom::path_winding(pts);
+            tort.push_back(w.tortuosity);
+            revs.push_back(w.reversals);
+            turn.push_back(w.turning);
+        }
+        auto mean = [](const std::vector<double> &v) {
+            double s = 0;
+            for (double x : v)
+                s += x;
+            return v.empty() ? 0 : s / v.size();
+        };
+        auto maxv = [](const std::vector<double> &v) { return v.empty() ? 0 : *std::max_element(v.begin(), v.end()); };
+        w_tort = mean(tort), w_revs = mean(revs), w_turn = mean(turn);
+        std::fprintf(out, "\n== 4. path winding, %d worst paths ==\n", int(paths.size()));
+        std::fprintf(out, "tortuosity:                worst %.2f  mean %.2f  median %.2f   (length / max(4, start-to-end))\n",
+                     maxv(tort), w_tort, median_of(tort));
+        std::fprintf(out, "axis reversals:            worst %.0f  mean %.2f  median %.1f   (steps of 3+ tiles)\n",
+                     maxv(revs), w_revs, median_of(revs));
+        std::fprintf(out, "total turning (half-turns): worst %.2f  mean %.2f  median %.2f\n", maxv(turn), w_turn,
+                     median_of(turn));
+    }
+
+    // 5. routing demand (place_fom.h): RUDY over the tile grid, and the congested length of the connections
+    double d_over250 = 0, d_hot = 0, d_cl_all = 0, d_cl_crit = 0;
+    {
+        const int big_pins = 1000;
+        const double cap = 250.0;
+        PlaceFom::RoutingDemand rd;
+        rd.reset(ctx->getGridDimX(), ctx->getGridDimY());
+        int nets = 0;
+        for (auto &net : ctx->nets) {
+            const NetInfo *ni = net.second.get();
+            int x0 = INT32_MAX, y0 = INT32_MAX, x1 = -1, y1 = -1, pins = 0;
+            auto take = [&](const CellInfo *ci) {
+                if (ci == nullptr || ci->bel == BelId())
+                    return;
+                const Loc l = ctx->getBelLocation(ci->bel);
+                x0 = std::min(x0, l.x), x1 = std::max(x1, l.x), y0 = std::min(y0, l.y), y1 = std::max(y1, l.y);
+                pins++;
+            };
+            if (ni->users.entries() + 1 > size_t(big_pins))
+                continue;
+            take(ni->driver.cell);
+            for (auto &usr : ni->users)
+                take(usr.cell);
+            if (pins < 2)
+                continue;
+            rd.add_net(x0, y0, x1, y1, pins);
+            nets++;
+        }
+        rd.finish(cap);
+        // per placed cell, as scripts/placement_fom.py measures it
+        long cells = 0, hot = 0;
+        double over[4] = {0, 0, 0, 0}, weighted = 0;
+        const double levels[4] = {200, 250, 300, 350};
+        for (auto &cell : ctx->cells) {
+            const CellInfo *ci = cell.second.get();
+            if (ci->bel == BelId())
+                continue;
+            const Loc l = ctx->getBelLocation(ci->bel);
+            const double d = rd.demand(l.x, l.y);
+            cells++;
+            weighted += d;
+            if (d > 300)
+                hot++;
+            for (int i = 0; i < 4; i++)
+                over[i] += std::max(0.0, d - levels[i]);
+        }
+        const double nc = std::max<long>(1, cells);
+        d_over250 = over[1] / nc;
+        d_hot = 100.0 * hot / nc;
+        // congested length over plain length: all timed connections, and those on the N worst paths
+        double cl = 0, len = 0;
+        for (auto &c : conns) {
+            const Loc a = ctx->getBelLocation(c.net->driver.cell->bel), b = ctx->getBelLocation(c.usr->cell->bel);
+            cl += rd.congested_length(a.x, a.y, b.x, b.y);
+            len += c.dist;
+        }
+        d_cl_all = len > 0 ? cl / len : 1.0;
+        double pcl = 0, plen = 0;
+        for (auto &p : paths)
+            for (auto &h : p.hops) {
+                pcl += rd.congested_length(h.from.x, h.from.y, h.to.x, h.to.y);
+                plen += h.dist;
+            }
+        d_cl_crit = plen > 0 ? pcl / plen : 1.0;
+        std::fprintf(out, "\n== 5. routing demand (RUDY, nets under %d pins: %d) ==\n", big_pins, nets);
+        std::fprintf(out, "per placed cell (%ld): mean demand %.1f; overflow over 200 %.1f, 250 %.1f, 300 %.1f, 350 %.1f\n",
+                     cells, weighted / nc, over[0] / nc, over[1] / nc, over[2] / nc, over[3] / nc);
+        std::fprintf(out, "cells in tiles over 300: %.2f%%\n", d_hot);
+        std::fprintf(out,
+                     "congested length / length (rho = 1 + (demand/%.0f)^2 over the box): all timed connections %.4f, "
+                     "the %d worst paths %.4f\n",
+                     cap, d_cl_all, int(paths.size()), d_cl_crit);
+    }
+    std::fprintf(out, "\nfom: fmax %.2f tort %.3f revs %.3f turn %.3f over250 %.2f hot %.3f cl_all %.4f cl_crit %.4f\n",
+                 1000.0 / (period_ns - worst_ns), w_tort, w_revs, w_turn, d_over250, d_hot, d_cl_all, d_cl_crit);
+
     // per path
     std::fprintf(out, "\n== the %d worst paths ==\n", int(paths.size()));
     std::fprintf(out, "#rank\tslack_ns\tdelay_ns\troute_ns\thops\twire\tspan\tdetour\texcess\treversals\tlongest\tstart\tend\n");
@@ -545,6 +653,7 @@ void XilinxImpl::place_metrics()
     const bool written = !std::ferror(out);
     if (std::fclose(out) != 0 || !written)
         log_error("could not write place-metrics file '%s'\n", path.c_str());
+    log_info("place-metrics: winding tort %.2f revs %.2f turn %.2f; demand over250 %.2f hot %.2f%%, congested length %.4f (worst paths %.4f)\n", w_tort, w_revs, w_turn, d_over250, d_hot, d_cl_all, d_cl_crit);
     log_info("place-metrics: %d paths, estimated Fmax %.2f MHz, written to %s\n", int(paths.size()),
              1000.0 / (period_ns - worst_ns), path.c_str());
 

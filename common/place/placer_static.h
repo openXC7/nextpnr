@@ -75,6 +75,38 @@ struct PlacerStaticCfg
 
     // override the default delay estimation formula (we can't use predictDelay because we don't have concrete bels)
     std::function<delay_t(Context *, const PlacerStaticCfg &, Loc, IdString, Loc, IdString)> predict_delay;
+
+    // optional: cells that fit only a small share of the bels of their type (e.g. LUT RAM and SRLs, SLICEM only);
+    // the window legaliser places these before the others
+    std::function<bool(Context *, const CellInfo *)> is_restricted_cell;
+
+    // The global placement stops once the overlap of every logic group is below stop_overlap, or once it is below
+    // stall_overlap and has not improved for stall_iters iterations.
+    float stop_overlap = 0.1f;
+    float stall_overlap = 0.2f;
+    int stall_iters = 50;
+    // Legaliser for the logic groups: "strict" (randomised search with ripup, the original) or "window"
+    // (deterministic nearest-site search in order of displacement cost; macros first, then cells in solver order).
+    std::string legaliser = "strict";
+    // window legaliser: macros within one placer cell are ordered with the single cells (rather than all first)
+    bool window_small_macros_with_cells = true;
+    // What follows legalisation: "sa" (placer1's annealer refinement, the original), "dp" (the windowed detailed
+    // optimiser below), "dp+sa", "sa+dp" or "none".
+    std::string refine = "sa";
+    // Detailed optimiser: passes, how far (in tiles) around a cell's optimal region candidate sites are tried, the
+    // weight of criticality-weighted delay against wirelength and the criticality exponent
+    int dp_passes = 6;
+    int dp_radius = 3;
+    float dp_timing_weight = 1.0f;
+    // global placement: a connection's wirelength gradient is weighted 1 + timing_weight * crit^timing_exp; a driver
+    // takes its loads' criticality only on nets with fewer than timing_drv_fanout loads
+    float timing_weight = 5.0f;
+    float timing_exp = 2.0f;
+    int timing_drv_fanout = 5;
+    int dp_crit_exp = 8;
+    // Log wirelength and connection-length figures at each stage (end of global placement, after legalisation,
+    // after refinement)
+    bool stage_metrics = true;
 };
 
 extern bool placer_static(Context *ctx, PlacerStaticCfg cfg);

@@ -163,6 +163,13 @@ struct XilinxImpl : HimbaechelAPI
     void explain_invalid_logic_tile(BelId bel) const;
     // A tile is explained once: the final check of the placer asks every bel of it in turn
     mutable pool<int> explained_tiles;
+    bool ff_o5_pass = false;                            // -o ff-o5-pass (on with preplaced-share)
+    mutable bool o5_pass_record = false;
+    mutable std::vector<CellInfo *> o5_pass_wanted;
+    void insert_ff_o5_passes();
+    bool preplaced_why = false; // -o preplaced-why=<file>
+    mutable int last_invalid_line = 0;
+    mutable const char *last_invalid_reason = "?"; // and what it says // xilinx_place.cc line of the rule that last made a tile invalid
 
     // Clusters: a RAMB36E1 cascade chain is placed bel by bel along the
     // chipdb's CASCADEOUT -> CASCADEIN wires; everything else is BaseArch's.
@@ -223,6 +230,16 @@ struct XilinxImpl : HimbaechelAPI
     bool checkWireAvail(WireId wire) const override { return prw_reserved_wires.empty() || !prw_reserved_wires.count(wire); }
     void pr_window_constrain_cells();
     void pr_window_report();
+    // is_pip_unavail's name tests, resolved once per tile type in init():
+    // tt_is_clk_bufg_r[type]; tt_wire_bufr_path[type][wire] (the wire is on the
+    // BUFR datapath); tt_pip_through_bufgctrl[type][pip] (I0/I1 -> O of a BUFGCTRL).
+    std::vector<uint8_t> tt_is_clk_bufg_r;
+    // The chipdb has LUT route-through pips into the flip-flop mux (bit 0 of
+    // pip_config), so a main FF can be fed through an idle LUT; older
+    // databases only route through to the slice output pin.
+    bool ff_routethru_pips = false;
+    std::vector<std::vector<uint8_t>> tt_wire_bufr_path, tt_pip_through_bufgctrl;
+    void init_pip_avail_tables();
 
     // Flow management
     void parse_xdc(const std::string &filename);
@@ -394,7 +411,36 @@ struct XilinxImpl : HimbaechelAPI
     bool place_brams_by_group();
     void replace_around_brams();
     void replicate_merged_ffs(); // replicate.cc
+    // Where a pin's net enters or leaves the general routing, for pins off
+    // the INT tiles.  Keyed by the arch's dense wire index into pin_loc_idx
+    // (-1: none), which selects a PinLoc; one PinLoc is shared by every wire
+    // of a search's backtrace.
+    struct PinLoc
+    {
+        Loc source, sink;
+        bool has_source = false, has_sink = false;
+    };
+    std::vector<int32_t> pin_loc_idx;
+    std::vector<PinLoc> pin_locs;
+    const PinLoc *pin_loc(WireId w) const
+    {
+        int32_t i = pin_loc_idx[ctx->getWireDenseIndex(w)];
+        return i < 0 ? nullptr : &pin_locs[i];
+    }
+    PinLoc &pin_loc_for(WireId w)
+    {
+        int32_t &i = pin_loc_idx[ctx->getWireDenseIndex(w)];
+        if (i < 0) {
+            i = int32_t(pin_locs.size());
+            pin_locs.emplace_back();
+        }
+        return pin_locs[i];
+    }
     void refine_sparse_bels(); // sparse_refine.cc
+    void physopt_remap(); // physopt.cc
+    void physopt_move(); // physopt_move.cc
+    void relieve_overflow(const Router2Cfg &cfg); // physopt_decongest.cc
+    bool route_probe_done = false;
 
     delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;

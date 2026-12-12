@@ -1,0 +1,12 @@
+# The placements the selector chooses among: NAME FLAGS...  (README.md)
+# Every candidate is placed with --threads 4 --seed S -o place-metrics; the
+# names starting sd_ are the same configuration with placer1's directed moves
+# and are reported beside it, not ranked with the six.
+ci        --placer static -o static-legaliser=window -o static-refine=dp
+s_dpsa    --placer static -o static-legaliser=window -o static-refine=dp+sa
+s_dpsa_pm --placer static -o static-legaliser=window -o static-refine=dp+sa -o physopt-move=40,5
+t_w20     --placer static -o static-legaliser=window -o static-refine=dp -o static-timing-weight=20
+h_board   --placer heap --placer-heap-timingweight 100 --placer-heap-congestion-spread
+h_cs      --placer heap --placer-heap-congestion-spread
+sd_s_dpsa --placer static -o static-legaliser=window -o static-refine=dp+sa -o sa-directed=on
+sd_h_board --placer heap --placer-heap-timingweight 100 --placer-heap-congestion-spread -o sa-directed=on

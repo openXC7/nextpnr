@@ -250,6 +250,10 @@ class SAPlacer
 
         if (cfg.netShareWeight > 0)
             setup_nets_by_tile();
+        if (cfg.directed_moves) {
+            directed_cells = autoplaced;
+            refresh_directed(0);
+        }
 
         wirelen_t avg_wirelen = curr_wirelen_cost;
         wirelen_t min_wirelen = curr_wirelen_cost;
@@ -270,6 +274,10 @@ class SAPlacer
             for (int m = 0; m < 15; ++m) {
                 // Loop through all automatically placed cells
                 for (auto cell : autoplaced) {
+                    if (cfg.directed_moves) {
+                        directed_move(cell);
+                        continue;
+                    }
                     // Find another random Bel for this cell
                     BelId try_bel = random_bel_for_cell(cell);
                     // If valid, try and swap to a new position and see if
@@ -374,6 +382,8 @@ class SAPlacer
                 tmg.run();
             // Need to rebuild costs after criticalities change
             setup_costs();
+            if (cfg.directed_moves)
+                refresh_directed(iter);
             // Reset incremental bounds
             moveChange.reset(this);
             moveChange.new_net_bounds = net_bounds;
@@ -390,6 +400,8 @@ class SAPlacer
 
         auto saplace_end = std::chrono::high_resolution_clock::now();
         log_info("SA placement time %.02fs\n", std::chrono::duration<float>(saplace_end - saplace_start).count());
+        if (cfg.directed_moves)
+            log_directed("SA directed moves");
 
         // Final post-placement validity check
         ctx->yield();
@@ -538,6 +550,7 @@ class SAPlacer
         if (cfg.netShareWeight > 0)
             delta += -cfg.netShareWeight * (net_delta_score / std::max<double>(total_net_share, epsilon));
         n_move++;
+        last_delta = delta;
         // SA acceptance criteria
         if (delta < 0 || (temp > 1e-8 && (ctx->rng() / float(0x3fffffff)) <= std::exp(-delta / temp))) {
             n_accept++;
@@ -735,14 +748,19 @@ class SAPlacer
     // diameter
     BelId random_bel_for_cell(CellInfo *cell, int force_z = -1)
     {
-        IdString targetType = cell->type;
-        Loc curr_loc = ctx->getBelLocation(cell->bel);
+        return random_bel_near(cell, ctx->getBelLocation(cell->bel), diameter, force_z, -1);
+    }
 
-        int dx = diameter, dy = diameter;
+    // A random bel of the cell's type within dia of centre; with tries >= 0, BelId() after that many misses
+    BelId random_bel_near(CellInfo *cell, Loc curr_loc, int dia, int force_z, int tries)
+    {
+        IdString targetType = cell->type;
+
+        int dx = dia, dy = dia;
         if (cell->region != nullptr && cell->region->constr_bels) {
-            dx = std::min(cfg.hpwl_scale_x * diameter,
+            dx = std::min(cfg.hpwl_scale_x * dia,
                           (region_bounds[cell->region->name].x1 - region_bounds[cell->region->name].x0) + 1);
-            dy = std::min(cfg.hpwl_scale_y * diameter,
+            dy = std::min(cfg.hpwl_scale_y * dia,
                           (region_bounds[cell->region->name].y1 - region_bounds[cell->region->name].y0) + 1);
             // Clamp location to within bounds
             curr_loc.x = std::max(region_bounds[cell->region->name].x0, curr_loc.x);
@@ -754,7 +772,9 @@ class SAPlacer
         FastBels::FastBelsData *bel_data;
         auto type_cnt = fast_bels.getBelsForCellType(targetType, &bel_data);
 
-        while (true) {
+        for (int attempt = 0;; attempt++) {
+            if (tries >= 0 && attempt >= tries)
+                return BelId();
             int nx = ctx->rng(2 * dx + 1) + std::max(curr_loc.x - dx, 0);
             int ny = ctx->rng(2 * dy + 1) + std::max(curr_loc.y - dy, 0);
             if (cfg.minBelsForGridPick >= 0 && type_cnt < cfg.minBelsForGridPick)
@@ -1214,6 +1234,186 @@ class SAPlacer
     float temp = 10;
     float crit_exp = 8;
     float lambda = 0.5;
+    double last_delta = 0;
+
+    // ---- directed moves (Placer1Cfg::directed_moves) ----
+    enum MoveType
+    {
+        MOVE_UNIFORM,
+        MOVE_MEDIAN,
+        MOVE_FEASIBLE,
+        MOVE_CRIT_UNIFORM,
+        MOVE_TYPES
+    };
+    static const char *move_name(int k)
+    {
+        static const char *n[] = {"uniform", "median", "feasible-region", "critical-uniform"};
+        return n[k];
+    }
+    struct CritInfo
+    {
+        float crit = 0;
+        bool has_in = false, has_out = false;
+        Loc drv, snk; // the most critical input's driver, the most critical output's sink
+    };
+    std::vector<CellInfo *> directed_cells; // the cells the loop moves (autoplaced)
+    std::vector<CellInfo *> crit_cells;     // those of them at directed_crit or above
+    dict<IdString, CritInfo> crit_info;
+    double q_value[MOVE_TYPES] = {0, 0, 0, 0};
+    long n_tried[MOVE_TYPES] = {0, 0, 0, 0}, n_taken[MOVE_TYPES] = {0, 0, 0, 0}, n_nobel[MOVE_TYPES] = {0, 0, 0, 0};
+    double saved[MOVE_TYPES] = {0, 0, 0, 0};
+
+    // the criticality of each moveable cell's connections, and the critical cells, after each timing update
+    void refresh_directed(int iter)
+    {
+        crit_info.clear();
+        crit_cells.clear();
+        for (CellInfo *ci : directed_cells) {
+            CritInfo c;
+            for (auto &port : ci->ports) {
+                NetInfo *ni = port.second.net;
+                if (ni == nullptr || ni->driver.cell == nullptr || ni->driver.cell->bel == BelId() || ignore_net(ni))
+                    continue;
+                if (port.second.type == PORT_IN) {
+                    if (ni->driver.cell == ci)
+                        continue;
+                    float k = tmg.get_criticality(CellPortKey(ci->name, port.first));
+                    if (!c.has_in || k > c.crit) {
+                        c.drv = ni->driver.cell->getLocation();
+                        c.has_in = true;
+                    }
+                    c.crit = std::max(c.crit, k);
+                } else if (port.second.type == PORT_OUT) {
+                    float best = -1;
+                    for (auto &usr : ni->users) {
+                        if (usr.cell == ci || usr.cell->bel == BelId())
+                            continue;
+                        float k = tmg.get_criticality(CellPortKey(usr));
+                        if (k > best) {
+                            best = k;
+                            c.snk = usr.cell->getLocation();
+                        }
+                    }
+                    if (best >= 0) {
+                        c.has_out = true;
+                        c.crit = std::max(c.crit, best);
+                    }
+                }
+            }
+            if (c.crit >= cfg.directed_crit)
+                crit_cells.push_back(ci);
+            crit_info[ci->name] = c;
+        }
+        if (ctx->verbose || iter == 0)
+            log_info("  directed moves: %d of %d moveable cells at criticality %.2f or above\n", int(crit_cells.size()),
+                     int(directed_cells.size()), cfg.directed_crit);
+    }
+
+    // the median region of the cell's nets' bounding boxes, the cell itself left out (VPR's median move)
+    bool median_target(CellInfo *ci, Loc &t)
+    {
+        std::vector<int> xs, ys;
+        for (auto &port : ci->ports) {
+            NetInfo *ni = port.second.net;
+            if (ni == nullptr || ignore_net(ni) || ni->users.entries() > 64)
+                continue;
+            int x0 = INT32_MAX, x1 = INT32_MIN, y0 = INT32_MAX, y1 = INT32_MIN;
+            auto take = [&](CellInfo *c) {
+                if (c == ci || c->bel == BelId())
+                    return;
+                Loc l = c->getLocation();
+                x0 = std::min(x0, l.x), x1 = std::max(x1, l.x), y0 = std::min(y0, l.y), y1 = std::max(y1, l.y);
+            };
+            take(ni->driver.cell);
+            for (auto &usr : ni->users)
+                take(usr.cell);
+            if (x1 < x0)
+                continue;
+            xs.push_back(x0), xs.push_back(x1), ys.push_back(y0), ys.push_back(y1);
+        }
+        if (xs.empty())
+            return false;
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        const size_t h = xs.size() / 2;
+        const int ax = xs.at(h - 1), bx = xs.at(h), ay = ys.at(h - 1), by = ys.at(h);
+        t.x = ax + ctx->rng(bx - ax + 1);
+        t.y = ay + ctx->rng(by - ay + 1);
+        return true;
+    }
+
+    // between the most critical driver and the most critical sink, towards the middle (VPR's feasible region)
+    bool feasible_target(CellInfo *ci, Loc &t)
+    {
+        auto f = crit_info.find(ci->name);
+        if (f == crit_info.end() || (!f->second.has_in && !f->second.has_out))
+            return false;
+        const CritInfo &c = f->second;
+        if (c.has_in && c.has_out) {
+            const int x0 = std::min(c.drv.x, c.snk.x), x1 = std::max(c.drv.x, c.snk.x);
+            const int y0 = std::min(c.drv.y, c.snk.y), y1 = std::max(c.drv.y, c.snk.y);
+            // the middle half of the box: a straight path runs through it
+            const int qx = (x1 - x0) / 4, qy = (y1 - y0) / 4;
+            t.x = x0 + qx + ctx->rng(x1 - x0 - 2 * qx + 1);
+            t.y = y0 + qy + ctx->rng(y1 - y0 - 2 * qy + 1);
+        } else
+            t = c.has_in ? c.drv : c.snk;
+        return true;
+    }
+
+    // one move of the agent's choosing, in place of the uniform move of cell
+    void directed_move(CellInfo *cell)
+    {
+        // epsilon-greedy over the move types, by the mean cost they have saved per move (VPR's move agent)
+        int k;
+        if (ctx->rng(100) < 10) {
+            k = ctx->rng(MOVE_TYPES);
+        } else {
+            k = 0;
+            for (int j = 1; j < MOVE_TYPES; j++)
+                if (q_value[j] > q_value[k])
+                    k = j;
+        }
+        CellInfo *c = cell;
+        if ((k == MOVE_FEASIBLE || k == MOVE_CRIT_UNIFORM)) {
+            if (crit_cells.empty())
+                k = MOVE_UNIFORM;
+            else
+                c = crit_cells.at(ctx->rng(int(crit_cells.size())));
+        }
+        BelId target;
+        Loc t;
+        switch (k) {
+        case MOVE_MEDIAN:
+            if (median_target(c, t))
+                target = random_bel_near(c, t, 1, -1, 16);
+            break;
+        case MOVE_FEASIBLE:
+            if (feasible_target(c, t))
+                target = random_bel_near(c, t, 1, -1, 16);
+            break;
+        default:
+            target = random_bel_for_cell(c);
+        }
+        n_tried[k]++;
+        double reward = 0;
+        if (target == BelId() || target == c->bel)
+            n_nobel[k]++;
+        else if (try_swap_position(c, target)) {
+            n_taken[k]++;
+            reward = std::max(0.0, -last_delta);
+            saved[k] += -last_delta;
+        }
+        q_value[k] += 0.02 * (reward - q_value[k]);
+    }
+
+    void log_directed(const char *what)
+    {
+        log_info("%s:\n", what);
+        for (int k = 0; k < MOVE_TYPES; k++)
+            log_info("  %-16s tried %9ld, no site %8ld, accepted %8ld (%5.2f%%), cost saved %.4f\n", move_name(k), n_tried[k],
+                     n_nobel[k], n_taken[k], n_tried[k] ? 100.0 * n_taken[k] / n_tried[k] : 0.0, saved[k]);
+    }
     bool improved = false;
     int n_move, n_accept;
     int diameter = 35, max_x = 1, max_y = 1;
@@ -1238,6 +1438,8 @@ Placer1Cfg::Placer1Cfg(Context *ctx)
     startTemp = ctx->setting<float>("placer1/startTemp", 1);
     timingFanoutThresh = std::numeric_limits<int>::max();
     timing_driven = ctx->setting<bool>("timing_driven");
+    directed_moves = ctx->setting<bool>("placer1/directedMoves", false);
+    directed_crit = ctx->setting<float>("placer1/directedCrit", 0.8);
     hpwl_scale_x = 1;
     hpwl_scale_y = 1;
 }

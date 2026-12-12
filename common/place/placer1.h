@@ -33,6 +33,12 @@ struct Placer1Cfg
     int timingFanoutThresh;
     bool timing_driven;
     int hpwl_scale_x, hpwl_scale_y;
+    // VPR-style directed moves (placer1/directedMoves): besides the uniform move inside the range limit, a move to the
+    // median of a cell's nets, a move of a critical cell into the region between its most critical driver and sink
+    // (the feasible region), and a uniform move of a critical cell; an epsilon-greedy agent picks among them by the
+    // cost each has recently saved.  Cells are critical at placer1/directedCrit (default 0.8) or above.
+    bool directed_moves = false;
+    float directed_crit = 0.8;
 };
 
 extern bool placer1(Context *ctx, Placer1Cfg cfg);

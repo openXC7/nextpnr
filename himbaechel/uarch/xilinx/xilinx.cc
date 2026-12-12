@@ -84,12 +84,84 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("hold-fix", po::value<std::string>()->implicit_value(""),
                            "after routing, fix hold-time (min-delay) violations: small deficits by a routing "
                            "detour, larger ones by a feedthrough LUT; optional value sets the max passes (default 8)");
+    specific.add_options()("physopt", po::value<std::string>()->implicit_value("1"),
+                           "after placing, re-map the LUTs of the critical paths with ABC for the arrival times the "
+                           "placement gives (physopt.cc); the value is the number of rounds (default 1)");
+    specific.add_options()("physopt-move", po::value<std::string>()->implicit_value(""),
+                           "after placing, move each cell of the critical paths to the free site where its slack is "
+                           "best (physopt_move.cc); the value is rounds[,radius in tiles] (default 40,5)");
+    specific.add_options()("route-probe", po::value<std::string>()->implicit_value(""),
+                           "<iterations>[,<rounds>]: route everything for a few iterations first and move LUTs out of the "
+                           "places still contested (default 8,1)");
+    specific.add_options()("physopt-margin", po::value<std::string>(),
+                           "ns: cells with slack within this of the worst are the critical ones (default 0.5 for physopt, 1 for physopt-move)");
     specific.add_options()("replicate", po::value<std::string>(),
                            "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
                            "group of sinks, where that saves enough wire (replicate.cc; off by default)");
+    specific.add_options()("join-rule", po::value<std::string>(),
+                           "on/off: router2's join rule, a critical arc joins its net's tree only within a delay "
+                           "budget (off by default; on with preplaced)");
+    specific.add_options()("carry-di-share", po::value<std::string>(),
+                           "1: a carry DI net already on a pin of the S LUT passes through the 5LUT, leaving the bypass "
+                           "pin to the flip-flop (on with preplaced-share)");
+    specific.add_options()("carry-both-slices", po::value<std::string>(),
+                           "1: carry chains may sit in a tile's second slice (on with preplaced)");
+    specific.add_options()("carry-di-bypass", po::value<std::string>(),
+                           "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
+    specific.add_options()("ff-routethru", po::value<std::string>(),
+                           "off: never feed a main flip-flop through an idle LUT beside a bypass-fed 5FF");
+    specific.add_options()("lut-pair", po::value<std::string>(),
+                           "1: pair small LUTs that share inputs into the 6LUT and 5LUT of one position before placement");
+    specific.add_options()("ff-o5-pass", po::value<std::string>(),
+                           "1: a fabric-fed flip-flop whose X pin is taken may take its D through the position's idle 5LUT "
+                           "(on with preplaced-share)");
+    specific.add_options()("preplaced-why", po::value<std::string>(),
+                           "with preplaced=: write every refused or unplaced reference cell and the reason to this file");
+    specific.add_options()("carry-co-out", po::value<std::string>(),
+                           "1: a carry net with fabric loads leaves through the CARRY4 CO pin instead of a feed-out stage "
+                           "(on with preplaced-share)");
+    specific.add_options()("carry-cyinit-const", po::value<std::string>(),
+                           "1: a constant carry-in is PRECYINIT's 0/1, leaving AX free (on with preplaced-share)");
+    specific.add_options()("carry-s-keep", po::value<std::string>(),
+                           "1: a LUT (also a LUT6) driving carry S keeps its position, the DI taking the bypass pin "
+                           "(on with preplaced-share)");
+    specific.add_options()("static-stop-overlap", po::value<std::string>(),
+                           "--placer static: logic overlap at which the global placement stops (default 0.1)");
+    specific.add_options()("static-stall-iters", po::value<std::string>(),
+                           "--placer static: stop when the overlap is below 0.2 and has not improved for this many "
+                           "iterations (default 50)");
+    specific.add_options()("static-legaliser", po::value<std::string>(),
+                           "--placer static: logic legaliser, 'strict' (default) or 'window'");
+    specific.add_options()("static-window-macros-first", po::value<std::string>(),
+                           "--placer static, window legaliser: 1 places every macro before the single cells; 0 "
+                           "(default) only the macros spanning tiles");
+    specific.add_options()("sa-directed", po::value<std::string>(),
+                           "on[,C]: the annealer (the refinement after HeAP or the static placer, and --placer sa) adds "
+                           "VPR's directed moves -- median, feasible region and critical-uniform, chosen by an agent -- "
+                           "to its uniform one; C is the criticality from which a cell counts as critical (0.8)");
+    specific.add_options()("static-refine", po::value<std::string>(),
+                           "--placer static: after legalisation 'sa' (default), 'dp', 'dp+sa', 'sa+dp' or 'none'");
+    specific.add_options()("static-dp-passes", po::value<std::string>(),
+                           "--placer static: passes of the detailed optimiser (default 6)");
+    specific.add_options()("static-dp-radius", po::value<std::string>(),
+                           "--placer static: tiles around a cell's optimal region the detailed optimiser tries "
+                           "(default 3)");
+    specific.add_options()("static-timing-weight", po::value<std::string>(),
+                           "--placer static: global placement's timing pull, W[,E[,F]]: a connection is weighted "
+                           "1 + W*crit^E, and a driver counts its loads' criticality on nets under F loads (default 5,2,5)");
+    specific.add_options()("static-delay", po::value<std::string>(),
+                           "--placer static: global placement's delay estimate, 'formula' (default) or 'matrix' (the "
+                           "measured -o delay-matrix the timer uses)");
+    specific.add_options()("static-dp-timing-weight", po::value<std::string>(),
+                           "--placer static: weight of criticality-weighted delay against wirelength in the "
+                           "detailed optimiser, 1 being placer1's balance (default 1)");
+    specific.add_options()("placed-dump", po::value<std::string>(),
+                           "after placement, write every placed cell as <cell>\\t<bel> (the -o preplaced= form)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
+    specific.add_options()("preplaced-share", po::value<std::string>(),
+                           "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -279,6 +351,67 @@ void XilinxImpl::init(Context *ctx)
     }
     init_part_resources();
     init_pr_window();
+    init_pip_avail_tables();
+    // -o ff-routethru=off: never feed a main flip-flop through an idle LUT
+    // (the route-through pips stay in the graph for fabric buffering)
+    if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off")
+        ff_routethru_pips = false;
+    {
+        auto opt = [&](const char *n) {
+            return ctx->args.options.count(n) && ctx->args.options.at(n).as<std::string>() != "0" &&
+                   ctx->args.options.at(n).as<std::string>() != "off";
+        };
+        ff_o5_pass = opt("ff-o5-pass") || (opt("preplaced-share") && !ctx->args.options.count("ff-o5-pass"));
+    }
+    // -o sa-directed=on[,C]: VPR's directed moves in the annealer (placer1.cc)
+    if (ctx->args.options.count("sa-directed")) {
+        const std::string v = ctx->args.options.at("sa-directed").as<std::string>();
+        const std::string mode = v.substr(0, v.find(','));
+        if (mode != "on" && mode != "1" && mode != "off" && mode != "0")
+            log_error("-o sa-directed takes on or off, optionally ',<criticality>' ('%s')\n", v.c_str());
+        if (mode == "on" || mode == "1") {
+            ctx->settings[ctx->id("placer1/directedMoves")] = Property(1);
+            if (v.find(',') != std::string::npos)
+                ctx->settings[ctx->id("placer1/directedCrit")] = Property(v.substr(v.find(',') + 1));
+        }
+    }
+}
+
+void XilinxImpl::init_pip_avail_tables()
+{
+    const auto &types = ctx->chip_info->tile_types;
+    tt_is_clk_bufg_r.assign(types.size(), 0);
+    tt_wire_bufr_path.assign(types.size(), {});
+    tt_pip_through_bufgctrl.assign(types.size(), {});
+    for (int t = 0; t < types.ssize(); t++) {
+        const auto &tt = types[t];
+        const std::string &tts = IdString(tt.type_name).str(ctx);
+        tt_is_clk_bufg_r[t] = boost::starts_with(tts, "CLK_BUFG_TOP_R") || boost::starts_with(tts, "CLK_BUFG_BOT_R");
+        auto &wb = tt_wire_bufr_path[t];
+        wb.assign(tt.wires.size(), 0);
+        for (int w = 0; w < tt.wires.ssize(); w++) {
+            const std::string &d = IdString(tt.wires[w].name).str(ctx);
+            wb[w] = d.find("CK_BUFRCLK") != std::string::npos || d.find("RCLK_BEFORE_DIV") != std::string::npos ||
+                    d.find("RCLK_OUT") != std::string::npos || d.find("RCLK2RCLK") != std::string::npos;
+        }
+        for (int p = 0; p < tt.pips.ssize() && !ff_routethru_pips; p++) {
+            const auto &pd = tt.pips[p];
+            const auto &xd = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+            if (pd.flags == PIP_LUT_ROUTETHRU && (xd.pip_config & 1))
+                ff_routethru_pips = true;
+        }
+        if (!tt_is_clk_bufg_r[t])
+            continue;
+        auto &pb = tt_pip_through_bufgctrl[t];
+        pb.assign(tt.pips.size(), 0);
+        for (int p = 0; p < tt.pips.ssize(); p++) {
+            const std::string &ds = IdString(tt.wires[tt.pips[p].dst_wire].name).str(ctx);
+            const std::string &ss = IdString(tt.wires[tt.pips[p].src_wire].name).str(ctx);
+            pb[p] = boost::starts_with(ds, "CLK_BUFG_BUFGCTRL") && boost::ends_with(ds, "_O") &&
+                    boost::starts_with(ss, "CLK_BUFG_BUFGCTRL") &&
+                    (boost::ends_with(ss, "_I0") || boost::ends_with(ss, "_I1"));
+        }
+    }
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
@@ -500,20 +633,10 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
                 }
             design_has_bufr_valid = true;
         }
-        if (!design_has_bufr) {
-            IdString dst = IdString(chip_tile_info(ctx->chip_info, pip.tile).wires[pip_data.dst_wire].name);
-            const std::string &d = dst.str(ctx);
-            bool drives_bufr_clock_path =
-                    d.find("CK_BUFRCLK") != std::string::npos || d.find("RCLK_BEFORE_DIV") != std::string::npos ||
-                    d.find("RCLK_OUT") != std::string::npos || d.find("RCLK2RCLK") != std::string::npos;
-            if (drives_bufr_clock_path)
-                return true;
-        }
-        IdString tt = IdString(chip_tile_info(ctx->chip_info, pip.tile).type_name);
-        std::string tts = tt.str(ctx);
-        bool tile_is_clk_bufg_r =
-                (boost::starts_with(tts, "CLK_BUFG_TOP_R") || boost::starts_with(tts, "CLK_BUFG_BOT_R"));
-        if (tile_is_clk_bufg_r) {
+        const int tile_type = ctx->chip_info->tile_insts[pip.tile].type;
+        if (!design_has_bufr && tt_wire_bufr_path[tile_type][pip_data.dst_wire])
+            return true;
+        if (tt_is_clk_bufg_r[tile_type]) {
             bool has_bound_bufgctrl = false;
             const auto &tile_data = chip_tile_info(ctx->chip_info, pip.tile);
             for (int32_t i = 0; i < tile_data.bels.ssize(); ++i) {
@@ -532,13 +655,7 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
             // drops that slot's IN_USE/ZINV_CE0/ZINV_S0, so the route-through comes out as a buffer that
             // passes nothing: the net is a constant on hardware (seen as stuck register bits behind a
             // data net that took the global clock spine).
-            IdString dst = IdString(tile_data.wires[pip_data.dst_wire].name);
-            IdString src = IdString(tile_data.wires[pip_data.src_wire].name);
-            const std::string &ds = dst.str(ctx), &ss = src.str(ctx);
-            bool through_bufgctrl = boost::starts_with(ds, "CLK_BUFG_BUFGCTRL") && boost::ends_with(ds, "_O") &&
-                                    boost::starts_with(ss, "CLK_BUFG_BUFGCTRL") &&
-                                    (boost::ends_with(ss, "_I0") || boost::ends_with(ss, "_I1"));
-            if (through_bufgctrl)
+            if (tt_pip_through_bufgctrl[tile_type][pip.index])
                 return true;
         }
     }
@@ -644,8 +761,7 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
         int dest = (extra_data.pip_config & 0x1);
         if (eight == 0)
             return true; // FIXME: conflict with ground
-        if (dest & 0x1)
-            return true; // FIXME: routethru to MUX
+        (void)dest; // bit 0: the pip ends at the flip-flop mux rather than the slice output pin; same LUT either way
         const auto &lts = tile_status[pip.tile].lts;
         if (!lts)
             return false;
@@ -917,7 +1033,20 @@ void XilinxImpl::apply_preplaced(bool verbose)
     std::ifstream in(path);
     if (!in)
         log_error("cannot read preplaced file '%s'\n", path.c_str());
-    int pinned = 0, missing = 0;
+    int pinned = 0, missing = 0, unknown = 0;
+    std::unique_ptr<std::ofstream> why_out;
+    if (verbose && args.options.count("preplaced-why")) {
+        std::string wp = args.options.at("preplaced-why").as<std::string>();
+        why_out = std::make_unique<std::ofstream>(wp, std::ios::trunc);
+        preplaced_why = true;
+        ctx->settings[ctx->id("placer/preplacedWhy")] = Property(wp);
+    }
+    // -o preplaced-share=1: cells the file does not name may be placed beside those it does (a placement taken
+    // from another tool, with no routes to protect)
+    const bool share_tiles = args.options.count("preplaced-share") != 0;
+    if (share_tiles)
+        ctx->settings[ctx->id("placer/dropBadConstraints")] = Property(1);
+    dict<std::string, BelId> by_site_name;
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -933,14 +1062,35 @@ void XilinxImpl::apply_preplaced(bool verbose)
             missing++;
             continue;
         }
-        // A routed JSON names a site's bel "<site>/<bel>" (NEXTPNR_BEL, which
-        // routing_dump.py copies): it is a BEL attribute like any other, resolved
-        // and checked after placement.
         const std::string reference_bel = line.substr(tab + 1);
-        const std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel);
+        std::string bel_name = reference_bel;
+        // "<site>/<bel>" (SLICE_X78Y134/A6LUT), the form Vivado and NEXTPNR_BEL use, as well as the bel's own name
+        if (ctx->getBelByNameStr(bel_name) == BelId()) {
+            if (by_site_name.empty())
+                for (auto bel : ctx->getBels()) {
+                    SiteIndex si = get_bel_site(bel);
+                    if (si.site >= 0 && si.site < int32_t(tile_extra_data(si.tile)->sites.ssize()))
+                        by_site_name[get_site_bel_name(bel).str(ctx)] = bel;
+                }
+            auto found = by_site_name.find(bel_name);
+            if (found == by_site_name.end()) {
+                if (verbose && unknown < 40)
+                    log_info("Pre-placed: no bel '%s' (for cell '%s')\n", bel_name.c_str(), line.substr(0, tab).c_str());
+                if (why_out)
+                    *why_out << "refused\t" << it->second->type.c_str(ctx) << "\t" << line.substr(0, tab) << "\t" << bel_name
+                             << "\tno such bel\t-\t\n";
+                unknown++;
+                continue;
+            }
+            bel_name = ctx->nameOfBel(found->second);
+        }
         it->second->attrs[ctx->id("BEL")] = bel_name;
-        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         pinned++;
+        if (share_tiles)
+            continue;
+        // A reference build's own placement is a requirement, checked after placement like a BEL attribute; one
+        // taken from another tool (preplaced-share) is taken where legal, so its cells may end elsewhere.
+        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         // The pinned cells' tiles are theirs alone: a new cell placed beside
         // them would need site routing (bypass pins, output muxes) the
         // reference routes may already lock, and the router cannot rip those up.
@@ -949,9 +1099,26 @@ void XilinxImpl::apply_preplaced(bool verbose)
         if (bel_name_resolved)
             frozen_tiles.insert(bel.tile);
     }
+    if (why_out) {
+        // the cells the reference does not place at all: the packer's own (feed-throughs, duplicates) and any
+        // the name matching missed
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->attrs.count(id_BEL) || ci->bel != BelId() || ci->isPseudo())
+                continue;
+            const std::string n = ci->name.str(ctx);
+            const char *kind = n.find("$LUT$") != std::string::npos   ? "packer feed-through LUT"
+                               : n.find("_DUP") != std::string::npos  ? "packer duplicate LUT"
+                               : n.find("$o5pass") != std::string::npos ? "packer 5LUT pass"
+                               : n.find('$') != std::string::npos      ? "packer-made cell"
+                                                                        : "netlist cell not named in the reference";
+            *why_out << "unplaced\t" << ci->type.c_str(ctx) << "\t" << n << "\t-\t" << kind << "\t"
+                     << (ci->cluster != ClusterId() ? ci->cluster.str(ctx) : std::string("-")) << "\t\n";
+        }
+    }
     if (verbose)
-        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design; %d tile(s) closed to other cells.\n",
-                 pinned, missing, int(frozen_tiles.size()));
+        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design, %d with an unknown bel; %d tile(s) closed to other cells.\n",
+                 pinned, missing, unknown, int(frozen_tiles.size()));
 }
 
 // -o holdbufs=<file>: one line per port a hold-fix feedthrough buffer of the
@@ -1225,10 +1392,29 @@ void XilinxImpl::postPlace()
     }
     refine_sparse_bels();
     replicate_merged_ffs();
+    // Critical paths after placement: pull their cells together, re-map their logic for the arrival times that
+    // gives, and settle the new LUTs.
+    physopt_move();
+    if (ctx->args.options.count("physopt")) {
+        physopt_remap();
+        physopt_move();
+    }
     fixup_placement();
     ctx->assignArchInfo();
     check_user_bels();
     place_metrics(); // -o place-metrics: measures, changes nothing
+    // -o placed-dump=<file>: every placed cell as "<cell>\t<bel>", the form -o preplaced= reads, so a placement can
+    // be replayed to try the router alone on it
+    if (ctx->args.options.count("placed-dump")) {
+        std::ofstream out(ctx->args.options.at("placed-dump").as<std::string>());
+        int n = 0;
+        for (auto &cell : ctx->cells)
+            if (cell.second->bel != BelId()) {
+                out << cell.first.str(ctx) << "\t" << ctx->nameOfBel(cell.second->bel) << "\n";
+                ++n;
+            }
+        log_info("placed-dump: %d cells written\n", n);
+    }
 }
 
 void XilinxImpl::configureRouter2(Router2Cfg &cfg)
@@ -1238,6 +1424,8 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    // an initial routing, and a placement change where it overflows (-o route-probe)
+    relieve_overflow(cfg);
 }
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
@@ -1280,6 +1468,41 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 
 void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
+    {
+        auto opt = [&](const char *name) -> const std::string * {
+            return ctx->args.options.count(name) ? &ctx->args.options.at(name).as<std::string>() : nullptr;
+        };
+        if (auto v = opt("static-stop-overlap"))
+            cfg.stop_overlap = std::stof(*v);
+        if (auto v = opt("static-stall-iters"))
+            cfg.stall_iters = std::stoi(*v);
+        if (auto v = opt("static-legaliser")) {
+            if (*v != "strict" && *v != "window")
+                log_error("unknown static placer legaliser '%s' (strict or window)\n", v->c_str());
+            cfg.legaliser = *v;
+        }
+        if (auto v = opt("static-window-macros-first"))
+            cfg.window_small_macros_with_cells = (*v == "0");
+        if (auto v = opt("static-refine"))
+            cfg.refine = *v;
+        if (auto v = opt("static-dp-passes"))
+            cfg.dp_passes = std::stoi(*v);
+        if (auto v = opt("static-dp-radius"))
+            cfg.dp_radius = std::stoi(*v);
+        if (auto v = opt("static-dp-timing-weight"))
+            cfg.dp_timing_weight = std::stof(*v);
+        if (auto v = opt("static-timing-weight")) {
+            std::vector<std::string> f;
+            size_t a = 0, b;
+            while ((b = v->find(',', a)) != std::string::npos) { f.push_back(v->substr(a, b - a)); a = b + 1; }
+            f.push_back(v->substr(a));
+            cfg.timing_weight = std::stof(f.at(0));
+            if (f.size() > 1) cfg.timing_exp = std::stof(f.at(1));
+            if (f.size() > 2) cfg.timing_drv_fanout = std::stoi(f.at(2));
+            log_info("static placer: timing weight 1 + %g*crit^%g, driver fanout under %d\n", cfg.timing_weight,
+                     cfg.timing_exp, cfg.timing_drv_fanout);
+        }
+    }
     cfg.hpwl_scale_x = 2;
     cfg.hpwl_scale_y = 1;
 
@@ -1292,10 +1515,19 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     cfg.timing_mx = 25;
     cfg.timing_my = 50;
 
-    cfg.predict_delay = [](Context *ctx, const PlacerStaticCfg &cfg, Loc src_loc, IdString src_pin, Loc dst_loc,
-                           IdString dst_pin) -> delay_t {
+    const bool use_matrix = ctx->args.options.count("static-delay") &&
+                            ctx->args.options.at("static-delay").as<std::string>() == "matrix";
+    if (use_matrix)
+        log_info("static placer: global placement takes its delays from the measured delay matrix\n");
+    cfg.predict_delay = [this, use_matrix](Context *ctx, const PlacerStaticCfg &cfg, Loc src_loc, IdString src_pin,
+                                           Loc dst_loc, IdString dst_pin) -> delay_t {
         if (dst_pin == id_CIN && src_pin == id_CO3)
             return 0;
+        if (use_matrix) {
+            delay_t m = delay_matrix_lookup(dst_loc.x - src_loc.x, dst_loc.y - src_loc.y);
+            if (m >= 0)
+                return m;
+        }
         // TODO: improve sophistication here based on old nextpnr-xilinx code
         int dist_x = std::abs(dst_loc.x - src_loc.x), dist_y = std::abs(dst_loc.y - src_loc.y);
         return 500 + 12 * (2 * std::max(dist_y - 6, 0) + 4 * std::min(dist_y, 6) + std::max(dist_x - 12, 0) +
@@ -1348,6 +1580,12 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
         comb.bel_area[id_DSP48E1_DSP48E1] = StaticRect(1.0f, 3.0f);
         comb.spacer_rect = StaticRect(1.0f, 3.0f);
     }
+    cfg.is_restricted_cell = [this](Context *ctx, const CellInfo *ci) -> bool {
+        if (ci->type != id_SLICE_LUTX)
+            return false;
+        auto tags = get_tags(ci);
+        return tags->lut.is_memory || tags->lut.is_srl;
+    };
     cfg.get_cell_area_override = [this](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
         if (ci->type != id_SLICE_LUTX)
             return {};
@@ -2125,6 +2363,12 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
+            // DI inputs on the bypass pin (pack_carry): the pin is then this
+            // net's for the whole position
+            const int di_bypass = int_or_default(ci->params, id_DI_BYPASS, 0);
+            for (int i = 0; i < 4; i++)
+                if (di_bypass & (1 << i))
+                    ct.carry.x_sigs[i] = ci->getPort(ctx->idf("DI%d", i)); // the bel pin name by now
         } else if (ci->type == id_RAMB18E1_RAMB18E1 || ci->type == id_RAMB36E1_RAMB36E1) {
             bool read_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
                               int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 36) ||
@@ -2208,6 +2452,8 @@ bool XilinxImpl::is_general_routing(WireId wire) const
 
 void XilinxImpl::find_source_sink_locs()
 {
+    pin_loc_idx.assign(ctx->getWireDenseCount(), -1);
+    pin_locs.clear();
     for (auto &net : ctx->nets) {
         NetInfo *ni = net.second.get();
         for (auto &usr : ni->users) {
@@ -2215,7 +2461,7 @@ void XilinxImpl::find_source_sink_locs()
             if (bel == BelId() || is_logic_tile(bel))
                 continue; // don't need to do this for logic bels, which are always next to their INT
             WireId sink = ctx->getNetinfoSinkWire(ni, usr, 0);
-            if (sink == WireId() || sink_locs.count(sink))
+            if (sink == WireId() || (pin_loc(sink) && pin_loc(sink)->has_sink))
                 continue;
             std::queue<WireId> visit;
             dict<WireId, WireId> backtrace;
@@ -2231,13 +2477,17 @@ void XilinxImpl::find_source_sink_locs()
                 if (is_general_routing(cursor)) {
                     Loc loc(0, 0, 0);
                     tile_xy(ctx->chip_info, cursor.tile, loc.x, loc.y);
-                    sink_locs[sink] = loc;
-
+                    auto set_sink = [&](WireId w) {
+                        PinLoc &pl = pin_loc_for(w);
+                        if (!pl.has_sink) {
+                            pl.has_sink = true;
+                            pl.sink = loc;
+                        }
+                    };
+                    set_sink(sink);
                     while (backtrace.count(cursor)) {
                         cursor = backtrace.at(cursor);
-                        if (!sink_locs.count(cursor)) {
-                            sink_locs[cursor] = loc;
-                        }
+                        set_sink(cursor);
                     }
 
                     break;
@@ -2257,7 +2507,7 @@ void XilinxImpl::find_source_sink_locs()
             if (bel == BelId() || is_logic_tile(bel))
                 continue; // don't need to do this for logic bels, which are always next to their INT
             WireId source = ctx->getNetinfoSourceWire(ni);
-            if (source == WireId() || source_locs.count(source))
+            if (source == WireId() || (pin_loc(source) && pin_loc(source)->has_source))
                 continue;
             std::queue<WireId> visit;
             dict<WireId, WireId> backtrace;
@@ -2276,13 +2526,17 @@ void XilinxImpl::find_source_sink_locs()
                 if (is_general_routing(cursor)) {
                     Loc loc(0, 0, 0);
                     tile_xy(ctx->chip_info, cursor.tile, loc.x, loc.y);
-                    source_locs[source] = loc;
-
+                    auto set_source = [&](WireId w) {
+                        PinLoc &pl = pin_loc_for(w);
+                        if (!pl.has_source) {
+                            pl.has_source = true;
+                            pl.source = loc;
+                        }
+                    };
+                    set_source(source);
                     while (backtrace.count(cursor)) {
                         cursor = backtrace.at(cursor);
-                        if (!source_locs.count(cursor)) {
-                            source_locs[cursor] = loc;
-                        }
+                        set_source(cursor);
                     }
 
                     break;
@@ -2305,10 +2559,10 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
     tile_xy(ctx->chip_info, src.tile, sx, sy);
     tile_xy(ctx->chip_info, dst.tile, dx, dy);
     auto src_type = ctx->getWireType(src);
-    auto fnd_src = source_locs.find(src);
-    if (fnd_src != source_locs.end()) {
-        sx = fnd_src->second.x;
-        sy = fnd_src->second.y;
+    const PinLoc *src_pl = pin_loc_idx.empty() ? nullptr : pin_loc(src);
+    if (src_pl && src_pl->has_source) {
+        sx = src_pl->source.x;
+        sy = src_pl->source.y;
     } else {
         if (src_type.in(id_DOUBLE, id_BENTQUAD, id_HQUAD, id_VQUAD)) {
             for (auto pip : ctx->getPipsDownhill(src)) {
@@ -2317,10 +2571,11 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
             }
         }
     }
-    auto fnd_snk = sink_locs.find(dst);
-    if (fnd_snk != sink_locs.end()) {
-        dx = fnd_snk->second.x;
-        dy = fnd_snk->second.y;
+    const PinLoc *dst_pl = pin_loc_idx.empty() ? nullptr : pin_loc(dst);
+    const bool dst_is_pin = dst_pl && dst_pl->has_sink;
+    if (dst_is_pin) {
+        dx = dst_pl->sink.x;
+        dy = dst_pl->sink.y;
     } else {
         auto dst_type = ctx->getWireType(dst);
         if (dst_type.in(id_DOUBLE, id_BENTQUAD, id_HQUAD, id_VQUAD)) {
@@ -2346,7 +2601,7 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
                20 * std::max(dist_y - 6, 0) + 300;
         base = (base * 3) / 2; // xc7
     }
-    if (fnd_snk != sink_locs.end())
+    if (dst_is_pin)
         base += 1000;
     bool same_tile = dx == sx && dy == sy;
     if (src_type == id_NODE_PINFEED && same_tile)
@@ -2416,13 +2671,13 @@ BoundingBox XilinxImpl::getRouteBoundingBox(WireId src, WireId dst) const
     tile_xy(ctx->chip_info, dst.tile, dx, dy);
     expand(dx, dy);
 
-    auto fnd_src = source_locs.find(src);
-    if (fnd_src != source_locs.end()) {
-        expand(fnd_src->second.x, fnd_src->second.y);
-    }
-    auto fnd_snk = sink_locs.find(dst);
-    if (fnd_snk != sink_locs.end()) {
-        expand(fnd_snk->second.x, fnd_snk->second.y);
+    if (!pin_loc_idx.empty()) {
+        const PinLoc *sp = pin_loc(src);
+        if (sp && sp->has_source)
+            expand(sp->source.x, sp->source.y);
+        const PinLoc *dp = pin_loc(dst);
+        if (dp && dp->has_sink)
+            expand(dp->sink.x, dp->sink.y);
     }
     return {x0 - 2, y0 - 2, x1 + 2, y1 + 2};
 }

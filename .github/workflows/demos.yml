@@ -19,6 +19,10 @@
 #     placer timeouts, and cell shapes no small design instantiates.  A
 #     stretch failure is a bug report, not a merge blocker.
 #
+#   The stretch tier also holds the random-graph congestion scale
+#     (random-graph-w*): small, but what they report is the placement's
+#     congestion, held under a ceiling, rather than a bitstream.
+#
 #   manual -- the `manual` job at the end: stretch entries too long to run
 #     on every push (vc707-heavyhash4, about six hours).  They run only on a
 #     workflow_dispatch with the `manual` input ticked, with the same steps
@@ -113,7 +117,7 @@ on:
   workflow_dispatch:
     inputs:
       manual:
-        description: Also run the manual-only entries (vc707-heavyhash4, about 6 h)
+        description: Also run the manual-only entries (vc707-heavyhash4, about 6 h; selector-s1..s3, 3-4 h each)
         type: boolean
         default: false
 
@@ -675,6 +679,63 @@ jobs:
             timeout: 120
             pnr_flags: --placer-heap-timingweight 60 --placer-heap-congestion-spread --freq 25
 
+          # A random graph of 16,384 LUT6s, each reading six flip-flops within
+          # a window of W cells: a congestion scale with one knob, failing in
+          # minutes the way the large SoCs fail in hours.  Vivado routes W=64
+          # and W=256 in about two minutes with no tile over RUDY demand 300,
+          # and W=1024 in 30 minutes; nextpnr routes W=64 and leaves 15% and
+          # 67% of the cells of W=256 and W=1024 in tiles over 300, and their
+          # routes do not converge.  Those two are placed only, and the
+          # place-metrics congestion figures are held under a ceiling a little
+          # above today's, with Vivado's printed beside them as the target.
+          # Lower the ceilings as the placer improves.  See its README.
+          - name: random-graph-w64
+            tier: stretch
+            source: congestion
+            design: random-graph
+            netlist: random_graph_w64.json.gz
+            xdc: random_graph.xdc
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 90
+            fom_hot_max: 1.0
+            fom_over250_max: 1.0
+            ref_hot: 0.0
+            ref_over250: 0.0
+
+          - name: random-graph-w256
+            tier: stretch
+            source: congestion
+            design: random-graph
+            netlist: random_graph_w256.json.gz
+            xdc: random_graph.xdc
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+            place_only: true
+            fom_hot_max: 18
+            fom_over250_max: 25
+            ref_hot: 0.0
+            ref_over250: 0.0
+
+          - name: random-graph-w1024
+            tier: stretch
+            source: congestion
+            design: random-graph
+            netlist: random_graph_w1024.json.gz
+            xdc: random_graph.xdc
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+            place_only: true
+            fom_hot_max: 72
+            fom_over250_max: 110
+            ref_hot: 30.6
+            ref_over250: 33.7
+
     steps: &demo-steps
       - uses: actions/checkout@v4
         with:
@@ -1107,6 +1168,82 @@ jobs:
             --max-worst ${{ matrix.fom_max_worst }} --max-p95 ${{ matrix.fom_max_p95 }} \
             "${{ matrix.name }}=${{ matrix.name }}_placement.json"
 
+      # ---------------- source: congestion (stretch) ----------------
+
+      # The random-graph congestion scale.  Placed with the gate's flags and
+      # -o place-metrics, whose "fom:" line carries the congestion figures;
+      # an entry with place_only stops there (its route does not converge
+      # today), the others are routed and assembled like any netlist entry.
+      - name: Place and route (congestion)
+        if: matrix.source == 'congestion'
+        env:
+          EX: nextpnr/himbaechel/uarch/xilinx/examples/${{ matrix.design }}
+        run: |
+          set -o pipefail
+          gunzip -c "$EX/${{ matrix.netlist }}" > "${{ matrix.name }}.json"
+          if [ "${{ matrix.place_only }}" = "true" ]; then
+            outputs="--no-route"
+          else
+            outputs="-o fasm=${{ matrix.name }}.fasm -o placement=${{ matrix.name }}_placement.json --router router2 -o hold-fix"
+          fi
+          ./build/nextpnr-himbaechel \
+            --device ${{ matrix.part }} \
+            -o xdc="$EX/${{ matrix.xdc }}" \
+            --json "${{ matrix.name }}.json" \
+            -o place-metrics=fom.txt --threads 4 \
+            --timing-allow-fail $outputs $PNR_PLACER_FLAGS 2>&1 | tee pnr.log
+          grep -E "Max frequency|place-metrics:" pnr.log | tail -4 || true
+
+      # Congestion against a ceiling.  The ceilings sit a little above what
+      # the placer does today, so a change that makes congestion worse fails
+      # (non-blocking, like every stretch entry) and one that improves it
+      # shows in the log next to Vivado's figure for the same netlist.
+      - name: Congestion figure of merit
+        if: matrix.source == 'congestion'
+        env:
+          HOT_MAX: ${{ matrix.fom_hot_max }}
+          OVER_MAX: ${{ matrix.fom_over250_max }}
+          REF_HOT: ${{ matrix.ref_hot }}
+          REF_OVER: ${{ matrix.ref_over250 }}
+        run: |
+          sed -n '/^== 4\./,$p' fom.txt | grep -v '^#\|^[0-9]' | head -20
+          python - <<'EOF'
+          import os, re, sys
+          line = next((l for l in open("fom.txt") if l.startswith("fom:")), None)
+          if line is None:
+              sys.exit("::error::no 'fom:' line in the place-metrics report")
+          f = dict(re.findall(r"(\w+) ([-0-9.]+)", line))
+          hot, over = float(f["hot"]), float(f["over250"])
+          print(f"cells in tiles over RUDY 300: {hot:.2f}%  (ceiling {os.environ['HOT_MAX']}%, Vivado {os.environ['REF_HOT']}%)")
+          print(f"RUDY overflow over 250 per cell: {over:.2f}  (ceiling {os.environ['OVER_MAX']}, Vivado {os.environ['REF_OVER']})")
+          print(f"winding of the worst paths: tortuosity {f['tort']}, reversals {f['revs']}, turning {f['turn']}; estimated Fmax {f['fmax']} MHz")
+          bad = []
+          if hot > float(os.environ["HOT_MAX"]):
+              bad.append(f"hot {hot:.2f}% over the ceiling {os.environ['HOT_MAX']}%")
+          if over > float(os.environ["OVER_MAX"]):
+              bad.append(f"over250 {over:.2f} over the ceiling {os.environ['OVER_MAX']}")
+          if bad:
+              sys.exit("::error::congestion got worse: " + "; ".join(bad))
+          EOF
+
+      # ---------------- source: selector (manual) ----------------
+
+      # Which placement an outer loop should route: eight placements of
+      # legend64_sonata at one seed, ranked by the routability figures of
+      # merit and by the Fmax estimate, and the two picks routed (and the
+      # directed-move candidate, reported only).  Fails if the routability
+      # ranking's pick routed worse than the estimate's; the recorded
+      # figures are printed beside the new ones.  See
+      # examples/sonata-photoframe/selector/README.md.
+      - name: Place, rank and route (selector)
+        if: matrix.source == 'selector'
+        env:
+          EX: nextpnr/himbaechel/uarch/xilinx/examples/${{ matrix.design }}
+          ROUTE_TIMEOUT: 45m
+        run: |
+          free -h
+          "$EX/selector/run.sh" "$PWD/build/nextpnr-himbaechel" "${{ matrix.seed }}" selector-out
+
       # ---------------- common: assemble ----------------
 
       # An entry may produce FASM the database cannot assemble.  Those are
@@ -1115,7 +1252,7 @@ jobs:
       # nothing currently uses it, and it should be brought into line the
       # first time something does.
       - name: FASM to frames to bitstream
-        if: matrix.source != 'demo-project' && env.PNR_KNOWN_FAILURE != '1'
+        if: matrix.source != 'demo-project' && !matrix.place_only && env.PNR_KNOWN_FAILURE != '1'
         env:
           PYTHONPATH: ${{ github.workspace }}/prjxray
         run: |
@@ -1283,6 +1420,9 @@ jobs:
           path: |
             ${{ matrix.name }}.fasm
             ${{ matrix.name }}.bit
+            fom.txt
+            selector-out/*/metrics.txt
+            selector-out/*/*.log
           if-no-files-found: warn
 
   # Entries too long for every push; see "manual" under TIERS.  The steps are
@@ -1324,4 +1464,43 @@ jobs:
             timeout: 360
             pnr_flags: --placer-heap-beta 0.7 --placer-heap-congestion-spread -o replicate=off
 
+          # The placement selector at seeds 1-3 (examples/sonata-photoframe/
+          # selector): eight placements, then up to three 45-minute routes,
+          # about 3-4 hours on a hosted runner.  Placed only in the sense of
+          # the gate: nothing is assembled.
+          - &selector
+            name: selector-s1
+            tier: stretch
+            source: selector
+            design: sonata-photoframe
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 330
+            place_only: true
+            seed: 1
+          - <<: *selector
+            name: selector-s2
+            seed: 2
+          - <<: *selector
+            name: selector-s3
+            seed: 3
+
     steps: *demo-steps
+
+  # The selector's recorded results (examples/sonata-photoframe/selector):
+  # seconds, on every pull request.  rank --recorded (C++, on
+  # common/place/fom_rank.h) ranks the 24 recorded
+  # placements again and fails if the picks are no longer the ones picks.txt
+  # names -- a change to the ranking rules, or to results.tsv, has to say what
+  # it does to them.
+  selector-recorded:
+    name: selector / recorded
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rank the recorded placements again
+        run: |
+          d=himbaechel/uarch/xilinx/examples/sonata-photoframe/selector
+          c++ -std=c++17 -O2 -Wall -Icommon/place "$d/rank.cc" -o rank
+          ./rank --recorded "$d"
