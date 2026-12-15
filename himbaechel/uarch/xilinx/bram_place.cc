@@ -393,8 +393,11 @@ void XilinxImpl::replace_around_brams()
                 ctx->bindBel(first_place.at(ci->name).first, ci, first_place.at(ci->name).second);
         };
     const bool groups_not_placed = !place_brams_by_group();
-    if (groups_not_placed)
+    if (groups_not_placed) {
+        // no block RAM moved, so there is no second placement to weigh against the first
+        restore.f = nullptr;
         return;
+    }
     // Everything else the placer put down is placed again around them
     int lifted = 0;
     for (auto &cell : ctx->cells) {
