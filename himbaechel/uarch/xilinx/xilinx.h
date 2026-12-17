@@ -289,6 +289,18 @@ struct XilinxImpl : HimbaechelAPI
     // X_ORIG_PORT_A1 to A6 as this context's ids: getCellDelay looks a LUT's inputs up by them.
     IdString x_orig_port_ids[6];
     void fixup_hold();
+    // A register-to-register arc on one global clock net, with its hold slack (see hold_fix.cc)
+    struct RegisterArcHold
+    {
+        IdString net;
+        std::pair<IdString, IdString> from, to; // cell, port
+        delay_t launch_clock, capture_clock, clock_to_out, route, hold, slack; // route: the path's routes and cells
+        int levels;                                                            // combinational cells on the path
+        bool crosses_regions;
+    };
+    std::vector<RegisterArcHold> register_arc_holds(delay_t crossing_margin) const;
+    void dump_register_arc_holds(const std::string &path, delay_t crossing_margin) const;
+    double hold_region_margin_ns() const;               // -o hold-region-margin, or its default
     BelId place_hold_buffer(CellInfo *buf, Loc origin); // a bel for a hold-fix buffer near origin (tests call it directly)
     // Lengthen the routing to one sink of a net by extra_delay, by at most max_overshoot more, with no cell (tests call
     // it directly)
@@ -391,15 +403,21 @@ struct XilinxImpl : HimbaechelAPI
     {
         const char *die;
         delay_t ps_per_region_row, ps_per_10_columns, bram_clock_pin_ps, flat_route_ps;
+        // bram-place's second placement was measured on this die (it gates itself on that, not on the rates)
+        bool bram_place_measured;
     };
     ClockTreeRates ct_rates{};
-    bool ct_enabled = false;
+    bool ct_enabled = false;  // the rates apply: the die is measured, or -o clock-tree=force
+    bool ct_geometry = false; // the region rows and the spine are known (any die with CLK_HROW tiles)
     int ct_spine_x = -1;
     float ct_centre_y = 0;
     std::vector<int> ct_region_rows; // the centre (HROW) row of each clock region row
+    dict<int, int> ct_spine_x_of_row; // the HROW column of each of those rows
     pool<IdString> ct_bufg_bel_types;
     void init_clock_tree();
-    bool clock_rates_measured() const;
+    bool bram_place_measured() const;
+    // 2 * region row + side of the spine, or -1; two cells are in one clock region when it is equal
+    int clock_region_of(BelId bel) const;
     bool is_global_clock_bel(BelId bel) const;
     delay_t clock_tree_delay_at(int x, int y, bool bram_clock_pin) const;
     delay_t clock_tree_delay(BelId sink) const;

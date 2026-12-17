@@ -31,6 +31,7 @@ set(SOURCES
 set(TEST_SOURCES
     tests/bel_bucket_test.cc
     tests/clock_edge_test.cc
+    tests/clock_region_test.cc
     tests/fasm_test.cc
     tests/hold_buffer_test.cc
     tests/hold_detour_test.cc

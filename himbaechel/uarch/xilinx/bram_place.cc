@@ -100,7 +100,7 @@ bool XilinxImpl::place_brams_by_group()
     // often Fmax; both are measured on the xc7vx485t only.  Elsewhere the skew
     // term would be zero and the pass is untested, so it is left out unless
     // forced, as the clock model is.
-    const bool unmeasured_and_not_forced = mode != "force" && !clock_rates_measured();
+    const bool unmeasured_and_not_forced = mode != "force" && !bram_place_measured();
     if (unmeasured_and_not_forced) {
         log_info("bram-place: no clock delays measured for %s, block RAMs keep the heap placement "
                  "(-o bram-place=force to run it)\n",

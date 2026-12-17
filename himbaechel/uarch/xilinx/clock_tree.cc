@@ -60,14 +60,20 @@ const XilinxImpl::ClockTreeRates clock_tree_rates[] = {
         // the common path pessimism removal: that difference is on-chip-variation pessimism (launch early, capture
         // late on the shared clock path), which a single delay per wire does not have.  At 430 every FF->BRAM data
         // input of a large design failed hold by ~0.25 ns and -o hold-fix could not route its buffers.
-        {"xc7vx485t", 170, 17, 60, 762},
+        {"xc7vx485t", 170, 17, 60, 762, true},
+        // xc7a50t-2, tools/clock_skew's design (six flip-flops of every slice and every block RAM of the die on
+        // eight BUFGs, each BUFG giving the same tree to 3 ps), Vivado 2020.1, slow corner max: 144 ps a region row,
+        // 16.6 ps per 10 columns; a block RAM's effective skew in one region +49 ps (fast hold) to +66 ps (slow
+        // setup), so the xc7vx485t's 60 stands.  The BUFGs sit between region rows Y0 and Y1.  nextpnr routes a
+        // global clock sink here in 706 ps.
+        {"xc7a50t", 144, 17, 60, 706, false},
 };
 } // namespace
 
-bool XilinxImpl::clock_rates_measured() const
+bool XilinxImpl::bram_place_measured() const
 {
     for (const auto &r : clock_tree_rates) {
-        const bool die_is_measured = chipdb_die == r.die;
+        const bool die_is_measured = chipdb_die == r.die && r.bram_place_measured;
         if (die_is_measured)
             return true;
     }
@@ -76,6 +82,42 @@ bool XilinxImpl::clock_rates_measured() const
 
 void XilinxImpl::init_clock_tree()
 {
+    // The geometry: every die has it, measured or not; the clock region of a cell (clock_region_of) needs only this
+    std::vector<int> bufg_rows;
+    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+        const std::string prefix = IdString(tile_extra_data(tile)->name_prefix).str(ctx);
+        int x, y;
+        tile_xy(ctx->chip_info, tile, x, y);
+        const bool is_hrow = prefix.rfind("CLK_HROW_", 0) == 0;
+        const bool is_bufg = prefix.rfind("CLK_BUFG_TOP", 0) == 0 || prefix.rfind("CLK_BUFG_BOT", 0) == 0;
+        if (is_hrow) {
+            ct_region_rows.push_back(y);
+            ct_spine_x = x;
+            ct_spine_x_of_row[y] = x; // a multi-SLR die need not have one spine column for all its rows
+        }
+        if (is_bufg)
+            bufg_rows.push_back(y);
+    }
+    std::sort(ct_region_rows.begin(), ct_region_rows.end());
+    ct_region_rows.erase(std::unique(ct_region_rows.begin(), ct_region_rows.end()), ct_region_rows.end());
+    const bool device_has_a_clock_tree = !ct_region_rows.empty() && !bufg_rows.empty() && ct_spine_x >= 0;
+    if (!device_has_a_clock_tree) {
+        log_info("clock-tree: no CLK_HROW/CLK_BUFG tiles, global clocks keep their routed delay\n");
+        return;
+    }
+    int sum = 0;
+    for (int y : bufg_rows)
+        sum += y;
+    ct_centre_y = float(sum) / bufg_rows.size();
+    for (auto bel : ctx->getBels()) {
+        const std::string type = ctx->getBelType(bel).str(ctx);
+        const bool is_bufgctrl = type.rfind("BUFGCTRL", 0) == 0;
+        if (is_bufgctrl)
+            ct_bufg_bel_types.insert(ctx->getBelType(bel));
+    }
+    ct_geometry = true;
+
+    // The delays: on a die whose rates are measured, or forced
     std::string mode =
             ctx->args.options.count("clock-tree") ? ctx->args.options.at("clock-tree").as<std::string>() : "on";
     const bool mode_is_off = mode == "off";
@@ -99,41 +141,30 @@ void XilinxImpl::init_clock_tree()
         log_warning("clock-tree: no clock delays measured for %s, using %s's\n", chipdb_die.c_str(), rates->die);
     }
     ct_rates = *rates;
-    std::vector<int> bufg_rows;
-    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
-        const std::string prefix = IdString(tile_extra_data(tile)->name_prefix).str(ctx);
-        int x, y;
-        tile_xy(ctx->chip_info, tile, x, y);
-        const bool is_hrow = prefix.rfind("CLK_HROW_", 0) == 0;
-        const bool is_bufg = prefix.rfind("CLK_BUFG_TOP", 0) == 0 || prefix.rfind("CLK_BUFG_BOT", 0) == 0;
-        if (is_hrow) {
-            ct_region_rows.push_back(y);
-            ct_spine_x = x;
-        }
-        if (is_bufg)
-            bufg_rows.push_back(y);
-    }
-    std::sort(ct_region_rows.begin(), ct_region_rows.end());
-    ct_region_rows.erase(std::unique(ct_region_rows.begin(), ct_region_rows.end()), ct_region_rows.end());
-    const bool device_has_a_clock_tree = !ct_region_rows.empty() && !bufg_rows.empty() && ct_spine_x >= 0;
-    if (!device_has_a_clock_tree) {
-        log_info("clock-tree: no CLK_HROW/CLK_BUFG tiles, global clocks keep their routed delay\n");
-        return;
-    }
-    int sum = 0;
-    for (int y : bufg_rows)
-        sum += y;
-    ct_centre_y = float(sum) / bufg_rows.size();
-    for (auto bel : ctx->getBels()) {
-        const std::string type = ctx->getBelType(bel).str(ctx);
-        const bool is_bufgctrl = type.rfind("BUFGCTRL", 0) == 0;
-        if (is_bufgctrl)
-            ct_bufg_bel_types.insert(ctx->getBelType(bel));
-    }
     ct_enabled = true;
     ctx->settings[ctx->id("timing/clockSkew")] = Property(1, 1);
     log_info("clock-tree: %s, %d clock region rows, spine at x=%d, BUFGs at y=%.1f\n", ct_rates.die,
              int(ct_region_rows.size()), ct_spine_x, ct_centre_y);
+}
+
+int XilinxImpl::clock_region_of(BelId bel) const
+{
+    const bool unknown = !ct_geometry || bel == BelId();
+    if (unknown)
+        return -1;
+    int x, y;
+    tile_xy(ctx->chip_info, bel.tile, x, y);
+    // the region row whose HROW row is nearest, and the side of the spine: the HROW drives each side's HCLK rows
+    int row_index = 0;
+    for (int i = 0; i < int(ct_region_rows.size()); i++) {
+        const bool nearer = std::abs(ct_region_rows.at(i) - y) < std::abs(ct_region_rows.at(row_index) - y);
+        if (nearer)
+            row_index = i;
+    }
+    const auto row_spine = ct_spine_x_of_row.find(ct_region_rows.at(row_index));
+    const int spine_x = row_spine != ct_spine_x_of_row.end() ? row_spine->second : ct_spine_x;
+    const bool right_of_spine = x > spine_x;
+    return 2 * row_index + (right_of_spine ? 1 : 0);
 }
 
 bool XilinxImpl::is_global_clock_bel(BelId bel) const

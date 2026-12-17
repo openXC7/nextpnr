@@ -140,6 +140,12 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("sparse-refine", po::value<std::string>(),
                            "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
                            "that shortens their nets most (off by default)");
+    specific.add_options()("hold-region-margin", po::value<double>(),
+                           "hold (ns) hold-fix keeps on a register-to-register arc between two clock regions, over "
+                           "its slack as timed, for Vivado's clock-path variation there (default 0.5; 0: none)");
+    specific.add_options()("hold-dump", po::value<std::string>(),
+                           "<file>: after routing (and hold-fix), every register-to-register arc on a global clock "
+                           "with its hold terms and slack (tools/clock_skew compares it with Vivado's)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
@@ -1788,6 +1794,10 @@ void XilinxImpl::postRoute()
     const bool hold_fix_cleared_the_verdict = hold_left_to_judge;
     if (hold_fix_cleared_the_verdict)
         report_hold_left();
+    // -o hold-dump: the register-to-register arcs of the finished routing, slack with the margin hold-fix keeps
+    if (ctx->args.options.count("hold-dump"))
+        dump_register_arc_holds(ctx->args.options.at("hold-dump").as<std::string>(),
+                                ctx->getDelayFromNS(hold_region_margin_ns()));
     // After the last timing analysis: hold-fix runs one, and so does the re-bind above, and each keys the results by
     // net name again, while --report should carry the port names.
     name_clocks_after_ports();

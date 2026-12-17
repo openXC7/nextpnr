@@ -268,7 +268,9 @@ is a line-based, regex/`boost::split` parser supporting a narrow subset:
   `xilinx.cc`), and there is no arch-level `--report` timing gate in the uarch itself
   (generic `CommandHandler`/`timing.h` reporting applies).
 - **Clock tree model** (`clock_tree.cc`): the global clock tree's insertion delay per clock
-  region row and column, calibrated per die (the xc7vx485t today; `-o clock-tree=on|off|force`),
+  region row and column, calibrated per die (the xc7vx485t and xc7a50t today, measured with
+  `himbaechel/uarch/xilinx/tools/clock_skew`, which works on any single-SLR 7-series part;
+  `-o clock-tree=on|off|force`),
   fed to timing analysis through `getArcDelayOverride` on every BUFGCTRL-driven sink and
   switched on as `timing/clockSkew`. Dies without measured rates keep their routed delay.
   A block RAM's clock pin is taken 60 ps after a flip-flop's in the same region (Vivado's
@@ -277,7 +279,7 @@ is a line-based, regex/`boost::split` parser supporting a narrow subset:
 - **Block RAM placement** (`bram_place.cc`): after the heap placer, block RAMs sharing read-mux
   logic are grouped and re-placed around their consumers with the delay matrix and the clock
   tree as the cost, then the lifted logic is placed again; `-o bram-place=on|off|force`, on by
-  default only on dies with a calibrated clock tree.
+  default only on dies where the pass itself was measured (the xc7vx485t).
 - **Hold repair** (`hold_fix.cc`, `-o hold-fix`): after routing, each min-delay violation is
   cleared by a routing detour (deficits up to `-o hold-detour-max`, 0.5 ns by default) or by a
   feedthrough LUT1 placed in an empty tile near the sink, and the touched nets are rerouted by
@@ -286,7 +288,13 @@ is a line-based, regex/`boost::split` parser supporting a narrow subset:
   a 5LUT/6LUT pair's inputs, the write address of all four LUT RAMs of a SLICEM, WA7/WA8
   behind the CX/BX bypass pins; the reports on one such wire are one target, fixed for the
   largest deficit among them. `-o holdbufs=<file>` re-creates a reference build's buffers
-  before placement, one line per port a buffer feeds.
+  before placement, one line per port a buffer feeds. Register-to-register arcs whose two clock
+  pins are in different clock regions must also keep `-o hold-region-margin` (0.5 ns by default)
+  of hold slack: Vivado times them with clock-path variation below the spine or HROW that its
+  pessimism removal cannot take back (200–320 ps at the fast corner, nil within a region), which
+  neither a per-pin clock delay nor the common analyser can express. Those margin targets are
+  only detoured, where the sink's setup slack takes it; never buffered. `-o hold-dump=<file>`
+  writes every such arc with its hold terms.
 - **Derived constraints**: `generate_constraints` (`pack_clocking.cc:384-535`) propagates
   `create_clock` periods through BUFGCTRL/IBUF/PLL/MMCM, computing VCO and output-clock
   frequencies for downstream timing analysis.
