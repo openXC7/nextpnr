@@ -337,28 +337,26 @@ BoundingBox MachXO2Impl::getRouteBoundingBox(WireId src, WireId dst) const
     return bb;
 }
 
-delay_t MachXO2Impl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
+delay_t MachXO2Impl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const
 {
     if ((src_pin == id_FCO && dst_pin == id_FCI) || dst_pin.in(id_FXA, id_FXB) || (src_pin == id_F && dst_pin == id_DI))
         return 0;
-    auto driver_loc = ctx->getBelLocation(src_bel);
-    auto sink_loc = ctx->getBelLocation(dst_bel);
     // Encourage use of direct interconnect
     //   exact LUT input doesn't matter as they can be permuted by the router...
-    if (driver_loc.x == sink_loc.x && driver_loc.y == sink_loc.y) {
+    if (src_loc.x == dst_loc.x && src_loc.y == dst_loc.y) {
         if (dst_pin.in(id_A, id_B, id_C, id_D) && src_pin == id_Q) {
-            int lut = (sink_loc.z >> lc_idx_shift), ff = (driver_loc.z >> lc_idx_shift);
+            int lut = (dst_loc.z >> lc_idx_shift), ff = (src_loc.z >> lc_idx_shift);
             if (lut == ff)
                 return 0;
         }
         if (dst_pin.in(id_A, id_B, id_C, id_D) && src_pin == id_F) {
-            int l0 = (driver_loc.z >> lc_idx_shift);
+            int l0 = (src_loc.z >> lc_idx_shift);
             if (l0 != 1 && l0 != 6)
                 return 0;
         }
     }
 
-    int dx = abs(driver_loc.x - sink_loc.x), dy = abs(driver_loc.y - sink_loc.y);
+    int dx = abs(src_loc.x - dst_loc.x), dy = abs(src_loc.y - dst_loc.y);
 
     return (250 - 22 * device_speed) *
            (3 + std::max(dx - 5, 0) + std::max(dy - 5, 0) + 2 * (std::min(dx, 5) + std::min(dy, 5)));
@@ -400,7 +398,7 @@ bool MachXO2Impl::get_delay_from_tmg_db(IdString tctype, IdString from, IdString
 }
 
 void MachXO2Impl::get_setuphold_from_tmg_db(IdString tctype, IdString clock, IdString port, DelayPair &setup,
-                                     DelayPair &hold) const
+                                            DelayPair &hold) const
 {
     int type_idx = ctx->get_cell_timing_idx(tctype);
     if (type_idx != -1) {
@@ -425,9 +423,9 @@ bool MachXO2Impl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString
     // Data for -8 grade
     if (cell->type == id_TRELLIS_COMB) {
         bool has_carry = cell_info.at(cell->flat_index).combInfo.flags & MachXO2CellInfo::COMB_CARRY;
-        IdString tmg_type = has_carry ? (((cell->constr_z >> lc_idx_shift) % 2) ? id_TRELLIS_COMB_CARRY1
-                                                                                      : id_TRELLIS_COMB_CARRY0)
-                                      : id_TRELLIS_COMB;
+        IdString tmg_type =
+                has_carry ? (((cell->constr_z >> lc_idx_shift) % 2) ? id_TRELLIS_COMB_CARRY1 : id_TRELLIS_COMB_CARRY0)
+                          : id_TRELLIS_COMB;
         if (fromPort.in(id_A, id_B, id_C, id_D, id_M, id_F1, id_FXA, id_FXB, id_FCI))
             return get_delay_from_tmg_db(tmg_type, fromPort, toPort, delay);
         else
@@ -556,7 +554,9 @@ TimingClockingInfo MachXO2Impl::getPortClockingInfo(const CellInfo *cell, IdStri
         if (port.in(id_WD, id_WAD0, id_WAD1, id_WAD2, id_WAD3, id_WRE)) {
             if (port == id_WD)
                 port = id_WD0;
-            info.edge = (cell_info.at(cell->flat_index).combInfo.flags & MachXO2CellInfo::COMB_RAM_WCKINV) ? FALLING_EDGE : RISING_EDGE;
+            info.edge = (cell_info.at(cell->flat_index).combInfo.flags & MachXO2CellInfo::COMB_RAM_WCKINV)
+                                ? FALLING_EDGE
+                                : RISING_EDGE;
             info.clock_port = id_WCK;
             get_setuphold_from_tmg_db(id_TRELLIS_SLICE, id_WCK, port, info.setup, info.hold);
         }
@@ -567,13 +567,15 @@ TimingClockingInfo MachXO2Impl::getPortClockingInfo(const CellInfo *cell, IdStri
                 port = id_DI0;
             if (port == id_M)
                 port = id_M0;
-            info.edge = (cell_info.at(cell->flat_index).ffInfo.flags & MachXO2CellInfo::FF_CLKINV) ? FALLING_EDGE : RISING_EDGE;
+            info.edge = (cell_info.at(cell->flat_index).ffInfo.flags & MachXO2CellInfo::FF_CLKINV) ? FALLING_EDGE
+                                                                                                   : RISING_EDGE;
             info.clock_port = id_CLK;
             get_setuphold_from_tmg_db(id_TRELLIS_SLICE, id_CLK, port, info.setup, info.hold);
         } else {
             NPNR_ASSERT(port == id_Q);
             port = id_Q0;
-            info.edge = (cell_info.at(cell->flat_index).ffInfo.flags & MachXO2CellInfo::FF_CLKINV) ? FALLING_EDGE : RISING_EDGE;
+            info.edge = (cell_info.at(cell->flat_index).ffInfo.flags & MachXO2CellInfo::FF_CLKINV) ? FALLING_EDGE
+                                                                                                   : RISING_EDGE;
             info.clock_port = id_CLK;
             bool is_path = get_delay_from_tmg_db(id_TRELLIS_SLICE, id_CLK, port, info.clockToQ);
             NPNR_ASSERT(is_path);
@@ -608,10 +610,12 @@ TimingClockingInfo MachXO2Impl::getPortClockingInfo(const CellInfo *cell, IdStri
                             ? FALLING_EDGE
                             : RISING_EDGE;
         if (cell->ports.at(port).type == PORT_OUT) {
-            bool is_path = get_delay_from_tmg_db(cell_info.at(cell->flat_index).ramInfo.regmode_timing_id, half_clock, port, info.clockToQ);
+            bool is_path = get_delay_from_tmg_db(cell_info.at(cell->flat_index).ramInfo.regmode_timing_id, half_clock,
+                                                 port, info.clockToQ);
             NPNR_ASSERT(is_path);
         } else {
-            get_setuphold_from_tmg_db(cell_info.at(cell->flat_index).ramInfo.regmode_timing_id, half_clock, port, info.setup, info.hold);
+            get_setuphold_from_tmg_db(cell_info.at(cell->flat_index).ramInfo.regmode_timing_id, half_clock, port,
+                                      info.setup, info.hold);
         }
     }
     return info;
@@ -666,8 +670,8 @@ bool MachXO2Impl::slices_compatible(LogicTileStatus *lts) const
                 if (l == 1) {
                     // Carry usage must be the same for LCs 0 and 1 in a SLICE
                     const MachXO2CellInfo *comb0 = lts->cells[((sl * 2 + 0) << lc_idx_shift) | BEL_COMB];
-                    if (comb0 &&
-                        ((comb0->combInfo.flags & MachXO2CellInfo::COMB_CARRY) != (flags & MachXO2CellInfo::COMB_CARRY)))
+                    if (comb0 && ((comb0->combInfo.flags & MachXO2CellInfo::COMB_CARRY) !=
+                                  (flags & MachXO2CellInfo::COMB_CARRY)))
                         return false;
                 }
             }
@@ -818,7 +822,6 @@ void MachXO2Impl::setup_wire_locations()
         }
     }
 }
-
 
 struct MachXO2Arch : HimbaechelArch
 {

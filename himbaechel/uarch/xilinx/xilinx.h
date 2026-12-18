@@ -408,12 +408,14 @@ struct XilinxImpl : HimbaechelAPI
     float ct_centre_y = 0;
     std::vector<int> ct_region_rows; // the centre (HROW) row of each clock region row
     pool<IdString> ct_bufg_bel_types;
+    pool<int> ct_bufg_tiles; // the tiles with a bel of those types
     void init_clock_tree();
     bool clock_rates_measured() const;
     bool is_global_clock_bel(BelId bel) const;
+    bool is_global_clock_at(Loc loc) const;
     delay_t clock_tree_delay_at(int x, int y, bool bram_clock_pin) const;
     delay_t clock_tree_delay(BelId sink) const;
-    delay_t predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const;
+    delay_t predict_clock_tree_delay(Loc src_loc, Loc dst_loc) const;
     bool getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const override;
 
     // Block RAMs placed by read-mux group, then everything else around them;
@@ -424,7 +426,7 @@ struct XilinxImpl : HimbaechelAPI
     void replicate_merged_ffs(); // replicate.cc
     void refine_sparse_bels(); // sparse_refine.cc
 
-    delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
+    delay_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;
     BoundingBox getRouteBoundingBox(WireId src, WireId dst) const override;
 

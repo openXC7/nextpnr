@@ -107,7 +107,7 @@ struct HimbaechelAPI
 
     // --- Route lookahead ---
     virtual delay_t estimateDelay(WireId src, WireId dst) const;
-    virtual delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const;
+    virtual delay_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const;
     // A routed arc's delay in place of the sum of its wires and pips, for delay
     // the routing graph does not carry (a clock tree's insertion delay, say).
     // The generic architecture API's hook of the same name (common/kernel/

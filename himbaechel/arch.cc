@@ -198,10 +198,7 @@ void Arch::init_tiles()
     }
 }
 
-void Arch::late_init()
-{
-    BaseArch::init_bel_buckets();
-}
+void Arch::late_init() { BaseArch::init_bel_buckets(); }
 
 BelId Arch::getBelByName(IdStringList name) const
 {

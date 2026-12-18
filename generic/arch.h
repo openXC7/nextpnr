@@ -317,7 +317,7 @@ struct Arch : BaseArch<ArchRanges>
     const std::vector<GroupId> &getGroupGroups(GroupId group) const override;
 
     delay_t estimateDelay(WireId src, WireId dst) const override;
-    delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
+    delay_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const override;
     delay_t getDelayEpsilon() const override { return delay_epsilon; }
     delay_t getRipupDelayPenalty() const override { return ripup_penalty; }
     float getDelayNS(delay_t v) const override { return v; }
@@ -332,8 +332,8 @@ struct Arch : BaseArch<ArchRanges>
     bool place() override;
     bool route() override;
 
-
-    std::vector<BelBucketId> getBelBuckets() const override {
+    std::vector<BelBucketId> getBelBuckets() const override
+    {
         if (uarch)
             return uarch->getBelBuckets();
         pool<IdString> bel_types;
