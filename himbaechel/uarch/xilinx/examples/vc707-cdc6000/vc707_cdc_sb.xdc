@@ -86,6 +86,13 @@ set_property LOC BUFGCTRL_X0Y3 [get_cells eth.i_phy.bufg_txoutrebuf]
 create_clock -name eth_rx_clk -period 8.000 [get_nets eth.eth_rx_clk]
 create_clock -name eth_tx_clk -period 8.000 [get_nets eth.eth_tx_clk]
 
+# nextpnr's target for clk_sys: 43 MHz.  The MMCM makes 50 MHz of the board's
+# 200 MHz and the board runs at that, but nextpnr times its own route of this
+# netlist at 43 MHz, and --tmg-ripup goes on ripping up while an arc misses its
+# target.  A constraint on the net takes over from the 50 MHz derived from the
+# MMCM; the other clocks keep theirs.
+create_clock -name clk_sys -period 23.256 [get_nets clk_sys]
+
 # SW11, the user DIP switch: switches 0-6 are the image server's host
 # number on this board's network, switch 7 turns the receive log on (pins
 # from Vivado's vc707 board file).  A switch that is off drives nothing, so

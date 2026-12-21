@@ -6,7 +6,6 @@ python3-dev
 pypy3
 libeigen3-dev
 tcl-dev
-lzma-dev
 libftdi-dev
 clang
 bison

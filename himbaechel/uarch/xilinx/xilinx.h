@@ -99,6 +99,16 @@ struct PseudoPipKey
 
 void xlnx_build_pseudo_pip_config(Context *ctx, dict<PseudoPipKey, std::vector<std::string>> &pp_config);
 
+// Arch::place and Arch::route call the uarch's pre- and post- hooks with the context locked (for the GUI).  A placer or
+// a router run from such a hook takes that lock itself, so the hook lets go of it for the call, and takes it back on
+// the way out, an error included.
+struct ContextUnlocked
+{
+    Context *ctx;
+    explicit ContextUnlocked(Context *ctx) : ctx(ctx) { ctx->unlock(); }
+    ~ContextUnlocked() { ctx->lock(); }
+};
+
 struct XilinxImpl : HimbaechelAPI
 {
 
@@ -172,11 +182,20 @@ struct XilinxImpl : HimbaechelAPI
     mutable const char *last_invalid_reason = "?"; // and what it says // xilinx_place.cc line of the rule that last made a tile invalid
 
     // Clusters: a RAMB36E1 cascade chain is placed bel by bel along the
-    // chipdb's CASCADEOUT -> CASCADEIN wires; everything else is BaseArch's.
+    // chipdb's CASCADEOUT -> CASCADEIN wires; with carry_chains_in_both_slices(),
+    // a carry chain CARRY4 by CARRY4 up its column (carry4_next()); everything
+    // else is BaseArch's.
     bool getClusterPlacement(ClusterId cluster, BelId root_bel,
                              std::vector<std::pair<CellInfo *, BelId>> &placement) const override;
     Loc getClusterOffset(const CellInfo *cell) const override;
     BelId bram_cascade_next(BelId bel) const;
+    bool carry_chains_in_both_slices() const;
+    BelId carry4_next(BelId bel, bool up) const;
+    // With carry chains in both slices, filled before placement for getClusterOffset(): each CARRY4 site's
+    // run of CARRY4s up its column and its place in it, and the row of each place of each run
+    dict<BelId, std::pair<int, int>> carry4_run_of;
+    std::vector<std::vector<int>> carry4_run_rows;
+    void index_carry4_runs();
 
     // Pips
     // Lazily-built copy of fasm.cc's pseudo-pip table, so is_pip_unavail can
@@ -243,6 +262,24 @@ struct XilinxImpl : HimbaechelAPI
 
     // Flow management
     void parse_xdc(const std::string &filename);
+    // set_clock_groups and set_false_path between clocks: read with the XDC, applied before placement, once packing has
+    // made the clock buffers and the cells have their timing classes (apply_clock_exceptions, from prePlace): the timing
+    // analysis does not time a path from a launch clock to a capture clock the XDC excludes.
+    struct XdcClockSet
+    {
+        std::vector<IdString> nets; // the nets the clocks are defined on, or are named after, or the selector names
+        bool with_generated = false; // -include_generated_clocks: also the clocks a PLL, an MMCM or a BUFR makes
+        bool complement = false;     // every clock but these
+    };
+    struct XdcFalseClockPath
+    {
+        XdcClockSet from, to;
+        bool between_groups; // set_clock_groups: a clock is never excluded from itself
+        int line;
+    };
+    std::vector<XdcFalseClockPath> xdc_false_clock_paths;
+    dict<std::string, std::vector<IdString>> xdc_clock_names; // create_clock -name
+    void apply_clock_exceptions();
     void pack() override;
     void apply_loc_constraints(const pool<IdString> &only_types = {});
     std::string bel_name_from_site_form(const CellInfo *ci, const std::string &name) const;
@@ -279,6 +316,15 @@ struct XilinxImpl : HimbaechelAPI
     // X_ORIG_PORT_A1 to A6 as this context's ids: getCellDelay looks a LUT's inputs up by them.
     IdString x_orig_port_ids[6];
     void fixup_hold();
+    BelId place_hold_buffer(CellInfo *buf, Loc origin); // a bel for a hold-fix buffer near origin (tests call it directly)
+    // Lengthen the routing to one sink of a net by extra_delay, by at most max_overshoot more, with no cell (tests call
+    // it directly)
+    bool detour_hold_arc(NetInfo *net, const PortRef &sink, delay_t extra_delay, delay_t max_overshoot);
+    // After hold-fix has changed the design: the hold violations left fail the run, or warn with --timing-allow-fail
+    void report_hold_left();
+    // Set by hold-fix when it clears the verdict of the timing report after routing: postRoute then judges the hold
+    // violations left, after its last timing analysis
+    bool hold_left_to_judge = false;
     void route_clocks();
     IdString clock_source_port(const NetInfo *net) const;
     void name_clocks_after_ports();
@@ -379,12 +425,14 @@ struct XilinxImpl : HimbaechelAPI
     float ct_centre_y = 0;
     std::vector<int> ct_region_rows; // the centre (HROW) row of each clock region row
     pool<IdString> ct_bufg_bel_types;
+    pool<int> ct_bufg_tiles; // the tiles with a bel of those types
     void init_clock_tree();
     bool clock_rates_measured() const;
     bool is_global_clock_bel(BelId bel) const;
+    bool is_global_clock_at(Loc loc) const;
     delay_t clock_tree_delay_at(int x, int y, bool bram_clock_pin) const;
     delay_t clock_tree_delay(BelId sink) const;
-    delay_t predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const;
+    delay_t predict_clock_tree_delay(Loc src_loc, Loc dst_loc) const;
     bool getArcDelayOverride(const NetInfo *net_info, const PortRef &sink, DelayQuad &delay) const override;
 
     // Block RAMs placed by read-mux group, then everything else around them;
@@ -424,7 +472,7 @@ struct XilinxImpl : HimbaechelAPI
     void relieve_overflow(const Router2Cfg &cfg); // physopt_decongest.cc
     bool route_probe_done = false;
 
-    delay_t predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const override;
+    delay_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;
     BoundingBox getRouteBoundingBox(WireId src, WireId dst) const override;
 

@@ -32,6 +32,8 @@ void print_utilisation(const Context *ctx)
     std::map<IdString, int> used_types;
     pool<BelId> counted_bels;
     for (auto &cell : ctx->cells) {
+        if (cell.second->pseudo_cell)
+            continue;
         // Same rule as the JSON report. Packing has already bound the IO cells.
         const CellInfo *ci = cell.second.get();
         const bool cell_is_placed = ci->bel != BelId();
@@ -47,11 +49,12 @@ void print_utilisation(const Context *ctx)
         }
         used_types[ctx->getBelBucketName(bucket)]++;
     }
-    std::map<IdString, int> available_types;
+    std::map<IdString, int> available_types, total_types;
     for (auto bel : ctx->getBels()) {
         if (!ctx->getBelHidden(bel)) {
             available_types[ctx->getBelBucketName(ctx->getBelBucketForBel(bel))]++;
         }
+        total_types[ctx->getBelBucketName(ctx->getBelBucketForBel(bel))]++;
     }
     log_break();
     log_info("Device utilisation:\n");
@@ -60,6 +63,15 @@ void print_utilisation(const Context *ctx)
         int used_bels = get_or_default(used_types, type.first, 0);
         log_info("\t%20s: %7d/%7d %5d%%\n", type_id.c_str(ctx), used_bels, type.second, 100 * used_bels / type.second);
     }
+    for (auto type : total_types) {
+        IdString type_id = type.first;
+        int used_bels = get_or_default(used_types, type.first, 0);
+        if (used_bels > type.second) {
+            log_error("Attempting to place %d cells of category '%s', but only %d available in device.\n",
+                used_bels, type_id.c_str(ctx), type.second);
+        }
+    }
+
     log_break();
 }
 

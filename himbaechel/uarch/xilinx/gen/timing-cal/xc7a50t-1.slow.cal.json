@@ -2,68 +2,68 @@
  "units": "ps",
  "classes": {
   "sgl": {
-   "rise": 0.5405,
-   "fall": 1.3113
+   "rise": 0.4109,
+   "fall": 0.9969
   },
   "dbl": {
-   "rise": 0.5088,
-   "fall": 1.3326
+   "rise": 0.3812,
+   "fall": 0.9984
   },
   "quad": {
-   "rise": 0.5435,
-   "fall": 1.4474
+   "rise": 0.3822,
+   "fall": 1.018
   },
   "hex": {
-   "rise": 0.5112,
-   "fall": 1.3233
+   "rise": 0.3906,
+   "fall": 1.0111
   },
   "lvb": {
-   "rise": 0.4947,
-   "fall": 1.1884
+   "rise": 0.2679,
+   "fall": 0.6436
   },
   "lv": {
-   "rise": 0.5001,
-   "fall": 1.3217
+   "rise": 0.2718,
+   "fall": 0.7182
   },
   "lh": {
-   "rise": 0.6055,
-   "fall": 1.4454
+   "rise": 0.4689,
+   "fall": 1.1193
   }
  },
  "lut_pin": {
   "A1": {
-   "rise": 360.6,
-   "fall": 756.9
+   "rise": 320.0,
+   "fall": 671.7
   },
   "A2": {
-   "rise": 357.0,
-   "fall": 748.3
+   "rise": 313.5,
+   "fall": 657.2
   },
   "A3": {
-   "rise": 280.2,
-   "fall": 594.8
+   "rise": 238.1,
+   "fall": 505.5
   },
   "A4": {
-   "rise": 246.5,
-   "fall": 525.7
+   "rise": 206.8,
+   "fall": 441.0
   },
   "A5": {
-   "rise": 154.1,
-   "fall": 344.8
+   "rise": 121.9,
+   "fall": 272.8
   },
   "A6": {
-   "rise": 88.8,
-   "fall": 185.1
+   "rise": 75.6,
+   "fall": 157.5
   }
  },
  "per_use": {
   "fan": {
-   "rise": 20.8,
-   "fall": 46.9
+   "rise": 33.5,
+   "fall": 75.5
   },
   "byp": {
-   "rise": 25.7,
-   "fall": 49.2
+   "rise": 39.3,
+   "fall": 75.2
   }
  },
  "lut_stage_overhead": 0,
@@ -370,5 +370,6 @@
   "site_zero": "measured: Vivado times the carry-chain link (CARRY4 CO3 -> COUT, site pip COUTUSED) and in-slice LUT/CARRY4 -> flip-flop D (site pips [A-D]FFMUX, [A-D]5FFMUX from O5/O6/XOR/CY/F7/F8) as net delay 0.000; the 20 ps stub becomes 0",
   "not covered": "LUT RAM / SRL clock-to-out, CARRY4 and MUXF arcs: prjxray SDF (stock generator; CARRY4 slow max agrees with Vivado routed figures to ~0.02 ns, CI->CO3 0.114 = Vivado); other site stubs SITE_NULL 20 ps: stock stub (in the fit's unclassed rest); LUT cell arc 10 ps base: fit convention (the stage cost is on lut_pin)"
  },
- "source": "consistent calibration (sonata-cal conscal, 2026-11-30): routing factors from an endpoint-level fit of nextpnr's STA to Vivado's slow corner on the json2dcp conversion of the same routes (A, B, F1 fitted; H held out; json2dcp with the dual-exit fix, so that Vivado times every net), objective: asymmetric L1 on nextpnr/Vivado - 1 (tau 0.80), top-20 Vivado endpoints of each route held in [1.00, 1.03]; every other entry from Vivado's library or measurement (see 'sources'). Uses the generator keys 'setup', 'hold', 'clk_q', 'bram' and 'site_zero' (see README.md)"
+ "source": "consistent calibration (sonata-cal conscal, 2026-11-30): routing factors from an endpoint-level fit of nextpnr's STA to Vivado's slow corner on the json2dcp conversion of the same routes (A, B, F1 fitted; H held out; json2dcp with the dual-exit fix, so that Vivado times every net), objective: asymmetric L1 on nextpnr/Vivado - 1 (tau 0.80), top-20 Vivado endpoints of each route held in [1.00, 1.03]; every other entry from Vivado's library or measurement (see 'sources'). Uses the generator keys 'setup', 'hold', 'clk_q', 'bram' and 'site_zero' (see README.md)",
+ "routing_note": "classes, per_use and lut_pin fitted again against the delay model that times loads and reads a node's resistance and capacitance in their order: least squares with no negative coefficient on the per-connection decomposition of Vivado's own route of a two-core picorv32 design on xc7a50tfgg484-1, against Vivado 2026.1's interconnect delay per connection (20394 connections, RMS 35 ps). The fall figures are fitted; the rise figures keep the earlier rise/fall ratio."
 }

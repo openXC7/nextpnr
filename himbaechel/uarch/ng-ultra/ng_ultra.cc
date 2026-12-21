@@ -152,11 +152,10 @@ const dict<IdString, pool<IdString>> fabric_lowskew_sinks = {
         {id_DSP, {id_CK}},
 };
 
-const dict<IdString, pool<IdString>> ring_clock_sinks = {
-        // CKG
-        {id_PLL, {id_CLK_CAL, id_FBK, id_REF}},
-        {id_WFB, {id_ZI}},
-        {id_WFG, {id_ZI}}};
+const dict<IdString, pool<IdString>> ring_clock_sinks = {// CKG
+                                                         {id_PLL, {id_CLK_CAL, id_FBK, id_REF}},
+                                                         {id_WFB, {id_ZI}},
+                                                         {id_WFG, {id_ZI}}};
 
 const dict<IdString, pool<IdString>> ring_over_tile_clock_sinks = {
         // IOB
@@ -814,9 +813,8 @@ delay_t NgUltraImpl::estimateDelay(WireId src, WireId dst) const
     return 500 + 100 * (std::abs(dy - sy) / 4 + std::abs(dx - sx) / 4);
 }
 
-delay_t NgUltraImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
+delay_t NgUltraImpl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const
 {
-    Loc src_loc = ctx->getBelLocation(src_bel), dst_loc = ctx->getBelLocation(dst_bel);
     if (src_loc.x == dst_loc.x && src_loc.y == dst_loc.y) {
         // Same sub tile
         return 50;

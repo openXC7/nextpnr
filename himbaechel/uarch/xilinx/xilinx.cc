@@ -162,6 +162,8 @@ po::options_description XilinxImpl::getUArchOptions()
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
     specific.add_options()("preplaced-share", po::value<std::string>(),
                            "with preplaced=: cells the file does not name may share tiles with those it does");
+    specific.add_options()("carry-both-slices", po::value<std::string>(),
+                           "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -201,6 +203,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("bram-place", po::value<std::string>(),
                            "place block RAMs by read-mux group and the rest again around them: on (default; dies with "
                            "measured clock delays only), off, or force (any die); see bram_place.cc");
+    specific.add_options()("bram-place-nearer", po::value<std::string>(),
+                           "on (default): bram-place keeps the block RAMs where the first placement put them and "
+                           "moves each only to a free site nearer its readers; off: it places them all again");
     specific.add_options()("timing-opt", po::value<std::string>(),
                            "after placing, the timing-driven placement optimisation on the critical paths: R[,N] moves a "
                            "cell up to R tiles, N rounds (default 30); off unless given");
@@ -289,19 +294,23 @@ void XilinxImpl::init_database(Arch *arch)
     if (!package.empty())
         arch->set_package(package);
     // A chipdb timed per speed grade names them as the part does (`1`, `2L`);
-    // one with X-Ray's delays alone has just DEFAULT, for every grade.
+    // one with X-Ray's delays has DEFAULT, X-Ray's grade, and the grades the
+    // generator has a measured factor for: a part of any other grade, or
+    // named without one, takes DEFAULT.
     std::string speed = match[3].str(), grades;
-    bool graded = false;
+    bool graded = false, has_default_grade = false;
     for (const auto &grade : arch->chip_info->speed_grades) {
         // As text: interning the grade would shift every later IdString.
-        graded |= IdString(grade.name).str(arch) == speed;
-        grades += (grades.empty() ? "" : ", ") + IdString(grade.name).str(arch);
+        const std::string name = IdString(grade.name).str(arch);
+        graded |= name == speed;
+        has_default_grade |= name == "DEFAULT";
+        grades += (grades.empty() ? "" : ", ") + name;
     }
-    const bool chipdb_has_only_default_grade = grades == "DEFAULT";
+    const bool falls_back_to_default = has_default_grade && !graded;
     const bool part_names_no_grade = speed.empty();
     const bool grade_is_not_in_chipdb = !graded;
-    if (chipdb_has_only_default_grade)
-        speed = grades;
+    if (falls_back_to_default)
+        speed = "DEFAULT";
     else if (part_names_no_grade)
         log_error("The chipdb is timed per speed grade (%s): name the part with its grade, as %s-1.\n",
                   grades.c_str(), args.device.c_str());
@@ -726,6 +735,15 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;
+        // Never route THROUGH a BUFR site (its I -> O site pip).  A placed BUFR's nets end
+        // at I and start at O, so they never need it, and the FASM writer configures a
+        // BUFR from its cell only: an unbound site crossed as routing gets no IN_USE and
+        // passes nothing on hardware. The BUFR-datapath guard above holds only while the
+        // design has no BUFR; with one anywhere, a pad -> BUFG clock was routed through an
+        // unused BUFR next to its pad (examples/cmoda7-bufr-bufg).
+        const bool crosses_bufr_site = extra_data.bel_name == ID_BUFR;
+        if (crosses_bufr_site)
+            return true;
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {
@@ -982,8 +1000,8 @@ void XilinxImpl::resolve_user_bels()
 
 // A BEL attribute is a requirement: a cell the placement left elsewhere (a
 // member of a cluster the placer moved, say), or one the packer replaced and
-// did not carry the BEL over (an instantiated CARRY4 is split and packed
-// again), used to be accepted in silence. Checked once placement is final.
+// did not carry the BEL over, used to be accepted in silence. Checked once
+// placement is final.
 void XilinxImpl::check_user_bels() const
 {
     for (const auto &entry : user_bels) {
@@ -1322,6 +1340,9 @@ void XilinxImpl::close_routed_tiles()
 
 void XilinxImpl::prePlace()
 {
+    // set_clock_groups, set_false_path: here, not in pack(), because a cell has its timing class (which ports are a
+    // register's, and their clock) only once assignArchInfo() has run after packing
+    apply_clock_exceptions();
     // After apply_holdbufs(): its buffers are LUT cells too.
     apply_holdbufs();
     check_part_limits();
@@ -1349,6 +1370,10 @@ void XilinxImpl::prePlace()
     init_clock_tree();
     assign_cell_tags();
     index_control_sets();
+    // Before placement, for getClusterOffset(): the runs of CARRY4s a carry chain can take
+    const bool chains_in_both_slices = carry_chains_in_both_slices();
+    if (chains_in_both_slices)
+        index_carry4_runs();
     cell_tags_set = true;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
@@ -1376,7 +1401,10 @@ void XilinxImpl::postPlace()
         if (has_iterations)
             cfg.iterations = std::max(1, std::atoi(v.c_str() + comma + 1));
         log_info("timing-opt: radius %d tiles, %d rounds\n", cfg.radius, cfg.iterations);
-        timing_opt(ctx, cfg);
+        {
+            ContextUnlocked unlocked(ctx);
+            timing_opt(ctx, cfg);
+        }
     }
     refine_sparse_bels();
     replicate_merged_ffs();
@@ -1999,6 +2027,11 @@ void XilinxImpl::postRoute()
         timing_analysis(ctx, false /*histogram*/, true /*fmax*/, ctx->detailed_timing_report /*path*/, false /*warn*/,
                         true /*update_results*/);
     }
+    // When hold-fix cleared the verdict of the report after routing, judge the hold violations left on the last
+    // analysis: the one above, or hold-fix's own when no input was moved.
+    const bool hold_fix_cleared_the_verdict = hold_left_to_judge;
+    if (hold_fix_cleared_the_verdict)
+        report_hold_left();
     // After the last timing analysis: hold-fix runs one, and so does the re-bind above, and each keys the results by
     // net name again, while --report should carry the port names.
     name_clocks_after_ports();
@@ -2601,18 +2634,12 @@ delay_t XilinxImpl::estimateDelay(WireId src, WireId dst) const
     return base;
 }
 
-delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel, IdString dst_pin) const
+delay_t XilinxImpl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const
 {
-    bool both_bels_known = src_bel != BelId() && dst_bel != BelId();
-    if (!both_bels_known)
-        return 0;
-    delay_t clock_tree = predict_clock_tree_delay(src_bel, dst_bel);
+    delay_t clock_tree = predict_clock_tree_delay(src_loc, dst_loc);
     const bool clock_tree_applies = clock_tree >= 0;
     if (clock_tree_applies)
         return clock_tree;
-    int sx, sy, dx, dy;
-    tile_xy(ctx->chip_info, src_bel.tile, sx, sy);
-    tile_xy(ctx->chip_info, dst_bel.tile, dx, dy);
     // A carry chain costs nothing between adjacent slices: CIN takes the
     // dedicated path from the slice below, not general routing.  From
     // upstream; orthogonal to the tuned model below, which never sees these
@@ -2620,10 +2647,10 @@ delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel,
     if (dst_pin == id_CIN && src_pin == id_CO3)
         return 0;
     // Tuned predict-delay ported from nextpnr-xilinx arch.cc
-    if (src_bel.tile == dst_bel.tile) {
-        Loc dl = ctx->getBelLocation(src_bel), sl = ctx->getBelLocation(dst_bel);
-        bool same_slice = (dl.z >> 4) == (sl.z >> 4);
-        bool source_is_ff2 = (dl.z & 0xF) == BEL_FF2;
+    const bool same_tile = src_loc.x == dst_loc.x && src_loc.y == dst_loc.y;
+    if (same_tile) {
+        bool same_slice = (src_loc.z >> 4) == (dst_loc.z >> 4);
+        bool source_is_ff2 = (src_loc.z & 0xF) == BEL_FF2;
         if (same_slice)
             return 0;
         else if (source_is_ff2)
@@ -2631,11 +2658,11 @@ delay_t XilinxImpl::predictDelay(BelId src_bel, IdString src_pin, BelId dst_bel,
         else
             return 150;
     }
-    delay_t measured = delay_matrix_lookup(dx - sx, dy - sy);
+    delay_t measured = delay_matrix_lookup(dst_loc.x - src_loc.x, dst_loc.y - src_loc.y);
     bool have_measured_delay = measured >= 0;
     if (have_measured_delay)
         return measured; // in or out of window -- extrapolated when out
-    int dist_x = std::abs(dx - sx), dist_y = std::abs(dy - sy);
+    int dist_x = std::abs(dst_loc.x - src_loc.x), dist_y = std::abs(dst_loc.y - src_loc.y);
     delay_t base = 30 * std::min(dist_x, 18) + 10 * std::max(dist_x - 18, 0) + 60 * std::min(dist_y, 6) +
                    20 * std::max(dist_y - 6, 0) + 300;
     return (base * 3) / 2; // xc7 (no measured matrix)

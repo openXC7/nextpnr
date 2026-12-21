@@ -37,7 +37,7 @@ env:
   # The database the chipdbs are generated from, and the demo-projects commit
   # carrying the cases.  Fixed revisions, because the chipdb decides what the
   # cases do.  The same revision as demos.yml.
-  PRJXRAY_DB_REV: 837a9631e18f0ee28bd90036653787da19308bfb
+  PRJXRAY_DB_REV: 61b0b32f79d3b6d71f5731429916bd8908c55812
   DEMO_PROJECTS_REV: 730096d9c38ba3b95a106253b844376079c5b241
 
 jobs:

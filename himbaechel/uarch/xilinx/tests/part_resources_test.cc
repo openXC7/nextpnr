@@ -167,9 +167,12 @@ TEST_F(XilinxLutLimitTest, a_carry_bit_is_one_lut)
         }
     }
     XC7Packer p(ctx, xil);
+    // pack_carries() ties open carry inputs to the ground net, which pack_constants() makes, as in a build
+    p.pack_constants();
     p.pack_carries();
     p.pack_luts();
-    ASSERT_EQ(ctx->cells.size(), 5200u + 41600u);
+    // the carries, their LUTs and the two constant drivers
+    ASSERT_EQ(ctx->cells.size(), 5200u + 41600u + 2u);
     expect_the_part_is_full();
 }
 

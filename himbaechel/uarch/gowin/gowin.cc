@@ -81,6 +81,7 @@ struct GowinImpl : HimbaechelAPI
         const NetInfo *dsp_5a_clk0 = nullptr, *dsp_5a_clk1 = nullptr, *dsp_5a_ce0 = nullptr, *dsp_5a_ce1 = nullptr,
                       *dsp_5a_reset0 = nullptr, *dsp_5a_reset1 = nullptr;
         bool dsp_soa_reg;
+        bool dsp_soreg;
     };
     std::vector<GowinCellInfo> fast_cell_info;
     void assign_cell_info();
@@ -163,7 +164,7 @@ void GowinImpl::init_database(Arch *arch)
             std::smatch match;
             if (std::regex_match(args.device, match, devicere)) {
                 family = stringf("GW5A%s-%s%s", match[1].str().c_str(), match[2].str().c_str(),
-                                 match[2].str() == "25" ? "A" : "C");
+                                 match[2].str() == "25" ? "A" : (match[2].str() == "60" ? "B" : "C"));
             } else {
                 std::regex devicere = std::regex("GW1N([SZ]?)[A-Z]*-(LV|UV|UX)([0-9])(C?).*");
                 std::smatch match;
@@ -946,7 +947,12 @@ void GowinImpl::postRoute()
                         }
                         user.cell->setAttr(id_IOLOGIC_FCLK, Property("UNKNOWN"));
                         visited_hclk_users.insert(user.cell->name);
-                        PipId up_pip = h_net->wires.at(ctx->getNetinfoSinkWire(h_net, user, 0)).pip;
+                        WireId sink_wire = ctx->getNetinfoSinkWire(h_net, user, 0);
+                        if (!h_net->wires.count(sink_wire)) {
+                            // not routed, the router has reported it already
+                            continue;
+                        }
+                        PipId up_pip = h_net->wires.at(sink_wire).pip;
                         IdString up_wire_name = ctx->getWireName(ctx->getPipSrcWire(up_pip))[1];
                         if (!gwu.has_5A_HCLK()) {
                             if (up_wire_name.in(id_HCLK_OUT0, id_HCLK_OUT1, id_HCLK_OUT2, id_HCLK_OUT3)) {
@@ -1185,6 +1191,7 @@ void GowinImpl::assign_cell_info()
             fc.dsp_asel = get_net(id_ASEL);
             fc.dsp_bsel = get_net(id_BSEL);
             fc.dsp_soa_reg = ci->params.count(id_SOA_REG) && ci->params.at(id_SOA_REG).as_int64() == 1;
+            fc.dsp_soreg = ci->params.count(id_SOREG) && ci->params.at(id_SOREG).as_int64() == 1;
             fc.dsp_5a_clk0 = get_net(id_CLK0);
             fc.dsp_5a_clk1 = get_net(id_CLK1);
             fc.dsp_5a_ce0 = get_net(id_CE0);
@@ -1247,6 +1254,9 @@ void GowinImpl::create_passthrough_luts(void)
                 ci->connectPorts(id_D, lut, id_F);
 
                 ctx->bindBel(lut_bel, lut, PlaceStrength::STRENGTH_LOCKED);
+                // assignArchInfo() has run already, without the timing index the LUT is not timed
+                if (ctx->speed_grade)
+                    lut->timing_index = ctx->get_cell_timing_idx(id_LUT4);
                 new_cells.push_back(std::move(lut_cell));
             }
         }
@@ -1292,11 +1302,20 @@ bool GowinImpl::dsp_valid(Loc l, IdString bel_type, bool explain_invalid) const
 
     // check for shift out register - there is only one for macro
     if (dsp_data.dsp_soa_reg) {
-        if (l.z == BelZ::MULT18X18_0_1_Z || l.z == BelZ::MULT18X18_1_1_Z || l.z == BelZ::MULT9X9_0_0_Z ||
+        if (l.z == BelZ::MULT18X18_0_0_Z || l.z == BelZ::MULT18X18_1_0_Z || l.z == BelZ::MULT9X9_0_0_Z ||
             l.z == BelZ::MULT9X9_0_1_Z || l.z == BelZ::MULT9X9_1_0_Z || l.z == BelZ::MULT9X9_1_1_Z) {
             if (explain_invalid) {
-                log_nonfatal_error(
-                        "It is not possible to place the DSP so that the SOA register is on the macro boundary.\n");
+                log_nonfatal_error("It is not possible to place the DSP SOA register on pair 0 of the macro.\n");
+            }
+            return false;
+        }
+    }
+    // PADD SOREG has the same pair 0 restriction as MULT
+    if (dsp_data.dsp_soreg) {
+        if (l.z == BelZ::PADD18_0_0_Z || l.z == BelZ::PADD18_1_0_Z || l.z == BelZ::PADD9_0_0_Z ||
+            l.z == BelZ::PADD9_0_1_Z || l.z == BelZ::PADD9_1_0_Z || l.z == BelZ::PADD9_1_1_Z) {
+            if (explain_invalid) {
+                log_nonfatal_error("It is not possible to place the PADD SOREG register on pair 0 of the macro.\n");
             }
             return false;
         }
@@ -1421,8 +1440,11 @@ bool GowinImpl::slice_valid(int x, int y, int z) const
         if (lut || alu) {
             if (lut && lut->type != id_BLOCKER_LUT) {
                 src = fast_cell_info.at(lut->flat_index).lut_f;
-            } else {
+            } else if (alu) {
                 src = fast_cell_info.at(alu->flat_index).alu_sum;
+            } else {
+                // just a blocker LUT
+                src = nullptr;
             }
             if (ff_data.ff_d != src) {
                 return false;

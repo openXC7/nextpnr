@@ -127,8 +127,10 @@ void XilinxImpl::init_clock_tree()
     for (auto bel : ctx->getBels()) {
         const std::string type = ctx->getBelType(bel).str(ctx);
         const bool is_bufgctrl = type.rfind("BUFGCTRL", 0) == 0;
-        if (is_bufgctrl)
+        if (is_bufgctrl) {
             ct_bufg_bel_types.insert(ctx->getBelType(bel));
+            ct_bufg_tiles.insert(bel.tile);
+        }
     }
     ct_enabled = true;
     ctx->settings[ctx->id("timing/clockSkew")] = Property(1, 1);
@@ -139,6 +141,14 @@ void XilinxImpl::init_clock_tree()
 bool XilinxImpl::is_global_clock_bel(BelId bel) const
 {
     return bel != BelId() && ct_bufg_bel_types.count(ctx->getBelType(bel));
+}
+
+bool XilinxImpl::is_global_clock_at(Loc loc) const
+{
+    // The bel at a location is found by going through its tile's bels, and
+    // predictDelay runs for every arc: look only where there is a BUFGCTRL
+    const bool tile_has_a_bufg = ct_bufg_tiles.count(tile_by_xy(ctx->chip_info, loc.x, loc.y)) != 0;
+    return tile_has_a_bufg && is_global_clock_bel(ctx->getBelByLocation(loc));
 }
 
 delay_t XilinxImpl::clock_tree_delay_at(int x, int y, bool bram_clock_pin) const
@@ -234,9 +244,9 @@ bool XilinxImpl::getArcDelayOverride(const NetInfo *net_info, const PortRef &sin
     return true;
 }
 
-delay_t XilinxImpl::predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const
+delay_t XilinxImpl::predict_clock_tree_delay(Loc src_loc, Loc dst_loc) const
 {
-    const bool tree_off_or_not_global = !ct_enabled || !is_global_clock_bel(src_bel);
+    const bool tree_off_or_not_global = !ct_enabled || !is_global_clock_at(src_loc);
     if (tree_off_or_not_global)
         return -1;
     // The source's own site adds nothing: every BUFGCTRL of a 7-series die
@@ -244,7 +254,8 @@ delay_t XilinxImpl::predict_clock_tree_delay(BelId src_bel, BelId dst_bel) const
     // from (ct_centre_y is the mean of those rows), and the regional buffers
     // (BUFH, BUFR, BUFIO) are not global clock bels, so their sinks keep the
     // routed delay.
-    return ct_rates.flat_route_ps + clock_tree_delay(dst_bel);
+    // Only the sink's tile matters, not which of its bels it is.
+    return ct_rates.flat_route_ps + clock_tree_delay(BelId(tile_by_xy(ctx->chip_info, dst_loc.x, dst_loc.y), 0));
 }
 
 NEXTPNR_NAMESPACE_END

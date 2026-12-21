@@ -16,14 +16,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [mistral, ice40, ecp5, generic, nexus, machxo2, himbaechel, rust]
+        arch: [mistral, ice40, ecp5, generic, nexus, himbaechel, rust]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       DEPS_PATH: ${{ github.workspace }}/deps
-      YOSYS_REVISION: 7045cf509e1d95cbc973746674cf2d7c73c02e50
-      ICESTORM_REVISION: 68044cc4dac829729ccd0ee88d0780525b515746
-      TRELLIS_REVISION: 36c615d1740473cc3574464c7f0bed44da20e5b6
+      YOSYS_REVISION: 730d71aa76472ca83352e621c5da7636e71bb01b
+      ICESTORM_REVISION: d9526279e3eacd12ff9168976ef0a384061902ab
+      TRELLIS_REVISION: 8e1feb3a8f8740962c409f85dc2e90bc2b178306
       PRJOXIDE_REVISION: be5891272a783f6c7d890da7f8dbf663dcaf61f4
       MISTRAL_REVISION: ebfc0dd2cc7d6d2159b641a397c88554840e93c9
       APYCULA_REVISION: 0.8.2a1
@@ -64,7 +64,7 @@ jobs:
       id: cache-yosys
       with:
         path: .yosys
-        key: cache-yosys-${{ env.YOSYS_REVISION }}-r3
+        key: cache-yosys-${{ env.YOSYS_REVISION }}-r4
 
     - name: Build yosys
       run: |
@@ -77,7 +77,7 @@ jobs:
       id: cache-icestorm
       with:
         path: .icestorm
-        key: cache-icestorm-${{ env.ICESTORM_REVISION }}-r3
+        key: cache-icestorm-${{ env.ICESTORM_REVISION }}-r4
       if: matrix.arch == 'ice40'
 
     - name: Build icestorm
@@ -91,21 +91,21 @@ jobs:
       id: cache-trellis
       with:
         path: .trellis
-        key: cache-trellis-${{ env.TRELLIS_REVISION }}-r3
-      if: matrix.arch == 'ecp5' || matrix.arch == 'machxo2'
+        key: cache-trellis-${{ env.TRELLIS_REVISION }}-r4
+      if: matrix.arch == 'ecp5' || matrix.arch == 'himbaechel'
 
     - name: Build trellis
       run: |
         source ./.github/ci/build_common.sh
         build_trellis
-      if: (matrix.arch == 'ecp5' || matrix.arch == 'machxo2') && steps.cache-trellis.outputs.cache-hit != 'true'
+      if: (matrix.arch == 'ecp5' || matrix.arch == 'himbaechel') && steps.cache-trellis.outputs.cache-hit != 'true'
 
     - name: Cache prjoxide installation
       uses: actions/cache@v4
       id: cache-prjoxide
       with:
         path: .prjoxide
-        key: cache-prjoxide-${{ env.PRJOXIDE_REVISION }}-r3
+        key: cache-prjoxide-${{ env.PRJOXIDE_REVISION }}-r4
       if: matrix.arch == 'nexus'
 
     - name: Build prjoxide

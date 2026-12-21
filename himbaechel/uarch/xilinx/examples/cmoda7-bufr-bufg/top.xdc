@@ -1,0 +1,10 @@
+# Digilent Cmod A7-35T (xc7a35tcpg236-1)
+set_property PACKAGE_PIN L17 [get_ports clk]
+set_property IOSTANDARD LVCMOS33 [get_ports clk]
+create_clock -period 83.333 [get_ports clk]
+set_property PACKAGE_PIN C17 [get_ports clk2]
+set_property IOSTANDARD LVCMOS33 [get_ports clk2]
+set_property PACKAGE_PIN A17 [get_ports {led[0]}]
+set_property IOSTANDARD LVCMOS33 [get_ports {led[0]}]
+set_property PACKAGE_PIN C16 [get_ports {led[1]}]
+set_property IOSTANDARD LVCMOS33 [get_ports {led[1]}]

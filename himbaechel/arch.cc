@@ -38,7 +38,7 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
-static constexpr int database_version = 6;
+static constexpr int database_version = 8;
 
 static const ChipInfoPOD *get_chip_info(const RelPtr<ChipInfoPOD> *ptr) { return ptr->get(); }
 
@@ -208,11 +208,7 @@ void Arch::init_tiles()
     wire_dense_base.push_back(int32_t(base));
 }
 
-void Arch::late_init()
-{
-    BaseArch::init_cell_types();
-    BaseArch::init_bel_buckets();
-}
+void Arch::late_init() { BaseArch::init_bel_buckets(); }
 
 BelId Arch::getBelByName(IdStringList name) const
 {
@@ -276,8 +272,11 @@ std::vector<IdString> Arch::getBelPins(BelId bel) const
 bool Arch::pack()
 {
     log_break();
-    uarch->pack();
-    getCtx()->assignArchInfo();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->pack();
+        getCtx()->assignArchInfo();
+    }
     getCtx()->settings[id("pack")] = 1;
     log_info("Checksum: 0x%08x\n", getCtx()->checksum());
     return true;
@@ -286,8 +285,14 @@ bool Arch::pack()
 bool Arch::place()
 {
     bool retVal = false;
-    uarch->prePlace();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->prePlace();
+    }
     std::string placer = str_or_default(settings, id("placer"), defaultPlacer);
+    if (placer == "default") {
+        placer = uarch->getDefaultPlacer();
+    }
     if (placer == "heap") {
         PlacerHeapCfg cfg(getCtx());
         uarch->configurePlacerHeap(cfg);
@@ -302,16 +307,22 @@ bool Arch::place()
     } else {
         log_error("Himbächel architecture does not support placer '%s'\n", placer.c_str());
     }
-    uarch->postPlace();
-    getCtx()->settings[getCtx()->id("place")] = 1;
-    archInfoToAttributes();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->postPlace();
+        getCtx()->settings[getCtx()->id("place")] = 1;
+        archInfoToAttributes();
+    }
     return retVal;
 }
 
 bool Arch::route()
 {
     set_fast_pip_delays(true);
-    uarch->preRoute();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->preRoute();
+    }
     std::string router = str_or_default(settings, id("router"), defaultRouter);
     if (router == "default") {
         router = uarch->getDefaultRouter();
@@ -332,10 +343,13 @@ bool Arch::route()
     } else {
         log_error("Himbächel architecture does not support router '%s'\n", router.c_str());
     }
-    uarch->postRoute();
-    getCtx()->settings[getCtx()->id("route")] = 1;
-    archInfoToAttributes();
-    uarch->postRouteArchInfo();
+    {
+        std::lock_guard<Context> lock{*getCtx()};
+        uarch->postRoute();
+        getCtx()->settings[getCtx()->id("route")] = 1;
+        archInfoToAttributes();
+        uarch->postRouteArchInfo();
+    }
     set_fast_pip_delays(false);
     return result;
 }
@@ -449,16 +463,15 @@ IdString Arch::archArgsToId(ArchArgs args) const
 
 void IdString::initialize_arch(const BaseCtx *ctx) {}
 
-const std::string Arch::defaultPlacer = "heap";
-
-const std::vector<std::string> Arch::availablePlacers = {"sa", "heap", "static"};
+const std::string Arch::defaultPlacer = "default";
+const std::vector<std::string> Arch::availablePlacers = {"default", "sa", "heap", "static"};
 
 const std::string Arch::defaultRouter = "default";
 const std::vector<std::string> Arch::availableRouters = {"default", "router1", "router2"};
 
 void Arch::set_fast_pip_delays(bool fast_mode)
 {
-    if (fast_mode && !fast_pip_delays) {
+    if (!fast_mode && fast_pip_delays) {
         // Have to rebuild these structures
         drive_res.clear();
         load_cap.clear();
@@ -630,6 +643,18 @@ IdString Arch::get_tile_type(int tile) const
 {
     auto &tile_data = chip_tile_info(chip_info, tile);
     return IdString(tile_data.type_name);
+}
+
+bool Arch::getBelHidden(BelId bel) const
+{
+    auto flags = chip_bel_info(chip_info, bel).flags;
+    if (flags & BelDataPOD::FLAG_HIDDEN) {
+        return true;
+    } else if ((flags & BelDataPOD::FLAG_PKGPIN) && get_bel_package_pin(bel) == nullptr) {
+        return true;
+    } else {
+        return uarch->getBelHidden(bel);
+    }
 }
 
 std::vector<GraphicElement> Arch::getDecalGraphics(DecalId decal) const

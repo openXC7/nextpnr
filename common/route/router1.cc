@@ -1306,6 +1306,10 @@ bool router1(Context *ctx, const Router1Cfg &cfg)
 #endif
 
         log_info("Checksum: 0x%08x\n", ctx->checksum());
+#ifdef ARCH_HIMBAECHEL
+        // The final report must include the drive_res * load_cap term of pip delays
+        ctx->set_fast_pip_delays(false);
+#endif
         timing_analysis(ctx, true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
                         true /* warn_on_failure */, true /* update_results */);
 
@@ -1501,13 +1505,6 @@ bool Context::checkRoutedDesign() const
     }
 
     return true;
-}
-
-bool Context::getActualRouteDelay(WireId src_wire, WireId dst_wire, delay_t *delay, dict<WireId, PipId> *route,
-                                  bool useEstimate)
-{
-    // FIXME
-    return false;
 }
 
 NEXTPNR_NAMESPACE_END
