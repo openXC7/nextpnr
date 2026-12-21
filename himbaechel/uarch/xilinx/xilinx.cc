@@ -171,8 +171,6 @@ po::options_description XilinxImpl::getUArchOptions()
                            "ffroutethru.py), \"<site>/<bel>\\t<O5|XOR>\" per line: each gets a transparent latch there");
     specific.add_options()("preplaced-share", po::value<std::string>(),
                            "with preplaced=: cells the file does not name may share tiles with those it does");
-    specific.add_options()("carry-both-slices", po::value<std::string>(),
-                           "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
