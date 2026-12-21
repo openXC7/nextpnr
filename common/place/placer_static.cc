@@ -2199,7 +2199,7 @@ class StaticPlacer
                 float crit = d.tmg->get_criticality(CellPortKey(usr));
                 if (crit <= 0)
                     continue;
-                delay_t dly = ctx->predictDelay(db, ni->driver.port, ub, usr.port);
+                delay_t dly = ctx->predictDelay(ctx->getBelLocation(db), ni->driver.port, ctx->getBelLocation(ub), usr.port);
                 cost += d.tweight * std::pow(crit, cfg.dp_crit_exp) * double(dly) / d.delay_unit;
             }
         }
@@ -2563,8 +2563,8 @@ class StaticPlacer
                             continue;
                         float crit = dtmg.get_criticality(CellPortKey(usr));
                         tt += std::pow(crit, cfg.dp_crit_exp) *
-                              double(ctx->predictDelay(ni->driver.cell->bel, ni->driver.port, usr.cell->bel,
-                                                       usr.port)) /
+                              double(ctx->predictDelay(ctx->getBelLocation(ni->driver.cell->bel), ni->driver.port,
+                                                       ctx->getBelLocation(usr.cell->bel), usr.port)) /
                               d.delay_unit;
                     }
                 }

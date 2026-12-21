@@ -1626,7 +1626,7 @@ class HeAPPlacer
             for (auto cell : p->solve_cells) {
                 if (cell->bel == BelId())
                     continue;
-                auto &cl = p->cell_locs.at(cell->name);
+                auto &cl = p->cell_locs.at(cell->udata);
                 Loc l = ctx->getBelLocation(cell->bel);
                 disp[ctx->getBelBucketForCellType(cell->type)].push_back(std::abs(l.x - int(cl.rawx)) +
                                                                           std::abs(l.y - int(cl.rawy)));
@@ -2300,11 +2300,11 @@ class HeAPPlacer
             auto loc = [&](CellInfo *c, int &x, int &y) -> bool {
                 if (c == nullptr)
                     return false;
-                auto it = p->cell_locs.find(c->name);
-                if (it == p->cell_locs.end())
+                if (c->udata < 0 || c->udata >= int(p->cell_locs.size()))
                     return false;
-                x = std::max(0, std::min(BW * B - 1, it->second.x));
-                y = std::max(0, std::min(BH * B - 1, it->second.y));
+                const auto &cl = p->cell_locs.at(c->udata);
+                x = std::max(0, std::min(BW * B - 1, cl.x));
+                y = std::max(0, std::min(BH * B - 1, cl.y));
                 return true;
             };
             for (auto &net_pair : ctx->nets) {

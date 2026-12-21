@@ -947,7 +947,8 @@ void XilinxImpl::apply_loc_constraints(const pool<IdString> &only_types)
 // no prefix (X<x>Y<y>), so a first part with "_X<x>Y<y>" is a site; the bel
 // part may have dots of its own. Names are compared as strings: this interns
 // no id.
-std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name) const
+std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name,
+                                                bool absent_is_error) const
 {
     const size_t slash = name.find('/');
     const bool name_has_one_slash = slash != std::string::npos && name.find('/', slash + 1) == std::string::npos;
@@ -988,6 +989,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool device_has_no_such_site = site.tile < 0;
+    if (device_has_no_such_site && !absent_is_error)
+        return name;
     if (device_has_no_such_site)
         log_error("cell '%s' has BEL '%s', but this device has no site '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str());
@@ -1003,6 +1006,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool site_has_no_such_bel = bel == BelId();
+    if (site_has_no_such_bel && !absent_is_error)
+        return name;
     if (site_has_no_such_bel)
         log_error("cell '%s' has BEL '%s', but site '%s' has no bel '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str(), bel_part.c_str());
@@ -1581,10 +1586,6 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     cfg.glbBufTypes.insert(id_PSEUDO_VCC);
     cfg.glbBufTypes.insert(id_BUFGCTRL);
     cfg.glbBufTypes.insert(id_BUFG_BUFG);
-
-    cfg.timing_c = 500;
-    cfg.timing_mx = 25;
-    cfg.timing_my = 50;
 
     const bool use_matrix = ctx->args.options.count("static-delay") &&
                             ctx->args.options.at("static-delay").as<std::string>() == "matrix";

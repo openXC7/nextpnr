@@ -2173,7 +2173,7 @@ struct Router2
             }
             if (stcs.empty())
                 return;
-            std::vector<boost::thread> ths;
+            std::vector<std::thread> ths;
             for (size_t i = 0; i < stcs.size(); i++) {
                 ThreadContext *st = stcs[i].get();
                 ths.emplace_back([this, st, label]() { router_thread(*st, /*is_mt=*/true, label); });
@@ -2210,7 +2210,7 @@ struct Router2
             router_thread(tcs.at(i), /*is_mt=*/false);
         }
 #else
-        std::vector<boost::thread> threads;
+        std::vector<std::thread> threads;
         // Deepest sub-regions first; each level's regions are disjoint
         for (int level = depth; level >= 2; level--) {
             std::vector<std::unique_ptr<ThreadContext>> stcs;

@@ -306,7 +306,7 @@ void XilinxImpl::physopt_move()
                 const OutPin *early_pin[2] = {nullptr, nullptr};
                 for (auto &ip : ins) {
                     const BelId from = ip.src_cell >= 0 ? bels[ip.src_cell] : ip.src_bel;
-                    const delay_t t = ip.src_arrival + ctx->predictDelay(from, ip.src_pin, bels[ip.cell], ip.pin);
+                    const delay_t t = ip.src_arrival + ctx->predictDelay(ctx->getBelLocation(from), ip.src_pin, ctx->getBelLocation(bels[ip.cell]), ip.pin);
                     if (ip.required != NO_TIME) {
                         if (ip.required - t < slack) {
                             slack = ip.required - t;
@@ -323,7 +323,7 @@ void XilinxImpl::physopt_move()
                 }
                 for (auto &op : outs) {
                     const BelId to = op.dst_cell >= 0 ? bels[op.dst_cell] : op.dst_bel;
-                    const delay_t need = op.required - ctx->predictDelay(bels[op.cell], op.pin, to, op.dst_pin);
+                    const delay_t need = op.required - ctx->predictDelay(ctx->getBelLocation(bels[op.cell]), op.pin, ctx->getBelLocation(to), op.dst_pin);
                     if (op.arrival != NO_TIME) {
                         if (need - op.arrival < slack) {
                             slack = need - op.arrival;

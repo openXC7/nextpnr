@@ -780,7 +780,7 @@ void XilinxImpl::physopt_remap()
                         delay_t a = signal_arrival[s];
                         if (signal_bel[s] != BelId()) {
                             const NetInfo *sn = signal_net[s];
-                            a += ctx->predictDelay(signal_bel[s], sn->driver.port, b, ctx->idf("A%d", int(i) + 1));
+                            a += ctx->predictDelay(ctx->getBelLocation(signal_bel[s]), sn->driver.port, ctx->getBelLocation(b), ctx->idf("A%d", int(i) + 1));
                         }
                         t = std::max(t, a);
                     }
@@ -791,7 +791,7 @@ void XilinxImpl::physopt_remap()
                     delay_t worst = t - earliest_required;
                     if (out_of_signal.count(n.out))
                         for (auto &r : readers[out_of_signal.at(n.out)])
-                            worst = std::max(worst, t + ctx->predictDelay(b, id_O6, r.bel, r.pin) - r.required);
+                            worst = std::max(worst, t + ctx->predictDelay(ctx->getBelLocation(b), id_O6, ctx->getBelLocation(r.bel), r.pin) - r.required);
                     return worst;
                 };
                 std::vector<std::pair<delay_t, BelId>> ranked;

@@ -771,7 +771,7 @@ void XC7Packer::pack_carries()
                         for (int j = 0; j < 6; j++)
                             if (NetInfo *ix = di_lut_found->getPort(ctx->idf("I%d", j)))
                                 di_side.push_back(ix);
-                        const bool s_uses_a6 = s_lut != nullptr && s_pins >= 6;
+                        const bool s_uses_a6 = s_lut != nullptr && s_inputs >= 6;
                         if (fl->second.as_string() == here5 && !s_uses_a6 && pins_fit(s_side, di_side)) {
                             di_lut = di_lut_found;
                             ++di_ref_here;
