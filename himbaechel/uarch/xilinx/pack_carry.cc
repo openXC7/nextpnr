@@ -45,17 +45,19 @@ bool XC7Packer::has_illegal_fanout(NetInfo *carry)
         return true;
     CellInfo *muxcy = nullptr, *xorcy = nullptr;
     for (auto &usr : carry->users) {
-        if (usr.cell->type == id_MUXCY) {
+        // with carry_co_out a carry's load on another stage's DI, S or LI is a fabric load (out by the CO pin)
+        const bool chain_port = usr.port == id_CI;
+        if (usr.cell->type == id_MUXCY && (chain_port || !carry_co_out)) {
             if (muxcy != nullptr)
                 return true;
-            else if (usr.port != id_CI)
+            else if (!chain_port)
                 return true;
             else
                 muxcy = usr.cell;
-        } else if (usr.cell->type == id_XORCY) {
+        } else if (usr.cell->type == id_XORCY && (chain_port || !carry_co_out)) {
             if (xorcy != nullptr)
                 return true;
-            else if (usr.port != id_CI)
+            else if (!chain_port)
                 return true;
             else
                 xorcy = usr.cell;
@@ -374,7 +376,7 @@ void XC7Packer::pack_carries()
                 break;
             muxcy = nullptr;
             for (auto &user : mux_ci->users) {
-                if (user.cell->type == id_MUXCY) {
+                if (user.cell->type == id_MUXCY && user.port == id_CI) { // the chain, not a fabric load on DI/S
                     muxcy = user.cell;
                     break;
                 }
