@@ -736,7 +736,10 @@ void XC7Packer::pack_carries()
             int lut_inp_count = int(unique_lut_inputs.size());
             if (!s_lut)
                 ++lut_inp_count; // for feedthrough
-            if (!di_lut && stage_di_ref != 'X')
+            // a constant's feed-through is a LUT with no pins (INIT 00 or 11): no input to count
+            const bool di_is_constant = c4_di != nullptr && (c4_di->name == ctx->id("$PACKER_GND_NET") ||
+                                                             c4_di->name == ctx->id("$PACKER_VCC_NET"));
+            if (!di_lut && stage_di_ref != 'X' && !di_is_constant)
                 ++lut_inp_count; // for feedthrough
             NetInfo *cyinit_z = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
             const bool di_can_bypass =

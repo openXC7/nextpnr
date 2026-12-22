@@ -418,6 +418,11 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     return true;
                 if (lut6->lut.is_memory || lut6->lut.is_srl || lut6->lut.output_count > 1)
                     return false;
+                // a constant D is a 5LUT with no pin (INIT 00 or 11), beside a 6LUT on any five inputs
+                const bool d_is_constant = d != nullptr && (d->name == ctx->id("$PACKER_GND_NET") ||
+                                                            d->name == ctx->id("$PACKER_VCC_NET"));
+                if (d_is_constant)
+                    return lut6->lut.input_count <= 5;
                 bool reads_d = false;
                 for (int k = 0; k < lut6->lut.input_count; k++)
                     reads_d |= lut6->lut.input_sigs[k] == d;
@@ -441,7 +446,19 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     x_net = ff1->ff.d;
                     ff1_uses_x = true;
                 } else if (!route_through_available) {
-                    if (!o5_pass_available(ff1->ff.d)) {
+                    // the 6LUT as the buffer when the 5LUT is in use and the 6LUT idle (O6 -> xFFMUX): a LUT1 beside
+                    // the 5LUT, the pair on at most five inputs, A6 high -- as Vivado routes through the 6LUT then
+                    auto o6_pass_available = [&](const NetInfo *d) {
+                        if (!ff_o5_pass || lut6 != nullptr || lut5 == nullptr || o5_pass_taken)
+                            return false;
+                        if (lut5->lut.is_memory || lut5->lut.is_srl || lut5->lut.output_count > 1)
+                            return false;
+                        bool reads_d = false;
+                        for (int k = 0; k < lut5->lut.input_count; k++)
+                            reads_d |= lut5->lut.input_sigs[k] == d;
+                        return lut5->lut.input_count + (reads_d ? 0 : 1) <= 5;
+                    };
+                    if (!o5_pass_available(ff1->ff.d) && !o6_pass_available(ff1->ff.d)) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "main FF fed from fabric, X pin taken, no LUT route-through/5LUT pass", false);
                     }
@@ -540,7 +557,17 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (out_fmux_cell != nullptr) {
                 auto out_fmux = get_tags(out_fmux_cell);
                 NetInfo *f7f8 = out_fmux->mux.out;
-                if (f7f8 != nullptr && !f7f8->users.empty() && (f7f8->users.entries() > 1 || ((ff1 == nullptr || f7f8 != ff1->ff.d)))) {
+                // the loads that leave the position: not its own FF, and not the F8 an F7 feeds in this slice
+                int f7f8_outside = 0;
+                if (f7f8 != nullptr)
+                    for (auto &usr : f7f8->users) {
+                        const bool own_ff = ff1 != nullptr && usr.cell == lts.cells[i << 4 | BEL_FF] && f7f8 == ff1->ff.d;
+                        const bool f8_in_slice = usr.cell->type == out_fmux_cell->type && usr.port != id_S &&
+                                                 usr.cell->bel != BelId() && usr.cell->bel.tile == out_fmux_cell->bel.tile;
+                        if (!own_ff && !f8_in_slice)
+                            ++f7f8_outside;
+                    }
+                if (f7f8_outside > 0) {
                     if (mux_output_used) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "OUTMUX: F7/F8 out plus other user", false); // Memory and SRLs only valid in SLICEMs
@@ -1070,20 +1097,31 @@ void XilinxImpl::insert_ff_o5_passes()
     for (CellInfo *ff : o5_pass_wanted) {
         Loc l = ctx->getBelLocation(ff->bel);
         BelId l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_5LUT));
-        if (l5bel == BelId() || ctx->getBoundBelCell(l5bel) != nullptr)
+        BelId l6bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_6LUT));
+        const bool main_ff = (l.z & 0xF) == BEL_FF;
+        const bool l5_free = l5bel != BelId() && ctx->getBoundBelCell(l5bel) == nullptr;
+        const bool l6_free = main_ff && l6bel != BelId() && ctx->getBoundBelCell(l6bel) == nullptr;
+        if (!l5_free && !l6_free)
             continue;
         NetInfo *d = ff->getPort(id_D);
         IdString nn = ctx->idf("%s$o5pass", ff->name.c_str(ctx));
         NetInfo *out = ctx->createNet(nn);
         CellInfo *buf = ctx->createCell(nn, id_SLICE_LUTX);
-        buf->addInput(id_A1);
+        const bool d_is_constant =
+                d != nullptr && (d->name == ctx->id("$PACKER_GND_NET") || d->name == ctx->id("$PACKER_VCC_NET"));
         buf->addOutput(id_O6);
-        buf->params[id_INIT] = Property(2, 2);
         buf->attrs[id_X_ORIG_TYPE] = std::string("LUT1");
-        buf->attrs[ctx->id("X_ORIG_PORT_A1")] = std::string("I0");
         buf->attrs[ctx->id("X_ORIG_PORT_O6")] = std::string("O");
         ff->disconnectPort(id_D);
-        buf->connectPort(id_A1, d);
+        if (d_is_constant) {
+            // no pin: the LUT's every bit the constant
+            buf->params[id_INIT] = Property(d->name == ctx->id("$PACKER_VCC_NET") ? 3 : 0, 2);
+        } else {
+            buf->addInput(id_A1);
+            buf->params[id_INIT] = Property(2, 2);
+            buf->attrs[ctx->id("X_ORIG_PORT_A1")] = std::string("I0");
+            buf->connectPort(id_A1, d);
+        }
         buf->connectPort(id_O6, out);
         ff->connectPort(id_D, out);
         ++made;
@@ -1097,6 +1135,8 @@ void XilinxImpl::insert_ff_o5_passes()
                 continue;
             Loc l = ctx->getBelLocation(ff->bel);
             BelId l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_5LUT));
+            if (ctx->getBoundBelCell(l5bel) != nullptr) // the 5LUT in use: the main FF's buffer is the 6LUT
+                l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_6LUT));
             ctx->bindBel(l5bel, ctx->cells.at(nn).get(), STRENGTH_LOCKED);
         }
     }
