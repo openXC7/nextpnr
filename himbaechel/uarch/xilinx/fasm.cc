@@ -2038,7 +2038,7 @@ struct FasmBackend
 
     bool ilogic_cell_inverts_d(const CellInfo *ci) const
     {
-        return ci->type.in(id_ILOGICE3_IFF, id_ISERDESE2_ISERDESE2) && ci->getPort(id_D) != nullptr &&
+        return ci->type.in(id_ILOGICE3_IFF, ctx->id("ILOGICE2_IFF"), id_ISERDESE2_ISERDESE2) && ci->getPort(id_D) != nullptr &&
                bool_or_default(ci->params, id_IS_D_INVERTED, false);
     }
 
@@ -2093,7 +2093,7 @@ struct FasmBackend
                 ologic_t1_low.insert(tile + "/" + site_y);
         }
 
-        if (ci->type == id_ILOGICE3_IFF) {
+        if (ci->type.in(id_ILOGICE3_IFF, ctx->id("ILOGICE2_IFF"))) {
             write_bit("IDDR.IN_USE");
             write_bit("IDDR_OR_ISERDES.IN_USE");
             write_bit("ISERDES.MODE.MASTER");
@@ -2410,7 +2410,7 @@ struct FasmBackend
                 }
                 write_io_config(ci);
                 blank();
-            } else if (ci->type.in(id_ILOGICE3_IFF, id_OLOGICE2_OUTFF, id_OLOGICE3_OUTFF, id_OLOGICE2_TFF,
+            } else if (ci->type.in(id_ILOGICE3_IFF, ctx->id("ILOGICE2_IFF"), id_OLOGICE2_OUTFF, id_OLOGICE3_OUTFF, id_OLOGICE2_TFF,
                                    id_OLOGICE3_TFF, id_OSERDESE2_OSERDESE2,
                                    id_ISERDESE2_ISERDESE2, id_IDELAYE2_IDELAYE2, id_ODELAYE2_ODELAYE2)) {
                 write_iol_config(ci);

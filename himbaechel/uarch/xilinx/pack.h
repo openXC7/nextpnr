@@ -217,6 +217,7 @@ struct XC7Packer : public XilinxPacker
     void prepare_iologic();
 
     void pack_iologic();
+    void pack_iob_ffs();
     void pack_idelayctrl();
     void pack_cfg();
     // JTAG chain number -> the BSCAN bel of the site that serves it.  USER<n>

@@ -912,6 +912,18 @@ void XilinxPacker::pack_srls()
                 ci->connectPort(tp, ctx->nets[ctx->id("$PACKER_VCC_NET")].get());
             }
         }
+        // An SRL16 the reference places in a 5LUT (Vivado packs two in a LUT, the address on A2-A5 shared, A6
+        // high): the 5LUT has no A6, and takes D on DI1 (from the I pin) and gives Q on O5; its 6LUT partner keeps
+        // D on DI2 (the X pin)
+        auto ref = ci->attrs.find(id_BEL);
+        const bool ref_5lut = ref != ci->attrs.end() && boost::ends_with(ref->second.as_string(), "5LUT");
+        const bool q15_used = ci->getPort(id_MC31) != nullptr && !ci->getPort(id_MC31)->users.empty();
+        if (is_srl16 && ref_5lut && !q15_used) {
+            ci->disconnectPort(id_A6);
+            ci->ports.erase(id_A6);
+            ci->renamePort(id_DI2, id_DI1);
+            ci->renamePort(id_O6, id_O5);
+        }
         const bool is_srl32 = orig_type == "SRLC32E";
         if (is_srl32) {
             for (int i = 4; i >= 0; i--) {

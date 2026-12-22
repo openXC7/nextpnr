@@ -18,6 +18,7 @@
  *
  */
 
+#include <optional>
 #include <boost/algorithm/string.hpp>
 #include "pack.h"
 
@@ -89,6 +90,22 @@ unsigned XC7Packer::walk_dsp(CellInfo *root, CellInfo *current_cell, int constr_
         // are only connected to the DSP above
         auto previous_y = (current_cell == root) ? 0 : current_cell->constr_y;
         cascaded_cell->constr_y = previous_y + (is_lower_bel ? -5 : 0);
+        // The next DSP tile of a column is not always 5 rows on (a clock or break row between them): with a
+        // reference placement of the chain the offset is the one it has, the cascade's next DSP being the
+        // one the column links
+        auto ref_loc = [&](const CellInfo *c) -> std::optional<Loc> {
+            auto fnd = c->attrs.find(id_BEL);
+            if (fnd == c->attrs.end())
+                return {};
+            BelId bel = ctx->getBelByNameStr(fnd->second.as_string());
+            if (bel == BelId())
+                return {};
+            return ctx->getBelLocation(bel);
+        };
+        auto root_ref = ref_loc(root), casc_ref = ref_loc(cascaded_cell);
+        if (root_ref && casc_ref && casc_ref->x == root_ref->x && casc_ref->z == constr_z &&
+            casc_ref->y - root_ref->y <= previous_y && casc_ref->y - root_ref->y >= previous_y - 6)
+            cascaded_cell->constr_y = casc_ref->y - root_ref->y;
         cascaded_cell->constr_z = constr_z;
         cascaded_cell->constr_abs_z = true;
 

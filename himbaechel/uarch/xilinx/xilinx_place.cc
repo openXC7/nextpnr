@@ -385,7 +385,10 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     // via X it would need the same exit-and-reenter the router
                     // does not model.  Flat reject (same class as the main-FF
                     // case above).  (Port of nextpnr-xilinx.)
-                    if (driven_by_this_slice_carry) {
+                    // As for the main FF: with LUT route-through pips into the FF mux the chipdb is the one
+                    // Vivado's import uses, and the carry output reaches X by its own position's xMUX and the
+                    // fabric, the way Vivado routes it
+                    if (driven_by_this_slice_carry && !ff_routethru_pips) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "5FF fed by carry output", false);
                     }
@@ -1130,7 +1133,14 @@ void XilinxImpl::fixup_placement()
                     if (!lut6->ports.count(id_A6)) {
                         lut6->addInput(id_A6);
                     }
-                    lut6->connectPort(id_A6, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                    // A6 high for the fractured LUT; a 6LUT SRL16 has it so already
+                    NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+                    NetInfo *a6 = lut6->getPort(id_A6);
+                    if (a6 != nullptr && a6 != vcc)
+                        log_error("LUT '%s' in the 6LUT beside the LUT-RAM/SRL '%s' uses A6, which must be high\n",
+                                  ctx->nameOf(lut6), ctx->nameOf(lut5));
+                    if (a6 == nullptr)
+                        lut6->connectPort(id_A6, vcc);
                 }
                 continue;
             }
