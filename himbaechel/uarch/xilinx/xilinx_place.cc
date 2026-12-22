@@ -356,7 +356,10 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     // ("Failed to route arc ... CARRY4_O2 to AFFMUX_OUT").
                     // Flat reject; the FF is placeable in any OTHER slice via
                     // a normal fabric route.  (Port of nextpnr-xilinx.)
-                    if (driven_by_this_slice_carry) {
+                    // A chipdb with LUT route-through pips into the FF mux has the path Vivado uses: the carry
+                    // output leaves by its own position's xMUX and comes back on a LUT pin of this position, through
+                    // the idle LUT to the xFFMUX (or on the X pin) -- an indirect feed like any other from the fabric.
+                    if (driven_by_this_slice_carry && !ff_routethru_pips) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "main FF fed by another position's carry output", false);
                     }
@@ -463,12 +466,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // collision with top address bits
             if (tile_is_memory && !small_memory) {
                 auto top_lut = get_tags(lts.cells[(3 << 4) | BEL_6LUT]);
+                // a write-address bit the top LUTRAM does not have (a 32-deep RAM has neither WA6 nor WA7)
+                // leaves its X pin to other uses
                 if (top_lut) {
-                    if ((i == 2) && x_net != top_lut->lut.address_msb[0]) {
+                    if ((i == 2) && top_lut->lut.address_msb[0] != nullptr && x_net != top_lut->lut.address_msb[0]) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM address MSB vs X use (C)", false);
                     }
-                    if ((i == 1) && x_net != top_lut->lut.address_msb[1]) {
+                    if ((i == 1) && top_lut->lut.address_msb[1] != nullptr && x_net != top_lut->lut.address_msb[1]) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM address MSB vs X use (B)", false);
                     }

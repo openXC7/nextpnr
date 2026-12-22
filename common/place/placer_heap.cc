@@ -61,11 +61,28 @@
 #ifndef NPNR_DISABLE_THREADS
 #include <thread>
 #endif
+#include <csignal>
 
 NEXTPNR_NAMESPACE_BEGIN
 
 // set by an architecture's isBelLocationValid when it says no: what rule (for -o preplaced-why)
 const char *placer_invalid_reason = nullptr;
+
+// NPNR_STOP_ON_ILLEGAL=1: the first constrained cell refused as illegal where it was asked to be (a reference
+// placement nextpnr does not accept) stops the run with SIGTRAP, in the debugger if there is one (run nextpnr
+// under gdb: it cannot be attached to), after logging the cell, the rule and the tile's contents.
+void stop_on_illegal(Context *ctx, const CellInfo *cell, const std::string &where, const std::string &reason,
+                     const std::string &contents)
+{
+    static const bool stop = getenv("NPNR_STOP_ON_ILLEGAL") != nullptr;
+    if (!stop)
+        return;
+    log_info("stop-on-illegal: cell '%s' (%s) at %s: %s\n", ctx->nameOf(cell), cell->type.c_str(ctx), where.c_str(),
+             reason.c_str());
+    log_info("stop-on-illegal: tile holds%s\n", contents.c_str());
+    log_flush();
+    std::raise(SIGTRAP);
+}
 
 
 namespace {
@@ -620,6 +637,7 @@ class HeAPPlacer
         // With placer/dropBadConstraints a constraint whose bel cannot take the cell (another cell holds it, or it
         // is of another type) is refused and the cell placed freely, rather than stopping the run
         auto refuse_at_bind = [&](CellInfo *cell, BelId bel, const std::string &reason) {
+            stop_on_illegal(ctx, cell, bel != BelId() ? ctx->nameOfBel(bel) : "-", reason, tile_contents(bel));
             note_why(cell, reason, bel);
             cell->attrs.erase(ctx->id("BEL"));
             ++refused_at_bind;
@@ -677,8 +695,10 @@ class HeAPPlacer
         int roots_implied = 0;
         auto free_cluster = [&](ClusterId cl) {
             for (CellInfo *m : cluster2cells.at(cl))
-                if (m->bel != BelId() && m->belStrength <= STRENGTH_USER)
+                if (m->bel != BelId() && m->belStrength <= STRENGTH_USER) {
+                    stop_on_illegal(ctx, m, ctx->nameOfBel(m->bel), cluster_reason, tile_contents(m->bel));
                     note_why(m, cluster_reason, m->bel);
+                }
             for (CellInfo *m : cluster2cells.at(cl)) {
                 if (m->bel != BelId() && m->belStrength <= STRENGTH_USER) {
                     ctx->unbindBel(m->bel);
@@ -896,6 +916,9 @@ class HeAPPlacer
                             continue;
                         ctx->unbindBel(ob);
                         if (ctx->isBelLocationValid(bel)) {
+                            stop_on_illegal(ctx, oc, ctx->nameOfBel(ob),
+                                            vreason + " (dropped to keep cluster " + cell->cluster.str(ctx) + " whole)",
+                                            vcontents);
                             if (why_out)
                                 *why_out << "refused\t" << oc->type.c_str(ctx) << "\t" << oc->name.c_str(ctx) << "\t"
                                          << ctx->nameOfBel(ob) << "\t" << vreason << " (dropped to keep cluster "
@@ -925,6 +948,10 @@ class HeAPPlacer
                     }
                     if (ctx->isBelLocationValid(bel)) {
                         for (auto &o : off) {
+                            stop_on_illegal(ctx, o.second, ctx->nameOfBel(o.first),
+                                            vreason + " (dropped with others to keep cluster " +
+                                                    cell->cluster.str(ctx) + " whole)",
+                                            vcontents);
                             if (why_out)
                                 *why_out << "refused\t" << o.second->type.c_str(ctx) << "\t" << o.second->name.c_str(ctx)
                                          << "\t" << ctx->nameOfBel(o.first) << "\t" << vreason
@@ -945,6 +972,7 @@ class HeAPPlacer
                     cluster_reason = "cluster: member " + cell->name.str(ctx) + " in an illegal tile, " + vreason;
                     free_cluster(cell->cluster);
                 } else {
+                    stop_on_illegal(ctx, cell, ctx->nameOfBel(bel), vreason, tile_contents(bel));
                     note_why(cell, vreason, bel);
                     ctx->unbindBel(bel);
                     cell->attrs.erase(ctx->id("BEL"));

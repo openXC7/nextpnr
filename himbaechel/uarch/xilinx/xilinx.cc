@@ -126,6 +126,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("carry-co-out", po::value<std::string>(),
                            "1: a carry net with fabric loads leaves through the CARRY4 CO pin instead of a feed-out stage "
                            "(on with preplaced-share)");
+    specific.add_options()("carry-di-ref", po::value<std::string>(),
+                           "with preplaced=: each carry stage's DI source in the reference, \"<carry4>\\t<stage>\\t<X|O5>\" "
+                           "per line (vivado_import/match.py's .carrydi): X the bypass pin, O5 the 5LUT");
     specific.add_options()("carry-cyinit-const", po::value<std::string>(),
                            "1: a constant carry-in is PRECYINIT's 0/1, leaving AX free (on with preplaced-share)");
     specific.add_options()("carry-s-keep", po::value<std::string>(),

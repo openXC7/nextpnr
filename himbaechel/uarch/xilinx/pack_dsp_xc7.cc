@@ -187,8 +187,18 @@ void XC7Packer::pack_dsps()
     unsigned num_casc = 0;
     for (auto root : dsp_roots) {
         root->constr_abs_z = true;
-        root->constr_z = BEL_LOWER_DSP;
-        unsigned loc_casc = walk_dsp(root, root, BEL_UPPER_DSP);
+        // A cascade runs up from DSP to DSP, across tiles as well: it may start on either DSP of a tile.  The
+        // packer starts it on the lower one unless a reference placement (-o preplaced, Vivado's) puts the root
+        // on the upper one.
+        int root_z = BEL_LOWER_DSP;
+        auto fnd_bel = root->attrs.find(id_BEL);
+        if (fnd_bel != root->attrs.end()) {
+            BelId ref = ctx->getBelByNameStr(fnd_bel->second.as_string());
+            if (ref != BelId() && ctx->getBelLocation(ref).z == BEL_UPPER_DSP)
+                root_z = BEL_UPPER_DSP;
+        }
+        root->constr_z = root_z;
+        unsigned loc_casc = walk_dsp(root, root, root_z == BEL_LOWER_DSP ? BEL_UPPER_DSP : BEL_LOWER_DSP);
         if (loc_casc > 0) {
             root->cluster = root->name;
         }

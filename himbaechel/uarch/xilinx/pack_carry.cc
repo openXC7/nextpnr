@@ -74,6 +74,26 @@ bool XC7Packer::has_illegal_fanout(NetInfo *carry)
 
 void XilinxPacker::split_carry4s()
 {
+    // -o carry-di-ref=<file>: each carry stage's DI source in a reference (Vivado's site mux ACY0..DCY0),
+    // "<carry4>\t<stage>\t<X|O5>" (match.py's .carrydi); pack_carries follows it instead of choosing
+    dict<IdString, std::string> di_ref;
+    if (ctx->args.options.count("carry-di-ref")) {
+        std::ifstream in(ctx->args.options.at("carry-di-ref").as<std::string>());
+        if (!in)
+            log_error("cannot read carry-di-ref file\n");
+        std::string line;
+        while (std::getline(in, line)) {
+            auto t1 = line.find('\t'), t2 = line.find('\t', t1 + 1);
+            if (t1 == std::string::npos || t2 == std::string::npos)
+                continue;
+            std::string &r = di_ref[ctx->id(line.substr(0, t1))];
+            if (r.empty())
+                r = "----";
+            int stage = std::stoi(line.substr(t1 + 1, t2 - t1 - 1));
+            if (stage >= 0 && stage < 4)
+                r[stage] = line.substr(t2 + 1) == "O5" ? '5' : 'X';
+        }
+    }
     std::vector<CellInfo *> carry4s;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
@@ -100,6 +120,9 @@ void XilinxPacker::split_carry4s()
                 if (dot != std::string::npos)
                     muxcy->attrs[ctx->id("X_CARRY_REF")] = b.substr(0, dot) + "." + std::string(1, char('A' + i)) + "6LUT";
             }
+            auto fnd_di = di_ref.find(ci->name);
+            if (fnd_di != di_ref.end() && fnd_di->second[i] != '-')
+                muxcy->attrs[ctx->id("X_CARRY_DI_REF")] = std::string(1, fnd_di->second[i]);
             muxcy->connectPort(id_CI, cin);
             xorcy->connectPort(id_CI, cin);
             ci->movePortTo(ctx->idf("DI[%d]", i), muxcy, id_DI);
@@ -419,7 +442,7 @@ void XC7Packer::pack_carries()
     pool<IdString> lut_types{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5};
 
     pool<IdString> folded_nets;
-    int moved = 0, duplicated = 0, bypassed = 0;
+    int moved = 0, duplicated = 0, bypassed = 0, di_ref_followed = 0;
     // A DI input's mux has two legs: the position's O5, or the AX/BX/CX/DX
     // bypass pin straight from the fabric.  A net that is not a LUT output
     // fitting beside the S LUT used to get a buffer LUT in the 5LUT (9,000
@@ -608,7 +631,12 @@ void XC7Packer::pack_carries()
                 }
             }
             CellInfo *di_lut_found = nullptr;
-            if (c4_di) {
+            // the reference's DI source for this stage (-o carry-di-ref): 'X' the bypass pin, so no LUT of the DI
+            // comes into the stage's 5LUT
+            auto fnd_stage_di_ref = muxcy->attrs.find(ctx->id("X_CARRY_DI_REF"));
+            const char stage_di_ref =
+                    fnd_stage_di_ref == muxcy->attrs.end() ? 0 : fnd_stage_di_ref->second.as_string()[0];
+            if (c4_di && stage_di_ref != 'X') {
                 if (c4_di->users.entries() == 1 && c4_di->driver.cell != nullptr &&
                     lut_types.count(c4_di->driver.cell->type)) {
                     di_lut = c4_di->driver.cell;
@@ -708,7 +736,7 @@ void XC7Packer::pack_carries()
             int lut_inp_count = int(unique_lut_inputs.size());
             if (!s_lut)
                 ++lut_inp_count; // for feedthrough
-            if (!di_lut)
+            if (!di_lut && stage_di_ref != 'X')
                 ++lut_inp_count; // for feedthrough
             NetInfo *cyinit_z = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
             const bool di_can_bypass =
@@ -802,7 +830,15 @@ void XC7Packer::pack_carries()
                     for (NetInfo *sn : s_nets)
                         di_on_s_pin |= (sn == c4_di);
                 const bool di_is_s = c4_di == c4_s;
-                if (di_share && !di_is_constant && di_is_s && s_lut_is_real && s_inputs <= 5) {
+                // the reference's own choice, when there is one: 'X' the bypass pin, '5' the 5LUT
+                auto fnd_di_ref = muxcy->attrs.find(ctx->id("X_CARRY_DI_REF"));
+                const char di_ref = fnd_di_ref == muxcy->attrs.end() ? 0 : fnd_di_ref->second.as_string()[0];
+                if (di_ref == 'X' && !bypass_pin_is_cyinit) {
+                    int mask = int_or_default(c4->params, id_DI_BYPASS, 0) | (1 << z);
+                    c4->params[id_DI_BYPASS] = Property(mask, 4);
+                    ++bypassed;
+                    ++di_ref_followed;
+                } else if (di_share && !di_is_constant && di_is_s && s_lut_is_real && s_inputs <= 5) {
                     // The 5LUT repeats the S function on the same pins
                     CellInfo *dup = ctx->createCell(ctx->idf("%s$DI%d_DUP", c4->name.c_str(ctx), z), s_lut->type);
                     NetInfo *dup_out = ctx->createNet(ctx->idf("%s$DI%d_DUP_O", c4->name.c_str(ctx), z));
@@ -877,6 +913,8 @@ void XC7Packer::pack_carries()
                  di_shared, di_repeated);
     if (bypassed > 0)
         log_info("   %d carry DI inputs take the bypass pin instead of a buffer LUT.\n", bypassed);
+    if (di_ref_followed > 0)
+        log_info("   carry-di-ref: %d carry DI inputs on the bypass pin as the reference has them.\n", di_ref_followed);
 
     if (co_exposed)
         log_info("   carry-co-out: %d carry outputs leave through a CO pin.\n", co_exposed);

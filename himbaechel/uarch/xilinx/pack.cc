@@ -136,6 +136,15 @@ CellInfo *XilinxPacker::feed_through_lut(NetInfo *net, const std::vector<PortRef
     CellInfo *lut = create_lut(stringf("%s$LUT$%s$%s", net->name.c_str(ctx), first.cell->name.c_str(ctx),
                                        first.port.c_str(ctx)),
                                {net}, feedthru_net, Property(2));
+    // A constant needs no pin: the LUT is its INIT (00 or 11) with the input left open, as Vivado makes a constant
+    // of an O5 (CARRY4 DI from the 5LUT beside a 6LUT whose pins are all taken).  Fed from the GND/VCC net, it
+    // would count as a sixth distinct input of its position.
+    const bool net_is_constant = net->name == ctx->id("$PACKER_GND_NET") || net->name == ctx->id("$PACKER_VCC_NET");
+    if (net_is_constant) {
+        const bool high = net->name == ctx->id("$PACKER_VCC_NET");
+        lut->disconnectPort(id_I0);
+        lut->params[id_INIT] = Property(high ? 3 : 0, 2);
+    }
 
     for (auto &usr : feed_users) {
         usr.cell->disconnectPort(usr.port);
@@ -159,6 +168,18 @@ CellInfo *XilinxPacker::feed_through_muxf(NetInfo *net, IdString type, const std
     for (auto &usr : feed_users) {
         usr.cell->disconnectPort(usr.port);
         usr.cell->connectPort(usr.port, feedthru_net);
+    }
+    // A constant comes from a constant LUT on I0 (the select is 0), the LUT on I1 left free, as Vivado makes it;
+    // otherwise the GND/VCC driver itself would be taken into the mux tree as its I0 leaf
+    const bool net_is_constant = net->name == ctx->id("$PACKER_GND_NET") || net->name == ctx->id("$PACKER_VCC_NET");
+    if (net_is_constant) {
+        PortRef pr;
+        pr.cell = mux;
+        pr.port = id_I0;
+        if (type == id_MUXF7)
+            feed_through_lut(net, {pr});
+        else
+            feed_through_muxf(net, id_MUXF7, {pr});
     }
 
     return mux;
@@ -722,6 +743,8 @@ void XilinxPacker::constrain_muxf_tree(CellInfo *curr, CellInfo *base, int zoffs
 {
     if (curr->type == id_SLICE_LUTX && (curr->constr_abs_z || curr->cluster != ClusterId()))
         return;
+    if (curr->isPseudo() || curr->type.in(id_PSEUDO_GND, id_PSEUDO_VCC))
+        return; // a constant's driver is no leaf of a mux tree
 
     int base_z = 0;
     if (base->type == id_MUXF7)
@@ -779,9 +802,19 @@ void XilinxPacker::pack_muxfs()
                 is_constrained((*o->users.begin()).cell) || (*o->users.begin()).port == id_S)
                 mux_roots.push_back(ci);
         } else if (ci->type == id_MUXF7) {
+            // A MUXF7 belongs to the tree of the one MUXF8 it feeds (on I0/I1), whatever else it feeds: the F7
+            // output reaches the F8 inside the slice and leaves by the position's output mux for the other loads,
+            // as Vivado packs it.  Feeding two F8s, or none, it is a root of its own.
             NetInfo *o = ci->getPort(id_O);
-            if (o == nullptr || o->users.entries() != 1 || (*o->users.begin()).cell->type != id_MUXF8 ||
-                is_constrained((*o->users.begin()).cell) || (*o->users.begin()).port == id_S)
+            int f8_data_users = 0;
+            bool f8_constrained = false;
+            if (o != nullptr)
+                for (auto &usr : o->users)
+                    if (usr.cell->type == id_MUXF8 && usr.port != id_S) {
+                        ++f8_data_users;
+                        f8_constrained |= is_constrained(usr.cell);
+                    }
+            if (f8_data_users != 1 || f8_constrained)
                 mux_roots.push_back(ci);
         }
     }
