@@ -181,7 +181,12 @@ class TimingOptimiser
                 // FIXME: This means that we cannot touch carry chains or similar relatively constrained macros
                 std::vector<BelId> free_bels_at_loc;
                 std::vector<BelId> bound_bels_at_loc;
-                for (auto bel : ctx->getBelsByTile(curr_loc.x + dx, curr_loc.y + dy)) {
+                // A cell near the edge of the grid: no tile there (getBelsByTile is not required to
+                // accept a location out of the grid; himbaechel asserts on it).
+                const int nx = curr_loc.x + dx, ny = curr_loc.y + dy;
+                if (nx < 0 || ny < 0 || nx >= ctx->getGridDimX() || ny >= ctx->getGridDimY())
+                    continue;
+                for (auto bel : ctx->getBelsByTile(nx, ny)) {
                     if (!ctx->isValidBelForCellType(cell->type, bel))
                         continue;
                     CellInfo *bound = ctx->getBoundBelCell(bel);

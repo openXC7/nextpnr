@@ -34,6 +34,8 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+#include "gtpe2_channel_defaults.inc"
+
 CellInfo *XilinxPacker::insert_obuf(IdString name, IdString type, NetInfo *i, NetInfo *o, NetInfo *tri)
 {
     auto obuf = create_cell(type, name);
@@ -2487,6 +2489,13 @@ void XC7Packer::pack_gt()
             ci->params[ctx->id("_BOTH_GTREFCLK_USED")] = Property(refclk0_used && refclk1_used);
         } else if (is_gt_channel) {
             bool is_gtp = ci->type == id_GTPE2_CHANNEL;
+            if (is_gtp) {
+                for (const auto &def : gtpe2_channel_defaults) {
+                    IdString param = ctx->id(def.first);
+                    if (!ci->params.count(param))
+                        ci->params[param] = Property::from_string(def.second);
+                }
+            }
             for (auto p : {"CLKRSVD0", "CLKRSVD1", "CPLLLOCKDETCLK", "DMONITORCLK", "DRPCLK", "GTGREFCLK",
                            "PMASCANCLK0", "PMASCANCLK1", "PMASCANCLK2", "PMASCANCLK3", "QPLLLOCKDETCLK", "RXUSRCLK",
                            "RXUSRCLK2", "SCANCLK", "SIGVALIDCLK", "TSTCLK0", "TSTCLK1", "TXPHDLYTSTCLK", "TXUSRCLK",
