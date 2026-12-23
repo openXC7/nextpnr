@@ -28,6 +28,7 @@
 #define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
 #include "himbaechel_constids.h"
 
+#include "extra_data.h"
 #include "xilinx.h"
 
 NEXTPNR_NAMESPACE_BEGIN
@@ -122,6 +123,7 @@ void XilinxImpl::apply_lut_pins()
             std::string orig = str_or_default(ci->attrs, ctx->idf("X_ORIG_PORT_%s", ports[ph.first].c_str(ctx)), "");
             identity &= ci->getPort(ports[ph.first]) == lognet.at(ph.second.front()) && orig == boost::join(ph.second, " ");
         }
+        vivado_pinned_luts.insert(ci->name);
         if (identity) {
             same++;
             continue;
@@ -148,12 +150,122 @@ void XilinxImpl::apply_lut_pins()
              changed, same, missing, mismatch, on5);
 }
 
+// After apply_lut_pins, the LUTs it did not pin (the packer's flip-flop passes and carry feed-throughs, a netlist
+// LUT whose pins did not agree) are fitted around those it did, so a Vivado route reaches each on the pin it used:
+// each input on the pin its partner in the position has the same net on, else on the reference's pin
+// (X_LUT_PIN_REF, -o lut-routethru-ref), else on a pin the partner leaves free. A fractured pair keeps A6 high.
+void XilinxImpl::fit_packer_lut_pins()
+{
+    const IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+    NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+    int refitted = 0, on_ref_pin = 0, a6_tied = 0, no_room = 0;
+    for (auto &ts : tile_status) {
+        if (!ts.lts)
+            continue;
+        for (int z = 0; z < 8; z++) {
+            CellInfo *lut5 = ts.lts->cells[z << 4 | BEL_5LUT];
+            CellInfo *lut6 = ts.lts->cells[z << 4 | BEL_6LUT];
+            if (lut5 == nullptr && lut6 == nullptr)
+                continue;
+            for (CellInfo *ci : {lut6, lut5}) {
+                if (ci == nullptr || vivado_pinned_luts.count(ci->name) || ci->attrs.count(id_X_LUT_AS_DRAM) ||
+                    ci->attrs.count(id_X_LUT_AS_SRL))
+                    continue;
+                CellInfo *partner = ci == lut6 ? lut5 : lut6;
+                const bool on_5lut = ci == lut5;
+                const int npins = (on_5lut || partner != nullptr) ? 5 : 6; // A6 is the pair's, held high
+                // the partner's pins
+                std::vector<NetInfo *> taken(6, nullptr);
+                if (partner != nullptr)
+                    for (int k = 0; k < 6; k++)
+                        taken[k] = partner->getPort(ports[k]);
+                // this LUT's inputs: net -> its logical names
+                std::vector<std::pair<NetInfo *, std::string>> ins;
+                for (int k = 0; k < 6; k++) {
+                    NetInfo *n = ci->getPort(ports[k]);
+                    if (n == nullptr || (k == 5 && n == vcc && partner != nullptr))
+                        continue;
+                    ins.emplace_back(n, str_or_default(ci->attrs, ctx->idf("X_ORIG_PORT_%s", ports[k].c_str(ctx)), ""));
+                }
+                std::vector<int> pin_of(ins.size(), -1);
+                std::vector<bool> used(6, false);
+                for (int k = 0; k < 6; k++)
+                    used[k] = taken[k] != nullptr;
+                // a net the partner has: its pin
+                for (size_t j = 0; j < ins.size(); j++)
+                    for (int k = 0; k < npins; k++)
+                        if (taken[k] == ins[j].first) {
+                            pin_of[j] = k;
+                            break;
+                        }
+                // the reference's pin
+                auto fr = ci->attrs.find(ctx->id("X_LUT_PIN_REF"));
+                if (fr != ci->attrs.end() && ins.size() == 1 && pin_of[0] < 0) {
+                    int k = fr->second.as_string()[1] - '1';
+                    if (k >= 0 && k < npins && !used[k]) {
+                        pin_of[0] = k;
+                        on_ref_pin++;
+                    }
+                }
+                for (size_t j = 0; j < ins.size(); j++)
+                    if (pin_of[j] >= 0)
+                        used[pin_of[j]] = true;
+                bool room = true;
+                for (size_t j = 0; j < ins.size(); j++) {
+                    if (pin_of[j] >= 0)
+                        continue;
+                    for (int k = 0; k < npins && pin_of[j] < 0; k++)
+                        if (!used[k]) {
+                            pin_of[j] = k;
+                            used[k] = true;
+                        }
+                    room &= pin_of[j] >= 0;
+                }
+                if (!room) {
+                    no_room++;
+                    continue;
+                }
+                for (int k = 0; k < 6; k++) {
+                    if (ci->ports.count(ports[k]))
+                        ci->disconnectPort(ports[k]);
+                    ci->attrs.erase(ctx->idf("X_ORIG_PORT_%s", ports[k].c_str(ctx)));
+                }
+                for (size_t j = 0; j < ins.size(); j++) {
+                    IdString p = ports[pin_of[j]];
+                    if (!ci->ports.count(p))
+                        ci->addInput(p);
+                    if (!ci->cell_bel_pins.count(p))
+                        ci->cell_bel_pins[p].push_back(p);
+                    ci->connectPort(p, ins[j].first);
+                    std::string &orig = ci->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))].str;
+                    orig = orig.empty() ? ins[j].second : orig + " " + ins[j].second;
+                }
+                refitted++;
+            }
+            // a fractured pair: A6 of the 6LUT high (apply_lut_pins drops a tie the cell had no logical input for)
+            if (lut5 != nullptr && lut6 != nullptr && !lut6->attrs.count(id_X_LUT_AS_DRAM) &&
+                !lut6->attrs.count(id_X_LUT_AS_SRL) && lut6->getPort(id_A6) == nullptr) {
+                if (!lut6->ports.count(id_A6))
+                    lut6->addInput(id_A6);
+                if (!lut6->cell_bel_pins.count(id_A6))
+                    lut6->cell_bel_pins[id_A6].push_back(id_A6);
+                lut6->connectPort(id_A6, vcc);
+                a6_tied++;
+            }
+        }
+    }
+    log_info("LUT pins: %d LUTs fitted around Vivado's pins (%d on the reference's route-through pin), %d with no "
+             "room left (as they were); A6 tied high in %d fractured pairs.\n",
+             refitted, on_ref_pin, no_room, a6_tied);
+}
+
 void XilinxImpl::apply_vivado_routes()
 {
     const ArchArgs &args = ctx->args;
     if (!args.options.count("vivado-routes"))
         return;
     apply_lut_pins();
+    fit_packer_lut_pins();
     std::string path = args.options.at("vivado-routes").as<std::string>();
     std::ifstream in(path);
     if (!in)
@@ -233,6 +345,7 @@ void XilinxImpl::apply_vivado_routes()
     if (args.options.count("vivado-routes-why"))
         why.open(args.options.at("vivado-routes-why").as<std::string>());
     pool<IdString> claimed;
+    pool<IdString> nets_incomplete; // a sink Vivado's route did not reach
     struct Imported
     {
         NetInfo *ni;
@@ -240,6 +353,19 @@ void XilinxImpl::apply_vivado_routes()
         pool<WireId> srcs, dsts;
     };
     std::vector<Imported> imported;
+    // The clocks route_clocks routed: Vivado routes them too, on wires its other nets may need, so their routes
+    // give way to Vivado's. A net Vivado has no route for gets its own back after the import.
+    std::vector<std::pair<NetInfo *, std::vector<std::pair<WireId, PipId>>>> prerouted;
+    for (auto &net : ctx->nets) {
+        NetInfo *ni = net.second.get();
+        if (ni->wires.empty())
+            continue;
+        std::vector<std::pair<WireId, PipId>> ws;
+        for (auto &w : ni->wires)
+            ws.emplace_back(w.first, w.second.pip);
+        prerouted.emplace_back(ni, std::move(ws));
+        ctx->ripupNet(ni->name);
+    }
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -258,6 +384,8 @@ void XilinxImpl::apply_vivado_routes()
             PipId p = ctx->getPipByNameStr(s);
             if (p == PipId()) {
                 pips_unresolved++;
+                if (why.is_open())
+                    why << "nopip\t" << vname << "\t" << s << "\n";
                 continue;
             }
             pips.push_back(p);
@@ -282,9 +410,32 @@ void XilinxImpl::apply_vivado_routes()
         for (WireId w : dsts)
             if (!srcs.count(w))
                 site_walk(w, false, loads);
+        // a load on the output of a one-input LUT of the packer (a carry input's feed-through, a flip-flop's pass) is
+        // a load of that LUT's input net: in Vivado the signal went through the LUT as a route-through
+        auto through_packer_lut = [&](NetInfo *n) {
+            for (int hop = 0; hop < 2 && n != nullptr && n->driver.cell != nullptr; hop++) {
+                CellInfo *dc = n->driver.cell;
+                const std::string dn = dc->name.str(ctx);
+                const bool packer_pass = dc->type == id_SLICE_LUTX &&
+                                         (dn.find("$LUT$") != std::string::npos || dn.find("$o5pass") != std::string::npos);
+                if (!packer_pass)
+                    break;
+                NetInfo *in = nullptr;
+                int inputs = 0;
+                for (IdString p : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6})
+                    if (NetInfo *x = dc->getPort(p); x != nullptr && x->name != ctx->id("$PACKER_VCC_NET")) {
+                        in = x;
+                        inputs++;
+                    }
+                if (inputs != 1)
+                    break;
+                n = in;
+            }
+            return n;
+        };
         std::map<NetInfo *, int> votes;
         for (NetInfo *n : loads)
-            votes[n]++;
+            votes[through_packer_lut(n)]++;
         NetInfo *ni = nullptr;
         int best = 0;
         for (NetInfo *d : drivers) {
@@ -338,7 +489,7 @@ void XilinxImpl::apply_vivado_routes()
         }
         claimed.insert(ni->name);
         if (!ni->wires.empty()) {
-            already_routed++; // a clock route_clocks did: kept
+            already_routed++; // (none: route_clocks' routes were released above)
             continue;
         }
         WireId src = ctx->getNetinfoSourceWire(ni);
@@ -352,8 +503,18 @@ void XilinxImpl::apply_vivado_routes()
             NetInfo *b = ctx->getBoundWireNet(dst);
             if (b == ni)
                 continue;
-            if (b != nullptr || !ctx->checkPipAvailForNet(p, ni)) {
+            // an import-only pip (PIP_CFG_IMPORT_ONLY: the block RAM address cascade, a clock-network entry) is
+            // refused to the router, not to Vivado's own route
+            const auto &pd = chip_pip_info(ctx->chip_info, p);
+            const bool import_only =
+                    pd.flags == PIP_TILE_ROUTING &&
+                    (uint32_t(reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get())->pip_config) &
+                     PIP_CFG_IMPORT_ONLY);
+            if (b != nullptr || (!import_only && !ctx->checkPipAvailForNet(p, ni))) {
                 pips_collided++;
+                if (why.is_open())
+                    why << "collide\t" << vname << "\t" << ctx->nameOfPip(p) << "\t"
+                        << (b != nullptr ? b->name.str(ctx) : std::string("unavailable")) << "\n";
                 continue;
             }
             ctx->bindPip(p, ni, strength);
@@ -452,8 +613,14 @@ void XilinxImpl::apply_vivado_routes()
                 NetInfo *rb = ctx->getBoundWireNet(r);
                 if (rb == nullptr && bridge(r, true))
                     roots_bridged++;
-                else if (rb == nullptr || rb != ni)
+                else if (rb == nullptr || rb != ni) {
                     roots_failed++;
+                    if (why.is_open())
+                        why << "noroot\t" << ni->name.str(ctx) << "\t" << ctx->nameOfWire(r) << "\t"
+                            << (rb == nullptr ? std::string("no site path to the source")
+                                              : "wire held by " + rb->name.str(ctx))
+                            << "\n";
+                }
             }
         for (auto &usr : ni->users) {
             for (int i = 0; i < ctx->getNetinfoSinkWireCount(ni, usr); i++) {
@@ -468,15 +635,28 @@ void XilinxImpl::apply_vivado_routes()
                 }
                 // a sink's own site first (site pin, LUT permutation, route-through), then anywhere: the gap a pip
                 // this chipdb lacks left
+                auto note_sink = [&](const char *why_not, WireId at) {
+                    nets_incomplete.insert(ni->name);
+                    if (why.is_open()) {
+                        NetInfo *held = at != WireId() ? ctx->getBoundWireNet(at) : nullptr;
+                        why << "nosink\t" << ni->name.str(ctx) << "\t" << usr.cell->name.str(ctx) << "."
+                            << usr.port.str(ctx) << "\t" << ctx->nameOfWire(sink) << "\t" << why_not << "\t"
+                            << (at != WireId() ? ctx->nameOfWire(at) : std::string("-")) << "\t"
+                            << (held ? held->name.str(ctx) : std::string("-")) << "\n";
+                    }
+                };
                 if (!bridge(gap, true) && !bridge(gap, false)) {
                     sinks_failed++;
+                    note_sink("no bridge from the gap", gap);
                     continue;
                 }
                 WireId g3;
                 if (walk_to_root(sink, g3))
                     sinks_bridged++;
-                else
+                else {
                     sinks_failed++;
+                    note_sink("bridged, still no root", g3);
+                }
             }
         }
         // let go of what leads to no sink
@@ -509,6 +689,45 @@ void XilinxImpl::apply_vivado_routes()
         pruned += drop.size();
         nets_bound++;
     }
+    int clocks_replaced = 0, clocks_restored = 0, clocks_lost = 0;
+    for (auto &pr : prerouted) {
+        NetInfo *ni = pr.first;
+        if (claimed.count(ni->name) && !nets_incomplete.count(ni->name)) {
+            clocks_replaced++;
+            continue;
+        }
+        // Vivado's route stops short of a sink (a pip prjxray has no bits for, say): the clock router's own
+        // complete route rather than the general router's, when its wires are still free
+        std::vector<std::pair<WireId, PipId>> mine;
+        for (auto &w : ni->wires)
+            mine.emplace_back(w.first, w.second.pip);
+        if (!mine.empty())
+            ctx->ripupNet(ni->name);
+        bool free = true;
+        for (auto &w : pr.second)
+            free &= ctx->getBoundWireNet(w.first) == nullptr && (w.second == PipId() || ctx->checkPipAvail(w.second));
+        if (!free) {
+            // Vivado's partial route back, the router to finish it
+            for (auto &w : mine)
+                if (w.second == PipId())
+                    ctx->bindWire(w.first, ni, STRENGTH_STRONG);
+            for (auto &w : mine)
+                if (w.second != PipId())
+                    ctx->bindPip(w.second, ni, STRENGTH_STRONG);
+            clocks_lost++;
+            continue;
+        }
+        for (auto &w : pr.second)
+            if (w.second == PipId())
+                ctx->bindWire(w.first, ni, STRENGTH_LOCKED);
+        for (auto &w : pr.second)
+            if (w.second != PipId())
+                ctx->bindPip(w.second, ni, STRENGTH_LOCKED);
+        clocks_restored++;
+    }
+    log_info("Vivado routes: %d nets route_clocks routed now on Vivado's route, %d given their own route back, %d "
+             "left to the router.\n",
+             clocks_replaced, clocks_restored, clocks_lost);
     // NPNR_VR_DBG=<net>: that net's sinks after the import, and who holds what lies uphill of each
     if (const char *dbg = getenv("NPNR_VR_DBG")) {
         auto it = ctx->nets.find(ctx->id(dbg));

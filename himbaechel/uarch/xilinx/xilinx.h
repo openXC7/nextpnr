@@ -184,6 +184,12 @@ struct XilinxImpl : HimbaechelAPI
     mutable bool o5_pass_record = false;
     mutable std::vector<CellInfo *> o5_pass_wanted;
     void insert_ff_o5_passes();
+    // -o lut-routethru-ref: the LUT bel and pin the reference feeds a flip-flop or a carry input through
+    void read_lut_routethru_ref();
+    bool lut_routethru_ref_read = false;
+    // the LUTs apply_lut_pins gave Vivado's pins; fit_packer_lut_pins fits the others around them
+    pool<IdString> vivado_pinned_luts;
+    void fit_packer_lut_pins(); // vivado_routes.cc
     bool preplaced_why = false; // -o preplaced-why=<file>
     mutable int last_invalid_line = 0;
     mutable const char *last_invalid_reason = "?"; // and what it says // xilinx_place.cc line of the rule that last made a tile invalid

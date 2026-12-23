@@ -17,6 +17,8 @@
  *
  */
 
+#include <set>
+#include <fstream>
 #include <boost/algorithm/string.hpp>
 #include <regex>
 
@@ -1073,36 +1075,163 @@ Loc XilinxImpl::getClusterOffset(const CellInfo *cell) const
 
 // The flip-flops whose tile is legal only with a buffer in the position's 5LUT (see o5_pass_available in
 // xc7_logic_tile_valid): each gets a LUT1 there, between its D net and its D pin.
+// -o lut-routethru-ref=<file>: "<cell>\t<port>\t<site>/<bel>\t<pin>", the LUT route-throughs of the reference.
+// A flip-flop's (port D): X_LUT_PASS_BEL and X_LUT_PIN_REF on the flip-flop, for insert_ff_o5_passes. A carry
+// input's (S[k], DI[k]): X_LUT_PIN_REF on the feed-through LUT the packer made for it ("<net>$LUT$<carry>$<port>"),
+// for fit_packer_lut_pins.
+void XilinxImpl::read_lut_routethru_ref()
+{
+    if (lut_routethru_ref_read || !ctx->args.options.count("lut-routethru-ref"))
+        return;
+    lut_routethru_ref_read = true;
+    std::string path = ctx->args.options.at("lut-routethru-ref").as<std::string>();
+    std::ifstream in(path);
+    if (!in)
+        log_error("cannot read lut-routethru-ref file '%s'\n", path.c_str());
+    // the feed-through LUTs by "<carry>$<port>"
+    dict<std::string, CellInfo *> feed_through;
+    for (auto &cell : ctx->cells) {
+        const std::string n = cell.first.str(ctx);
+        auto k = n.find("$LUT$");
+        if (k != std::string::npos && cell.second->type == id_SLICE_LUTX)
+            feed_through[n.substr(k + 5)] = cell.second.get();
+    }
+    int ffs = 0, carries = 0, missing = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        boost::split(f, line, boost::is_any_of("\t"));
+        if (f.size() < 4 || f[3].size() != 2 || f[3][0] != 'A')
+            continue;
+        if (f[1] == "D") {
+            auto it = ctx->cells.find(ctx->id(f[0]));
+            if (it == ctx->cells.end() || it->second->type != id_SLICE_FFX) {
+                missing++;
+                continue;
+            }
+            std::string bel = bel_name_from_site_form(it->second.get(), f[2], false);
+            if (bel.empty() || ctx->getBelByNameStr(bel) == BelId()) {
+                missing++;
+                continue;
+            }
+            it->second->attrs[ctx->id("X_LUT_PASS_BEL")] = bel;
+            it->second->attrs[ctx->id("X_LUT_PIN_REF")] = f[3];
+            ffs++;
+        } else {
+            auto it = feed_through.find(f[0] + "$" + f[1]);
+            if (it == feed_through.end()) {
+                missing++; // the packer kept a LUT of the netlist there, or fed the input otherwise
+                continue;
+            }
+            it->second->attrs[ctx->id("X_LUT_PIN_REF")] = f[3];
+            carries++;
+        }
+    }
+    log_info("lut-routethru-ref: %d flip-flop passes and %d carry feed-throughs as the reference has them, %d not "
+             "in this design\n",
+             ffs, carries, missing);
+}
+
 void XilinxImpl::insert_ff_o5_passes()
 {
-    if (!ff_o5_pass)
-        return;
-    o5_pass_wanted.clear();
-    o5_pass_record = true;
-    for (int t = 0; t < int(tile_status.size()); t++) {
-        auto &ts = tile_status.at(t);
-        if (!ts.lts)
+    read_lut_routethru_ref();
+    struct Pass
+    {
+        CellInfo *ff;
+        BelId bel;
+        IdString pin;
+    };
+    std::vector<Pass> passes;
+    pool<IdString> passed;
+    const IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+    // A pass the reference has: the flip-flop's D through the LUT bel and pin Vivado used, when that bel is free and in
+    // the flip-flop's position, and the pair still fits (five pins between a 5LUT and a 6LUT, A6 high)
+    int ref_made = 0, ref_skipped = 0;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ff = cell.second.get();
+        if (ff->type != id_SLICE_FFX || ff->bel == BelId())
             continue;
-        for (auto &e : ts.lts->eights)
-            e.dirty = true;
-        BelId probe;
-        probe.tile = t;
-        probe.index = 0;
-        xc7_logic_tile_valid(bel_tile_type(probe), *ts.lts);
+        auto fb = ff->attrs.find(ctx->id("X_LUT_PASS_BEL"));
+        if (fb == ff->attrs.end())
+            continue;
+        NetInfo *d = ff->getPort(id_D);
+        BelId lb = ctx->getBelByNameStr(fb->second.as_string());
+        IdString pin = ctx->id(ff->attrs.at(ctx->id("X_LUT_PIN_REF")).as_string());
+        if (d == nullptr || lb == BelId() || ctx->getBoundBelCell(lb) != nullptr) {
+            ref_skipped++;
+            continue;
+        }
+        Loc lf = ctx->getBelLocation(ff->bel), ll = ctx->getBelLocation(lb);
+        const bool same_position = lf.x == ll.x && lf.y == ll.y && (lf.z >> 4) == (ll.z >> 4);
+        const bool on_5lut = (ll.z & 0xF) == BEL_5LUT;
+        const bool main_ff = (lf.z & 0xF) == BEL_FF;
+        // the driver already in the position (the LUT pair, the carry) feeds it directly
+        const bool driven_here = d->driver.cell != nullptr && d->driver.cell->bel != BelId() &&
+                                 d->driver.cell->bel.tile == ff->bel.tile &&
+                                 (ctx->getBelLocation(d->driver.cell->bel).z >> 4) == (lf.z >> 4);
+        CellInfo *other = ctx->getBoundBelCell(
+                ctx->getBelByLocation(Loc(ll.x, ll.y, (ll.z & ~0xF) | (on_5lut ? BEL_6LUT : BEL_5LUT))));
+        bool fits = same_position && !driven_here && (on_5lut || main_ff) && !(on_5lut && pin == id_A6);
+        if (fits && other != nullptr) {
+            auto ot = get_tags(other);
+            std::set<NetInfo *> nets;
+            for (int k = 0; k < ot->lut.input_count; k++)
+                if (ot->lut.input_sigs[k] != nullptr &&
+                    ot->lut.input_sigs[k]->name != ctx->id("$PACKER_VCC_NET"))
+                    nets.insert(ot->lut.input_sigs[k]);
+            nets.insert(d);
+            fits = !ot->lut.is_memory && !ot->lut.is_srl && ot->lut.output_count <= 1 && int(nets.size()) <= 5 &&
+                   pin != id_A6;
+        }
+        if (!fits) {
+            ref_skipped++;
+            continue;
+        }
+        passes.push_back({ff, lb, pin});
+        passed.insert(ff->name);
+        ref_made++;
     }
-    o5_pass_record = false;
+    if (ff_o5_pass) {
+        o5_pass_wanted.clear();
+        o5_pass_record = true;
+        for (int t = 0; t < int(tile_status.size()); t++) {
+            auto &ts = tile_status.at(t);
+            if (!ts.lts)
+                continue;
+            for (auto &e : ts.lts->eights)
+                e.dirty = true;
+            BelId probe;
+            probe.tile = t;
+            probe.index = 0;
+            xc7_logic_tile_valid(bel_tile_type(probe), *ts.lts);
+        }
+        o5_pass_record = false;
+        for (CellInfo *ff : o5_pass_wanted) {
+            if (passed.count(ff->name))
+                continue;
+            Loc l = ctx->getBelLocation(ff->bel);
+            BelId l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_5LUT));
+            BelId l6bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_6LUT));
+            const bool main_ff = (l.z & 0xF) == BEL_FF;
+            const bool l5_free = l5bel != BelId() && ctx->getBoundBelCell(l5bel) == nullptr;
+            const bool l6_free = main_ff && l6bel != BelId() && ctx->getBoundBelCell(l6bel) == nullptr;
+            bool claimed5 = false, claimed6 = false;
+            for (auto &p : passes) {
+                claimed5 |= p.bel == l5bel;
+                claimed6 |= p.bel == l6bel;
+            }
+            // the 5LUT, or with it in use the main FF's 6LUT (O6 -> xFFMUX)
+            BelId b = (l5_free && !claimed5) ? l5bel : (l6_free && !claimed6) ? l6bel : BelId();
+            if (b == BelId())
+                continue;
+            passes.push_back({ff, b, id_A1});
+            passed.insert(ff->name);
+        }
+    }
     int made = 0;
-    NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
-    (void)vcc;
-    for (CellInfo *ff : o5_pass_wanted) {
-        Loc l = ctx->getBelLocation(ff->bel);
-        BelId l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_5LUT));
-        BelId l6bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_6LUT));
-        const bool main_ff = (l.z & 0xF) == BEL_FF;
-        const bool l5_free = l5bel != BelId() && ctx->getBoundBelCell(l5bel) == nullptr;
-        const bool l6_free = main_ff && l6bel != BelId() && ctx->getBoundBelCell(l6bel) == nullptr;
-        if (!l5_free && !l6_free)
-            continue;
+    std::vector<std::pair<IdString, BelId>> to_bind;
+    for (auto &p : passes) {
+        CellInfo *ff = p.ff;
         NetInfo *d = ff->getPort(id_D);
         IdString nn = ctx->idf("%s$o5pass", ff->name.c_str(ctx));
         NetInfo *out = ctx->createNet(nn);
@@ -1117,30 +1246,28 @@ void XilinxImpl::insert_ff_o5_passes()
             // no pin: the LUT's every bit the constant
             buf->params[id_INIT] = Property(d->name == ctx->id("$PACKER_VCC_NET") ? 3 : 0, 2);
         } else {
-            buf->addInput(id_A1);
+            buf->addInput(p.pin);
             buf->params[id_INIT] = Property(2, 2);
-            buf->attrs[ctx->id("X_ORIG_PORT_A1")] = std::string("I0");
-            buf->connectPort(id_A1, d);
+            buf->attrs[ctx->idf("X_ORIG_PORT_%s", p.pin.c_str(ctx))] = std::string("I0");
+            buf->connectPort(p.pin, d);
+            if (ff->attrs.count(ctx->id("X_LUT_PIN_REF")))
+                buf->attrs[ctx->id("X_LUT_PIN_REF")] = p.pin.str(ctx);
         }
         buf->connectPort(id_O6, out);
         ff->connectPort(id_D, out);
+        to_bind.emplace_back(nn, p.bel);
         ++made;
     }
+    (void)ports;
     if (made) {
         ctx->assignArchInfo(); // the new cells' flat indices, which their tags are found by
         assign_cell_tags();
-        for (CellInfo *ff : o5_pass_wanted) {
-            IdString nn = ctx->idf("%s$o5pass", ff->name.c_str(ctx));
-            if (!ctx->cells.count(nn))
-                continue;
-            Loc l = ctx->getBelLocation(ff->bel);
-            BelId l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_5LUT));
-            if (ctx->getBoundBelCell(l5bel) != nullptr) // the 5LUT in use: the main FF's buffer is the 6LUT
-                l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_6LUT));
-            ctx->bindBel(l5bel, ctx->cells.at(nn).get(), STRENGTH_LOCKED);
-        }
+        for (auto &tb : to_bind)
+            ctx->bindBel(tb.second, ctx->cells.at(tb.first).get(), STRENGTH_LOCKED);
     }
-    log_info("ff-o5-pass: %d flip-flops fed through their position's 5LUT\n", made);
+    log_info("ff-o5-pass: %d flip-flops fed through their position's 5LUT or 6LUT (%d as the reference has them, %d "
+             "of its passes not taken)\n",
+             made, ref_made, ref_skipped);
 }
 
 void XilinxImpl::fixup_placement()

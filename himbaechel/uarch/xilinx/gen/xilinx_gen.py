@@ -199,6 +199,7 @@ def cal_node_class(wires):
 # them.  See PIP_CFG_NO_BITS in extra_data.h.
 PIP_CFG_ROUTETHRU = 0x1
 PIP_CFG_NO_BITS = 0x80000000
+PIP_CFG_IMPORT_ONLY = 0x40000000
 
 xraydb_root_for_bits = None
 _bits_cache = {}
@@ -502,10 +503,10 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                     continue # ignore site LUT route-throughs
                 bel_name = site_pip.bel().name()
                 bel_pin = site_pip.bel_input()
-                if (bel_name == "ADI1MUX" and bel_pin == "BDI1") or \
-                    (bel_name == "BDI1MUX" and bel_pin == "DI") or \
-                    (bel_name == "CDI1MUX" and bel_pin == "DI") or \
-                    (bel_name.startswith("TFBUSED")) or \
+                # (the LUTRAM write-data legs of the DI1 muxes, ADI1MUX <- BDI1, BDI1MUX <- DI and
+                # CDI1MUX <- DI, are imported: is_pip_unavail lets a net use one only into a LUTRAM,
+                # since the same config bit selects the SRL MC31 cascade)
+                if (bel_name.startswith("TFBUSED")) or \
                     (bel_name == "OMUX") or \
                     (bel_name == "IDELMUXE3"):
 
@@ -571,12 +572,13 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
         # segbits/ppips test like any other pip: is_pip_unavail keeps the
         # flagged ones the table knows and rejects the rest.
         fwd_nb = 0 if pip_has_bits(tile_type, dst, src) else PIP_CFG_NO_BITS
+        io = PIP_CFG_IMPORT_ONLY if filters.import_only_pip(tile.tile_type(), pip) else 0
         add_pip(src, dst, pip_class=PipClass.TILE_ROUTING, timing=forward,
-            pip_config=rt | fwd_nb)
+            pip_config=rt | fwd_nb | io)
         if pip.is_bidi():
             rev_nb = 0 if pip_has_bits(tile_type, src, dst) else PIP_CFG_NO_BITS
             add_pip(dst, src, pip_class=PipClass.TILE_ROUTING, timing=backward,
-                pip_config=rt | rev_nb)
+                pip_config=rt | rev_nb | io)
 
 def import_sdf_timings(variant, sdfcell):
     # TODO: anything other than comb

@@ -47,6 +47,10 @@ NPNR_PACKED_STRUCT(struct XlnxPipExtraDataPOD {
 // through such a pip yields a bitstream that SILENTLY lacks the connection.
 static const uint32_t PIP_CFG_ROUTETHRU = 0x1;
 static const uint32_t PIP_CFG_NO_BITS = 0x80000000;
+// PIP_CFG_IMPORT_ONLY marks a pip the router does not take, though it has bits and an imported route
+// (-o vivado-routes) may bind it: the block RAM address cascade and the clock-network entries Vivado uses for a
+// shared address or a fabric clock (gen/filters.py, import_only_pip).
+static const uint32_t PIP_CFG_IMPORT_ONLY = 0x40000000;
 
 enum class PipClass
 {

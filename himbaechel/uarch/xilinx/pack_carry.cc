@@ -867,8 +867,9 @@ void XC7Packer::pack_carries()
                     pr.port = ctx->idf("DI[%d]", z);
                     di_lut = feed_through_lut(c4_di, {pr});
                     ++di_shared;
-                } else if (di_bypass_allowed && !bypass_pin_is_cyinit &&
+                } else if (di_bypass_allowed && !bypass_pin_is_cyinit && di_ref != '5' &&
                            (!di_is_constant || (s_keep && s_lut_is_real && s_inputs >= 6))) {
+                    // (the reference feeds the DI through the stage's 5LUT ('5'): the feed-through below, as it has)
                     int mask = int_or_default(c4->params, id_DI_BYPASS, 0) | (1 << z);
                     c4->params[id_DI_BYPASS] = Property(mask, 4);
                     ++bypassed;

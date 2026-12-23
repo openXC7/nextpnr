@@ -205,6 +205,10 @@ po::options_description XilinxImpl::getUArchOptions()
                            "with -o vivado-routes: strong (default; the router may rip them up) or locked");
     specific.add_options()("vivado-routes-why", po::value<std::string>(),
                            "with -o vivado-routes: write each Vivado route no net was found for, with what was seen");
+    specific.add_options()("lut-routethru-ref", po::value<std::string>(),
+                           "with preplaced=: the LUT route-throughs of the reference (match.py's .routethru, "
+                           "\"<cell>\\t<D|S[k]|DI[k]>\\t<site>/<bel>\\t<pin>\"): a flip-flop's 5LUT/6LUT pass and a "
+                           "carry input's feed-through LUT on Vivado's bel and pin");
     specific.add_options()("lut-pins", po::value<std::string>(),
                            "with -o vivado-routes: each LUT's inputs on the physical pins Vivado gave them (match.py's "
                            ".lutpins), so its routes can be followed into A6");
@@ -718,6 +722,9 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     // The pseudo-pip table is the exception: those pips carry hand-written fasm
     // in fasm.cc and are emittable despite having no database entry, so the
     // router must still be allowed to use them.
+    // the router leaves these to an imported route, which binds them directly (vivado_routes.cc)
+    if (pip_type == PIP_TILE_ROUTING && (uint32_t(extra_data.pip_config) & PIP_CFG_IMPORT_ONLY))
+        return true;
     bool routing_pip_without_bits =
             pip_type == PIP_TILE_ROUTING && (uint32_t(extra_data.pip_config) & PIP_CFG_NO_BITS);
     if (routing_pip_without_bits) {
@@ -777,6 +784,32 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
         const bool crosses_bufr_site = extra_data.bel_name == ID_BUFR;
         if (crosses_bufr_site)
             return true;
+        // A DI1 mux's write-data leg (ADI1MUX <- BDI1, BDI1MUX <- DI, CDI1MUX <- DI: the next position's data
+        // input, as a RAM32M/RAM64M shares it) only into a LUTRAM: its config bit (BDI1_BMC31, DI_CMC31, DI_DMC31)
+        // selects the MC31 cascade for an SRL, and nothing for a logic LUT. The one SLICEM of a CLBLM is its lower
+        // site, so the position is the mux's letter.
+        static const IdString di1mux[3] = {ctx->id("ADI1MUX"), ctx->id("BDI1MUX"), ctx->id("CDI1MUX")};
+        static const IdString own_leg[3] = {ctx->id("AI"), ctx->id("BI"), ctx->id("CI")};
+        for (int k = 0; k < 3; k++) {
+            if (extra_data.bel_name != di1mux[k].index)
+                continue;
+            if (extra_data.pip_config == own_leg[k].index)
+                break;
+            const auto &lts = tile_status[pip.tile].lts;
+            if (!lts)
+                return true;
+            bool into_lutram = false;
+            for (int b : {BEL_6LUT, BEL_5LUT}) {
+                const CellInfo *l = lts->cells[(k << 4) | b];
+                if (l != nullptr) {
+                    auto t = get_tags(l);
+                    into_lutram |= t->lut.is_memory && !t->lut.is_srl;
+                }
+            }
+            if (!into_lutram)
+                return true;
+            break;
+        }
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {
