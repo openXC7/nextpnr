@@ -1496,11 +1496,13 @@ void XilinxImpl::fixup_routing()
                     lut6->connectPort(p, orig_nets[new_connections.at(p).front()]);
                     lut6->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))] = std::string("");
                     auto &orig_attr = lut6->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))].str;
-                    bool first = true;
+                    // the logical inputs of every pin permuted onto this one; a pin this LUT does not read (its
+                    // partner's) has none, and must not leave an empty name in the list
                     for (auto &nc : new_connections.at(p)) {
-                        const std::string separator = first ? "" : " ";
-                        orig_attr += separator + orig_ports_l6[nc];
-                        first = false;
+                        const std::string &name = orig_ports_l6[nc];
+                        if (name.empty())
+                            continue;
+                        orig_attr += (orig_attr.empty() ? "" : " ") + name;
                     }
                     if (orig_attr.empty())
                         lut6->attrs.erase(ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx)));
@@ -1512,11 +1514,13 @@ void XilinxImpl::fixup_routing()
                     lut5->connectPort(p, orig_nets[new_connections.at(p).front()]);
                     lut5->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))] = std::string("");
                     auto &orig_attr = lut5->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))].str;
-                    bool first = true;
+                    // the logical inputs of every pin permuted onto this one; a pin this LUT does not read (its
+                    // partner's) has none, and must not leave an empty name in the list
                     for (auto &nc : new_connections.at(p)) {
-                        const std::string separator = first ? "" : " ";
-                        orig_attr += separator + orig_ports_l5[nc];
-                        first = false;
+                        const std::string &name = orig_ports_l5[nc];
+                        if (name.empty())
+                            continue;
+                        orig_attr += (orig_attr.empty() ? "" : " ") + name;
                     }
                     if (orig_attr.empty())
                         lut5->attrs.erase(ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx)));

@@ -187,6 +187,15 @@ void XilinxImpl::fit_packer_lut_pins()
                         continue;
                     ins.emplace_back(n, str_or_default(ci->attrs, ctx->idf("X_ORIG_PORT_%s", ports[k].c_str(ctx)), ""));
                 }
+                // an input with no logical name cannot be moved: the FASM writer would have no way to permute
+                // the INIT for it
+                bool unnamed = false;
+                for (auto &in : ins)
+                    unnamed |= in.second.empty();
+                if (unnamed) {
+                    no_room++;
+                    continue;
+                }
                 std::vector<int> pin_of(ins.size(), -1);
                 std::vector<bool> used(6, false);
                 for (int k = 0; k < 6; k++)
@@ -237,8 +246,9 @@ void XilinxImpl::fit_packer_lut_pins()
                     if (!ci->cell_bel_pins.count(p))
                         ci->cell_bel_pins[p].push_back(p);
                     ci->connectPort(p, ins[j].first);
-                    std::string &orig = ci->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))].str;
-                    orig = orig.empty() ? ins[j].second : orig + " " + ins[j].second;
+                    IdString ok = ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx));
+                    std::string orig = str_or_default(ci->attrs, ok, "");
+                    ci->attrs[ok] = orig.empty() ? ins[j].second : orig + " " + ins[j].second;
                 }
                 refitted++;
             }
@@ -255,7 +265,7 @@ void XilinxImpl::fit_packer_lut_pins()
         }
     }
     log_info("LUT pins: %d LUTs fitted around Vivado's pins (%d on the reference's route-through pin), %d with no "
-             "room left (as they were); A6 tied high in %d fractured pairs.\n",
+             "room left or an input with no logical name (as they were); A6 tied high in %d fractured pairs.\n",
              refitted, on_ref_pin, no_room, a6_tied);
 }
 
@@ -266,6 +276,28 @@ void XilinxImpl::apply_vivado_routes()
         return;
     apply_lut_pins();
     fit_packer_lut_pins();
+    // A flip-flop's constant CE (VCC) or SR (GND) needs no route: Vivado takes it from the slice's CEUSEDMUX /
+    // SRUSEDMUX constant leg (CEUSEDVCC, SRUSEDGND) and may give both INT control wires (CTRL0/1) to other nets'
+    // SR and CE, so a VCC route into the pin would find no wire. The FASM writer already programs a constant CE
+    // or SR as the unused mux (CEUSEDMUX / SRUSEDMUX off), as it does an unconnected one.
+    int ce_freed = 0, sr_freed = 0;
+    const IdString vcc_net = ctx->id("$PACKER_VCC_NET"), gnd_net = ctx->id("$PACKER_GND_NET");
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type != id_SLICE_FFX)
+            continue;
+        NetInfo *ce = ci->getPort(id_CE), *sr = ci->getPort(id_SR);
+        if (ce != nullptr && ce->name == vcc_net) {
+            ci->disconnectPort(id_CE);
+            ce_freed++;
+        }
+        if (sr != nullptr && sr->name == gnd_net) {
+            ci->disconnectPort(id_SR);
+            sr_freed++;
+        }
+    }
+    log_info("Vivado routes: %d flip-flops' constant CE and %d constant SR left to the slice's constant legs.\n",
+             ce_freed, sr_freed);
     std::string path = args.options.at("vivado-routes").as<std::string>();
     std::ifstream in(path);
     if (!in)
@@ -337,6 +369,7 @@ void XilinxImpl::apply_vivado_routes()
         }
     };
 
+    int constants_imported = 0;
     int lines = 0, nets_bound = 0, no_net = 0, ambiguous_resolved = 0, claimed_twice = 0, already_routed = 0,
         constant = 0;
     long pips_total = 0, pips_unresolved = 0, pips_collided = 0, pips_bound = 0, sinks_total = 0, sinks_vivado = 0,
@@ -346,6 +379,14 @@ void XilinxImpl::apply_vivado_routes()
         why.open(args.options.at("vivado-routes-why").as<std::string>());
     pool<IdString> claimed;
     pool<IdString> nets_incomplete; // a sink Vivado's route did not reach
+    // each sink wire's net, so a bridge never runs through another net's sink
+    dict<WireId, NetInfo *> sink_of;
+    for (auto &net : ctx->nets) {
+        NetInfo *n = net.second.get();
+        for (auto &usr : n->users)
+            for (int i = 0; i < ctx->getNetinfoSinkWireCount(n, usr); i++)
+                sink_of[ctx->getNetinfoSinkWire(n, usr, i)] = n;
+    }
     struct Imported
     {
         NetInfo *ni;
@@ -366,12 +407,23 @@ void XilinxImpl::apply_vivado_routes()
         prerouted.emplace_back(ni, std::move(ws));
         ctx->ripupNet(ni->name);
     }
-    std::string line;
-    while (std::getline(in, line)) {
+    // Two passes: a route whose root pin has one driver first, then those with several (an O5 and an O6 behind
+    // one output mux), so these choose among the nets the first pass left unclaimed
+    std::vector<std::string> all_lines;
+    for (std::string l; std::getline(in, l);)
+        all_lines.push_back(std::move(l));
+    std::vector<size_t> deferred;
+    std::vector<size_t> order(all_lines.size());
+    for (size_t i = 0; i < order.size(); i++)
+        order[i] = i;
+    for (int vpass = 0; vpass < 2; vpass++)
+    for (size_t li : (vpass == 0 ? order : deferred)) {
+        const std::string &line = all_lines[li];
         auto tab = line.find('\t');
         if (tab == std::string::npos)
             continue;
-        lines++;
+        if (vpass == 0)
+            lines++;
         std::string vname = line.substr(0, tab);
         std::vector<std::string> strs;
         boost::split(strs, line.substr(tab + 1), boost::is_any_of(";"));
@@ -380,9 +432,12 @@ void XilinxImpl::apply_vivado_routes()
         for (auto &s : strs) {
             if (s.empty())
                 continue;
-            pips_total++;
+            if (vpass == 0)
+                pips_total++;
             PipId p = ctx->getPipByNameStr(s);
             if (p == PipId()) {
+                if (vpass == 1)
+                    continue;
                 pips_unresolved++;
                 if (why.is_open())
                     why << "nopip\t" << vname << "\t" << s << "\n";
@@ -394,94 +449,126 @@ void XilinxImpl::apply_vivado_routes()
         }
         if (pips.empty())
             continue;
-        if (vname.rfind("GLOBAL_LOGIC", 0) == 0) {
-            constant++;
-            continue;
-        }
-        // which net: the driver above the root(s), the loads below the leaves as tie-break
-        std::vector<NetInfo *> drivers, loads;
-        for (WireId w : srcs)
-            if (!dsts.count(w))
-                site_walk(w, true, drivers);
-        std::sort(drivers.begin(), drivers.end());
-        drivers.erase(std::unique(drivers.begin(), drivers.end()), drivers.end());
-        // the leaves' loads must agree with the driver: a site pin several cells can drive (O6, O5, a wide mux,
-        // the carry) gives more than one, and a cell Vivado put on the other LUT of a pair gives the wrong one
-        for (WireId w : dsts)
-            if (!srcs.count(w))
-                site_walk(w, false, loads);
-        // a load on the output of a one-input LUT of the packer (a carry input's feed-through, a flip-flop's pass) is
-        // a load of that LUT's input net: in Vivado the signal went through the LUT as a route-through
-        auto through_packer_lut = [&](NetInfo *n) {
-            for (int hop = 0; hop < 2 && n != nullptr && n->driver.cell != nullptr; hop++) {
-                CellInfo *dc = n->driver.cell;
-                const std::string dn = dc->name.str(ctx);
-                const bool packer_pass = dc->type == id_SLICE_LUTX &&
-                                         (dn.find("$LUT$") != std::string::npos || dn.find("$o5pass") != std::string::npos);
-                if (!packer_pass)
-                    break;
-                NetInfo *in = nullptr;
-                int inputs = 0;
-                for (IdString p : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6})
-                    if (NetInfo *x = dc->getPort(p); x != nullptr && x->name != ctx->id("$PACKER_VCC_NET")) {
-                        in = x;
-                        inputs++;
-                    }
-                if (inputs != 1)
-                    break;
-                n = in;
-            }
-            return n;
-        };
-        std::map<NetInfo *, int> votes;
-        for (NetInfo *n : loads)
-            votes[through_packer_lut(n)]++;
+        // Vivado's constants (GLOBAL_LOGIC0/1): nextpnr's GND and VCC nets, whose source is the one constant node
+        // every tile's GND_WIRE / VCC_WIRE is part of, so each of Vivado's roots there joins it
         NetInfo *ni = nullptr;
-        int best = 0;
-        for (NetInfo *d : drivers) {
-            int v = votes.count(d) ? votes.at(d) : 0;
-            if (v > best || (ni == nullptr && loads.empty())) {
-                best = v;
-                ni = d;
+        std::vector<NetInfo *> drivers, loads;
+        const bool vivado_constant = vname.rfind("GLOBAL_LOGIC", 0) == 0;
+        if (vivado_constant) {
+            auto fc = ctx->nets.find(ctx->id(vname == "GLOBAL_LOGIC0" ? "$PACKER_GND_NET" : "$PACKER_VCC_NET"));
+            if (fc == ctx->nets.end()) {
+                constant++;
+                continue;
             }
-        }
-        if (drivers.size() > 1 && ni != nullptr)
-            ambiguous_resolved++;
-        if (drivers.empty() && !votes.empty()) {
-            for (auto &v : votes)
-                if (v.second > best) {
-                    best = v.second;
-                    ni = v.first;
-                }
-            if (ni != nullptr)
-                ambiguous_resolved++;
-        }
-        if (ni == nullptr && why) {
-            why << vname << "\troots";
+            ni = fc->second.get();
+            constants_imported++;
+        } else {
+            // which net: the driver above the root(s), the loads below the leaves as tie-break
             for (WireId w : srcs)
                 if (!dsts.count(w))
-                    why << " " << ctx->nameOfWire(w);
-            why << "\tdrivers";
-            for (NetInfo *d : drivers)
-                why << " " << ctx->nameOf(d) << ":" << (votes.count(d) ? votes.at(d) : 0);
-            why << "\tloads";
-            int shown = 0;
-            for (auto &v : votes)
-                if (shown++ < 6)
-                    why << " " << ctx->nameOf(v.first) << ":" << v.second;
-            why << "\n";
+                    site_walk(w, true, drivers);
+            std::sort(drivers.begin(), drivers.end());
+            drivers.erase(std::unique(drivers.begin(), drivers.end()), drivers.end());
+            // the leaves' loads must agree with the driver: a site pin several cells can drive (O6, O5, a wide mux,
+            // the carry) gives more than one, and a cell Vivado put on the other LUT of a pair gives the wrong one
+            for (WireId w : dsts)
+                if (!srcs.count(w))
+                    site_walk(w, false, loads);
+            // a load on the output of a one-input LUT of the packer (a carry input's feed-through, a flip-flop's pass) is
+            // a load of that LUT's input net: in Vivado the signal went through the LUT as a route-through
+            auto through_packer_lut = [&](NetInfo *n) {
+                for (int hop = 0; hop < 2 && n != nullptr && n->driver.cell != nullptr; hop++) {
+                    CellInfo *dc = n->driver.cell;
+                    const std::string dn = dc->name.str(ctx);
+                    const bool packer_pass = dc->type == id_SLICE_LUTX &&
+                                             (dn.find("$LUT$") != std::string::npos || dn.find("$o5pass") != std::string::npos);
+                    if (!packer_pass)
+                        break;
+                    NetInfo *in = nullptr;
+                    int inputs = 0;
+                    for (IdString p : {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6})
+                        if (NetInfo *x = dc->getPort(p); x != nullptr && x->name != ctx->id("$PACKER_VCC_NET")) {
+                            in = x;
+                            inputs++;
+                        }
+                    if (inputs != 1)
+                        break;
+                    n = in;
+                }
+                return n;
+            };
+            std::map<NetInfo *, int> votes;
+            for (NetInfo *n : loads)
+                votes[through_packer_lut(n)]++;
+            ni = nullptr;
+            int best = 0;
+            // a net whose own route is already in counts behind every unclaimed driver of the same pin (an O5 and
+            // an O6 behind one output mux share their drivers, and the first route claims one of them): the usual
+            // choice among the unclaimed drivers first, then among all
+            for (int pass = 0; pass < 2 && ni == nullptr; pass++) {
+                best = 0;
+                for (NetInfo *d : drivers) {
+                    if (pass == 0 && claimed.count(d->name))
+                        continue;
+                    int v = votes.count(d) ? votes.at(d) : 0;
+                    if (v > best || (ni == nullptr && loads.empty())) {
+                        best = v;
+                        ni = d;
+                    }
+                }
+            }
+            if (vpass == 0 && drivers.size() > 1) {
+                deferred.push_back(li);
+                continue;
+            }
+            if (drivers.size() > 1 && ni != nullptr)
+                ambiguous_resolved++;
+            if (drivers.empty() && !votes.empty()) {
+                for (auto &v : votes)
+                    if (v.second > best) {
+                        best = v.second;
+                        ni = v.first;
+                    }
+                if (ni != nullptr)
+                    ambiguous_resolved++;
+            }
+            if (ni == nullptr && why) {
+                why << vname << "\troots";
+                for (WireId w : srcs)
+                    if (!dsts.count(w))
+                        why << " " << ctx->nameOfWire(w);
+                why << "\tdrivers";
+                for (NetInfo *d : drivers)
+                    why << " " << ctx->nameOf(d) << ":" << (votes.count(d) ? votes.at(d) : 0);
+                why << "\tloads";
+                int shown = 0;
+                for (auto &v : votes)
+                    if (shown++ < 6)
+                        why << " " << ctx->nameOf(v.first) << ":" << v.second;
+                why << "\n";
+            }
+            if (ni == nullptr) {
+                if (no_net < 10)
+                    log_info("Vivado routes: no net found for '%s' (%zu drivers)\n", vname.c_str(), drivers.size());
+                no_net++;
+                continue;
+            }
         }
-        if (ni == nullptr) {
-            if (no_net < 10)
-                log_info("Vivado routes: no net found for '%s' (%zu drivers)\n", vname.c_str(), drivers.size());
-            no_net++;
-            continue;
-        }
-        if (ni->constant_value != IdString() || ni->driver.cell == nullptr) {
+        if (!vivado_constant && (ni->constant_value != IdString() || ni->driver.cell == nullptr)) {
             constant++;
             continue;
         }
         if (claimed.count(ni->name)) {
+            if (why.is_open()) {
+                why << "twice\t" << vname << "\t" << ni->name.str(ctx) << "\tdrivers";
+                for (NetInfo *d : drivers)
+                    why << " " << ctx->nameOf(d) << "(" << (d->driver.cell ? ctx->nameOf(d->driver.cell) : "-")
+                        << ")";
+                why << "\tloads";
+                for (NetInfo *l : loads)
+                    why << " " << ctx->nameOf(l);
+                why << "\n";
+            }
             if (claimed_twice < 10)
                 log_info("Vivado routes: '%s' found net '%s' again\n", vname.c_str(), ctx->nameOf(ni));
             claimed_twice++;
@@ -530,6 +617,19 @@ void XilinxImpl::apply_vivado_routes()
         const pool<WireId> &srcs = im.srcs, &dsts = im.dsts;
         // join each sink to the tree
         pool<WireId> rooted{src};
+        // a constant net's every wire of its constant value is a source (router2 ends a constant route at the
+        // first it reaches): Vivado's roots at each tile's GND_WIRE / VCC_WIRE are rooted as they stand
+        const IdString cv = ni->constant_value;
+        auto is_const_source = [&](WireId w) { return cv != IdString() && ctx->getWireConstantValue(w) == cv; };
+        if (cv != IdString())
+            for (WireId r : srcs)
+                if (!dsts.count(r) && is_const_source(r)) {
+                    NetInfo *rb = ctx->getBoundWireNet(r);
+                    if (rb == nullptr)
+                        ctx->bindWire(r, ni, strength);
+                    if (rb == nullptr || rb == ni)
+                        rooted.insert(r);
+                }
         auto walk_to_root = [&](WireId w, WireId &gap) {
             std::vector<WireId> path;
             gap = w;
@@ -575,6 +675,11 @@ void XilinxImpl::apply_vivado_routes()
                     if (!ctx->checkPipAvailForNet(p, ni))
                         continue;
                     NetInfo *ub = ctx->getBoundWireNet(u);
+                    // never through another net's sink wire (a DI1 mux output a LUTRAM in the next position
+                    // reads, say): that net could then not be routed at all
+                    auto so = sink_of.find(u);
+                    if (so != sink_of.end() && so->second != ni)
+                        continue;
                     if (ub == ni) {
                         WireId g2;
                         if (walk_to_root(u, g2)) {
@@ -586,6 +691,13 @@ void XilinxImpl::apply_vivado_routes()
                     }
                     if (ub != nullptr)
                         continue;
+                    if (is_const_source(u)) {
+                        ctx->bindWire(u, ni, strength);
+                        rooted.insert(u);
+                        came[u] = p;
+                        hit = u;
+                        break;
+                    }
                     came[u] = p;
                     q.push(u);
                 }
@@ -789,6 +901,7 @@ void XilinxImpl::apply_vivado_routes()
     log_info("Vivado routes: pips %ld, %ld bound, %ld not in this chipdb, %ld collided; %ld bridging pips, %ld pruned "
              "wires.\n",
              pips_total, pips_bound, pips_unresolved, pips_collided, bridge_pips, pruned);
+    log_info("Vivado routes: %d constant nets (GLOBAL_LOGIC0/1) imported as GND/VCC.\n", constants_imported);
     log_info("Vivado routes: route roots %ld joined to their source, %ld not.\n", roots_bridged, roots_failed);
     log_info("Vivado routes: sinks %ld: %ld on Vivado's route, %ld joined by a short search, %ld left to the "
              "router.\n",

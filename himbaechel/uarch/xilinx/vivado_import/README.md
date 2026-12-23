@@ -117,9 +117,41 @@ Of 2,084,216 sinks, 512,624 are on Vivado's route and 1,571,564 are joined by th
 router. 13,477 of Vivado's 6,755,009 pips have no counterpart:
 - the CLB `xMUX <- x` and `DMUX <- COUT` pseudo-pips: prjxray's hints, covered by the site routing.
 - GTX `IMUX_DELAY -> IMUX_OUT` (the TXDATA input delay) and `HCLK_CMT_MUX_CLK -> CK_IN` (a GTX clock into the
-  HROW): prjxray has no bits for either in any family, so they are unavailable and the router takes the
-  documented leg. These cause 21 of the 28 sinks.
+  HROW): prjxray had no bits for either, so they were unavailable. The differential fuzz below found them.
 - 7 slice LUT input sinks.
+
+## Checking the import against Vivado's bitstream
+
+Run nextpnr with `-o vivado-routes-strength=locked`, so the router only finishes what the import left. Then compare
+its FASM with Vivado's bitstream, decoded by prjxray:
+
+```
+vivado -mode batch -source /dev/stdin <<< 'open_checkpoint route.dcp; set_property BITSTREAM.GENERAL.COMPRESS FALSE [current_design]; write_bitstream -force vivado.bit'
+bit2fasm.py --db-root prjxray-db/virtex7 --part xc7vx485tffg1761-2 --bitread bitread --canonical vivado.bit > vivado.fasm
+fasmdiff.py vivado.fasm chip_top.fasm diff.txt
+```
+
+`fasmdiff.py` expands both into single-bit features and counts the differences by tile type and feature kind.
+
+## Finding the bits of a pip prjxray lacks (a differential fuzz of Vivado's own route)
+
+When Vivado's route uses a pip with no bits in prjxray, nextpnr cannot reproduce it. `vivado-routes-why` lists such
+pips as `collide ... unavailable` lines. The route that uses them is also the design you need to fuzz them:
+
+1. `fuzz.tcl` opens the checkpoint once. It reroutes one of the listed nets at a time by editing its ROUTE string,
+   and writes a bitstream after each step. Vivado refuses a bitstream with any net unrouted, and that check cannot
+   be turned off, so each step must reroute the net rather than unroute it. The script handles two cases:
+   - a GTX TXDATA input without its `IMUX_DELAY` node, so it takes the direct leg;
+   - a GTX clock moved through each `HCLK_CMT_CK_IN` in turn.
+
+   Add cases for other pips in the same way.
+2. `diffsteps.sh` dumps each step with bitread and diffs it with the step before.
+3. `bitdiff.py` names each changed bit by tile and segbit, for every tile whose frames hold it.
+4. `fuzz2segbits.py` writes the segbits lines. It stops if a pip comes out with different bits in two places.
+
+Check the result by decoding Vivado's bitstream again with the new database: the pip's bits should no longer be
+unknown. This is how the GTX interface delay legs and the HCLK_CMT_L `CK_IN <- MUX_CLK` pips were added to
+prjxray-db.
 
 ## 5. Time the result with Vivado
 

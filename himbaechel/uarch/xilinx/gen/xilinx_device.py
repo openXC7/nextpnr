@@ -125,10 +125,14 @@ class Wire:
         if self.index not in self.tile.wire_to_node:
             self.tile.wire_to_node[self.index] = Node(self.tile, [self])
         return self.tile.wire_to_node[self.index]
+    # a tile's tie-off: GND_WIRE / VCC_WIRE, and the DSP tiles' own DSP_GND_[LR] / DSP_VCC_[LR], which Vivado
+    # routes its constants from (their pips into the DSP48 inputs have bits like any other)
     def is_gnd(self):
-        return "GND_WIRE" in self.name()
+        n = self.name()
+        return "GND_WIRE" in n or n in ("DSP_GND_L", "DSP_GND_R")
     def is_vcc(self):
-        return "VCC_WIRE" in self.name()
+        n = self.name()
+        return "VCC_WIRE" in n or n in ("DSP_VCC_L", "DSP_VCC_R")
     def resistance(self):
         return self.data.resistance
     def capacitance(self):
