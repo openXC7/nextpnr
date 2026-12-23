@@ -1426,8 +1426,14 @@ void XC7Packer::pack_iob_ffs()
         ci->params.erase(id_IS_D_INVERTED);
         ci->params.erase(id_INIT);
         if (sr_never) {
+            // the reset stays, tied low: the I/O logic's SRUSED is on (as Vivado writes it, and as fasm.cc writes it
+            // for every IOB flip-flop), so an SR left unrouted would read high -- the interconnect's idle value --
+            // and hold the register in reset, the pad at SRVAL. Vivado routes GND to it (GFAN0 <- GND_WIRE).
+            IdString rport = is_set ? id_S : id_R;
             ci->disconnectPort(sr_port);
             ci->ports.erase(sr_port);
+            ci->addInput(rport);
+            ci->connectPort(rport, ctx->nets.at(gnd).get());
         } else if (sr_port != (is_set ? id_S : id_R)) {
             ci->renamePort(sr_port, is_set ? id_S : id_R);
         }
@@ -1435,6 +1441,8 @@ void XC7Packer::pack_iob_ffs()
         ci->params[id_DDR_CLK_EDGE] = std::string("SAME_EDGE");
         if (drives_a_pad) {
             ci->type = id_ODDR;
+            // an IOB flip-flop, which Vivado writes as this same ODDR at single data rate (DATA_RATE_OQ.SDR)
+            ci->attrs[ctx->id("X_IOB_FF")] = Property(1);
             ci->renamePort(id_D, id_D1);
             ci->addInput(id_D2);
             ci->connectPort(id_D2, d);
@@ -1445,8 +1453,12 @@ void XC7Packer::pack_iob_ffs()
         } else {
             ci->type = id_IDDR;
             ci->renamePort(id_Q, id_Q1);
+            // An IOB input flip-flop is this IDDR as Vivado writes it: OPPOSITE_EDGE (Q1 still takes D on the
+            // rising edge, so it behaves as the flip-flop), only Q1's INIT and SRVAL programmed, the rest 1.
+            ci->attrs[ctx->id("X_IOB_FF")] = Property(1);
+            ci->params[id_DDR_CLK_EDGE] = std::string("OPPOSITE_EDGE");
             ci->params[id_INIT_Q1] = init;
-            ci->params[id_INIT_Q2] = init;
+            ci->params[id_INIT_Q2] = Property(1, 1);
             if (d_inverted)
                 ci->params[id_IS_D_INVERTED] = Property(1, 1);
             ++to_iddr;

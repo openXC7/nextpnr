@@ -1109,6 +1109,8 @@ void XilinxImpl::apply_preplaced(bool verbose)
     const ArchArgs &args = ctx->args;
     if (!args.options.count("preplaced"))
         return;
+    // the reference's LUT passes (X_LUT_PASS_BEL), which the slice rule consults for its fabric-fed flip-flops
+    read_lut_routethru_ref();
     std::string path = args.options.at("preplaced").as<std::string>();
     std::ifstream in(path);
     if (!in)
@@ -2456,6 +2458,11 @@ void XilinxImpl::apply_ff_routethrus()
         }
         rt->connectPort(id_D, d);
         rt->connectPort(id_Q, q);
+        // The latch's gate is the slice's clock, held by a constant as Vivado ties it: CLK from VCC (CLK0 <-
+        // FAN_BOUNCE5 <- FAN_ALT5, whose unprogrammed default is VCC) through the slice's CLKINV.  Without a net on
+        // CK that pip is never set, and the gate is left to whatever the unrouted clock mux gives.
+        rt->addInput(id_CK);
+        rt->connectPort(id_CK, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
         rt->attrs[id_X_ORIG_TYPE] = std::string("FF_ROUTETHRU");
         rt->attrs[id_X_FF_AS_LATCH] = Property(1);
         rt->attrs[id_x_ff_routethru] = Property(1);

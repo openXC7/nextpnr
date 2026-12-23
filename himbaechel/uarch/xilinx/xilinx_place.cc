@@ -17,6 +17,7 @@
  *
  */
 
+#include <cctype>
 #include <set>
 #include <fstream>
 #include <boost/algorithm/string.hpp>
@@ -430,10 +431,26 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     reads_d |= lut6->lut.input_sigs[k] == d;
                 return lut6->lut.input_count + (reads_d ? 0 : 1) <= 5;
             };
+            // The reference's own pass (-o lut-routethru-ref, X_LUT_PASS_BEL): the flip-flop's D through an idle LUT
+            // of this position, as Vivado routes it -- in position A of the lower slice too, where the router may
+            // not route through the LUT (the ground driver's) but a pass cell, which insert_ff_o5_passes makes,
+            // simply takes the LUT, and the ground driver with it (is_pip_unavail).
+            auto ref_pass_here = [&](const CellInfo *ff, int lut_bel) {
+                if (ff == nullptr || (lut_bel == BEL_6LUT ? lut6 : lut5) != nullptr)
+                    return false;
+                auto a = ff->attrs.find(ctx->id("X_LUT_PASS_BEL"));
+                if (a == ff->attrs.end())
+                    return false;
+                BelId want = ctx->getBelByNameStr(a->second.as_string());
+                if (want == BelId() || ff->bel == BelId())
+                    return false;
+                Loc lw = ctx->getBelLocation(want), lf = ctx->getBelLocation(ff->bel);
+                return lw.x == lf.x && lw.y == lf.y && (lw.z >> 4) == i && (lw.z & 0xF) == lut_bel;
+            };
             if (ff2_indirect) {
                 if (x_net == nullptr)
                     x_net = ff2->ff.d;
-                else if (x_net != ff2->ff.d) {
+                else if (x_net != ff2->ff.d && !ref_pass_here(lts.cells[i << 4 | BEL_FF2], BEL_5LUT)) {
                     if (!o5_pass_available(ff2->ff.d)) {
                         DBG();
                         return (last_invalid_line = __LINE__, last_invalid_reason = "X pin: 5FF fed from fabric vs other use", false);
@@ -447,7 +464,8 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 if (x_net == nullptr || x_net == ff1->ff.d) {
                     x_net = ff1->ff.d;
                     ff1_uses_x = true;
-                } else if (!route_through_available) {
+                } else if (!route_through_available && !ref_pass_here(lts.cells[i << 4 | BEL_FF], BEL_6LUT) &&
+                           !ref_pass_here(lts.cells[i << 4 | BEL_FF], BEL_5LUT)) {
                     // the 6LUT as the buffer when the 5LUT is in use and the 6LUT idle (O6 -> xFFMUX): a LUT1 beside
                     // the 5LUT, the pair on at most five inputs, A6 high -- as Vivado routes through the 6LUT then
                     auto o6_pass_available = [&](const NetInfo *d) {
@@ -462,7 +480,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     };
                     if (!o5_pass_available(ff1->ff.d) && !o6_pass_available(ff1->ff.d)) {
                         DBG();
-                        return (last_invalid_line = __LINE__, last_invalid_reason = "main FF fed from fabric, X pin taken, no LUT route-through/5LUT pass", false);
+                        static std::string why;
+                        auto nm = [&](const CellInfo *c) { return c ? c->name.str(ctx) : std::string("-"); };
+                        auto nn = [&](const NetInfo *n) { return n ? n->name.str(ctx) : std::string("-"); };
+                        why = stringf("main FF fed from fabric, X pin taken, no LUT route-through/5LUT pass (position %d: "
+                                      "X=%s FF D=%s FF=%s 6LUT=%s 5LUT=%s)", i, nn(x_net).c_str(), nn(ff1->ff.d).c_str(),
+                                      nm(lts.cells[i << 4 | BEL_FF]).c_str(), nm(lut6 ? lts.cells[i << 4 | BEL_6LUT] : nullptr).c_str(),
+                                      nm(lut5 ? lts.cells[i << 4 | BEL_5LUT] : nullptr).c_str());
+                        return (last_invalid_line = __LINE__, last_invalid_reason = why.c_str(), false);
                     }
                     o5_pass_taken = true;
                     if (o5_pass_record)
@@ -1127,6 +1152,11 @@ void XilinxImpl::read_lut_routethru_ref()
             carries++;
         }
     }
+    if (ffs + carries == 0 && missing > 0) {
+        // read before packing (the first apply_preplaced): nothing is a slice cell yet, so read it again later
+        lut_routethru_ref_read = false;
+        return;
+    }
     log_info("lut-routethru-ref: %d flip-flop passes and %d carry feed-throughs as the reference has them, %d not "
              "in this design\n",
              ffs, carries, missing);
@@ -1165,10 +1195,26 @@ void XilinxImpl::insert_ff_o5_passes()
         const bool same_position = lf.x == ll.x && lf.y == ll.y && (lf.z >> 4) == (ll.z >> 4);
         const bool on_5lut = (ll.z & 0xF) == BEL_5LUT;
         const bool main_ff = (lf.z & 0xF) == BEL_FF;
-        // the driver already in the position (the LUT pair, the carry) feeds it directly
+        // the driver already in the position (the LUT pair, the carry, an F7/F8) feeds it directly; a flip-flop there
+        // (the 5FF beside the main FF) does not: its Q reaches the FF mux only through the fabric or a LUT
+        // A carry's output is its stage's (O<k>, CO<k>): only stage k feeds position k directly; another stage's comes
+        // out on its own position's xMUX and back through the fabric, as Vivado routes it.
+        auto driver_position = [&]() {
+            int pos = ctx->getBelLocation(d->driver.cell->bel).z >> 4;
+            if (d->driver.cell->type == id_CARRY4) {
+                const std::string port = d->driver.port.str(ctx);
+                // O0..O3 / CO0..CO3, or O[k] / CO[k]
+                for (auto it = port.rbegin(); it != port.rend(); ++it)
+                    if (std::isdigit((unsigned char)*it)) {
+                        pos += *it - '0';
+                        break;
+                    }
+            }
+            return pos;
+        };
         const bool driven_here = d->driver.cell != nullptr && d->driver.cell->bel != BelId() &&
-                                 d->driver.cell->bel.tile == ff->bel.tile &&
-                                 (ctx->getBelLocation(d->driver.cell->bel).z >> 4) == (lf.z >> 4);
+                                 d->driver.cell->type != id_SLICE_FFX &&
+                                 d->driver.cell->bel.tile == ff->bel.tile && driver_position() == (lf.z >> 4);
         CellInfo *other = ctx->getBoundBelCell(
                 ctx->getBelByLocation(Loc(ll.x, ll.y, (ll.z & ~0xF) | (on_5lut ? BEL_6LUT : BEL_5LUT))));
         bool fits = same_position && !driven_here && (on_5lut || main_ff) && !(on_5lut && pin == id_A6);
@@ -1454,12 +1500,14 @@ void XilinxImpl::fixup_routing()
                     continue;
                 new_connections[ports[(pip >> 4) & 0xF]].push_back(ports[pip & 0xF]);
             }
-            dict<IdString, NetInfo *> orig_nets;
+            dict<IdString, NetInfo *> orig_nets, orig_nets_l6, orig_nets_l5;
             dict<IdString, std::string> orig_ports_l6, orig_ports_l5;
             for (int i = 0; i < 6; i++) {
                 NetInfo *l6net = lut6 ? lut6->getPort(ports[i]) : nullptr;
                 NetInfo *l5net = lut5 ? lut5->getPort(ports[i]) : nullptr;
                 orig_nets[ports[i]] = (l6net ? l6net : l5net);
+                orig_nets_l6[ports[i]] = l6net;
+                orig_nets_l5[ports[i]] = l5net;
                 if (lut6)
                     orig_ports_l6[ports[i]] =
                             str_or_default(lut6->attrs, ctx->idf("X_ORIG_PORT_%s", ports[i].c_str(ctx)));
@@ -1489,7 +1537,9 @@ void XilinxImpl::fixup_routing()
                 auto p = ports[i];
                 if (!new_connections.count(p) || new_connections.at(p).empty())
                     continue;
-                if (lut6) {
+                // only on a LUT that read the pin: the pair shares its physical pins, but a pin its partner alone
+                // reads is no input of this LUT (a false timing arc, a loop through a constant feed-through)
+                if (lut6 && orig_nets_l6[new_connections.at(p).front()] != nullptr) {
                     if (!lut6->ports.count(p)) {
                         lut6->addInput(p);
                     }
@@ -1507,7 +1557,7 @@ void XilinxImpl::fixup_routing()
                     if (orig_attr.empty())
                         lut6->attrs.erase(ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx)));
                 }
-                if (lut5) {
+                if (lut5 && orig_nets_l5[new_connections.at(p).front()] != nullptr) {
                     if (!lut5->ports.count(p)) {
                         lut5->addInput(p);
                     }
