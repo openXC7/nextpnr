@@ -9,6 +9,7 @@ set(SOURCES
     hold_fix.cc
     pr_window.cc
     mmcm_tables.cc
+    output_mux.cc
     pack_carry.cc
     pack.cc
     pack_clocking.cc
@@ -37,6 +38,7 @@ set(TEST_SOURCES
     tests/hold_detour_test.cc
     tests/hold_fix_test.cc
     tests/json_frontend_test.cc
+    tests/output_mux_test.cc
     tests/pack_test.cc
     tests/part_resources_test.cc
     tests/pip_delay_test.cc

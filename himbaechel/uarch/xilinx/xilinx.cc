@@ -1182,6 +1182,7 @@ void XilinxImpl::prePlace()
     apply_preplaced();
     close_routed_tiles();
     pr_window_constrain_cells();
+    init_output_mux_delays(); // before the delay matrix, which leaves them out of its figures
     // Before placement, so the measured table reaches the placer (through
     // predictDelay and criticality) as well as the router's A* guidance.  On by
     // default: the measured matrix converges the router (rocket goes from 672
@@ -2378,25 +2379,26 @@ delay_t XilinxImpl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdS
     if (dst_pin == id_CIN && src_pin == id_CO3)
         return 0;
     // Tuned predict-delay ported from nextpnr-xilinx arch.cc
+    const delay_t output_mux = output_mux_delay(src_loc, src_pin, dst_loc, dst_pin);
     const bool same_tile = src_loc.x == dst_loc.x && src_loc.y == dst_loc.y;
     if (same_tile) {
         bool same_slice = (src_loc.z >> 4) == (dst_loc.z >> 4);
         bool source_is_ff2 = (src_loc.z & 0xF) == BEL_FF2;
         if (same_slice)
-            return 0;
+            return output_mux;
         else if (source_is_ff2)
             return 700; // penalize FF2 as it makes routing harder
         else
-            return 150;
+            return 150 + output_mux;
     }
     delay_t measured = delay_matrix_lookup(dst_loc.x - src_loc.x, dst_loc.y - src_loc.y);
     bool have_measured_delay = measured >= 0;
     if (have_measured_delay)
-        return measured; // in or out of window -- extrapolated when out
+        return measured + output_mux; // in or out of window -- extrapolated when out
     int dist_x = std::abs(dst_loc.x - src_loc.x), dist_y = std::abs(dst_loc.y - src_loc.y);
     delay_t base = 30 * std::min(dist_x, 18) + 10 * std::max(dist_x - 18, 0) + 60 * std::min(dist_y, 6) +
                    20 * std::max(dist_y - 6, 0) + 300;
-    return (base * 3) / 2; // xc7 (no measured matrix)
+    return (base * 3) / 2 + output_mux; // xc7 (no measured matrix)
 }
 
 BoundingBox XilinxImpl::getRouteBoundingBox(WireId src, WireId dst) const

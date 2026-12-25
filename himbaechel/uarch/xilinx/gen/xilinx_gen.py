@@ -1,3 +1,4 @@
+from functools import lru_cache
 from os import path
 import sys
 import argparse
@@ -134,6 +135,43 @@ def lut_stub_arc(ch):
 # interconnect delays, 36 to 43 ps in the slow corner (53 ps on a -1), and up to 55 ps for a LUT5.
 KINTEX7_LUT_ARC = TimingValue(36, 43)
 KINTEX7_LUT5_ARC = TimingValue(36, 55)
+
+# The way out of a slice by a position's output mux ([A-D]OUTMUX, to AMUX..DMUX), in place of the SITE_NULL stub: X-Ray has
+# it per bel (slicel.sdf and slicem.sdf, INSTANCE <site>/AMUX), and Vivado gives the same figures, whatever the load: it
+# adds them to the load's own arc. A 6-LUT and a main flip-flop have a pin of their own, which costs nothing. X-Ray has no
+# timings/ for kintex7: Vivado's figures on an xc7k160t-2, the grade of its interconnect delays, are X-Ray's virtex7 ones.
+seen_output_mux_timings = set()
+def output_mux_source(letter, pin):
+    """X-Ray's name for what comes in by this pin of the output mux of position `letter`"""
+    i, l = "ABCD".index(letter), letter.lower()
+    return {"O6": f"{l}6lut", "O5": f"{l}5lut", f"{letter}5Q": f"{l}5ff", "F7": "f7amux" if letter == "A" else "f7bmux", "F8": "f8mux",
+            "XOR": f"carry4_o{i}", "CARRY4_XOR": f"carry4_o{i}", "CY": f"carry4_co{i}", "CARRY4_MUX": f"carry4_co{i}", "MC31": "a6lut"}.get(pin)
+
+@lru_cache(maxsize=None)
+def xray_output_muxes(timings_dir, site_type):
+    """(position, source) -> TimingValue of the output muxes of a SLICEL or SLICEM"""
+    sdf = parse_sdf.parse_sdf_file(path.join(timings_dir, f"{site_type.lower()}.sdf"))
+    delays = {}
+    for letter in "ABCD":
+        cell = sdf.cells.get(("ROUTING_BEL", f"{site_type}/{letter}MUX"))
+        for (src, _), e in (cell.interconnect.items() if cell else ()):
+            delays[(letter, src)] = TimingValue(*(int(round(ns * 1000)) for ns in (e.rising.minv, e.rising.maxv, e.falling.minv, e.falling.maxv)))
+    return delays
+
+def output_mux_timing(ch, site_type, bel_name, pin):
+    """The pip class of this input of an output mux, or None for another site pip or an input X-Ray does not have"""
+    is_output_mux = site_type in ("SLICEL", "SLICEM") and _re.fullmatch(r"[A-D]OUTMUX", bel_name)
+    if not is_output_mux:
+        return None
+    timings_dir = path.join(xraydb_root_for_bits.replace("kintex7", "virtex7"), "timings")
+    delay = xray_output_muxes(timings_dir, site_type).get((bel_name[0], output_mux_source(bel_name[0], pin)))
+    if delay is None:
+        return None
+    name = f"OUTPUT_MUX_d{delay.fast_min}_{delay.slow_max}"
+    if name not in seen_output_mux_timings:
+        ch.timing.set_pip_class("DEFAULT", name, delay=delay)
+        seen_output_mux_timings.add(name)
+    return name
 
 # --- measured timing calibration (--timing-cal) ------------------------------
 # A JSON written by a fit of nextpnr's own pip delays to silicon (synthgui runs/2026-11-09-npcal/calfit.py):
@@ -499,6 +537,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                 if pip_key in seen_pips:
                     continue
                 seen_pips.add(pip_key)
+                # X-Ray's delay of the output muxes, unless --timing or --timing-cal times the site
+                output_mux = output_mux_timing(ch, sv.site_type(), bel_name, bel_pin) if site_timing is None and TIMING_CAL is None else None
                 add_pip(lookup_site_wire(site_pip.src_wire()),
                     lookup_site_wire(site_pip.dst_wire()),
                     pip_class=PipClass.SITE_INTERNAL,
@@ -506,7 +546,7 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                     bel_name=bel_name,
                     pip_config=ch.strs.id(bel_pin).index,
                     timing=site_timing.internal(site_pip.src_wire().name(), site_pip.dst_wire().name()) if site_timing
-                        else ("SITE_ZERO" if site_pip_zero(bel_name, site_pip.src_wire().name()) else "SITE_NULL")
+                        else output_mux or ("SITE_ZERO" if site_pip_zero(bel_name, site_pip.src_wire().name()) else "SITE_NULL")
                 )
     # Import tile pips
     for pip in tile.pips():

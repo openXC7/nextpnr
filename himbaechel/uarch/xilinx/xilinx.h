@@ -396,6 +396,13 @@ struct XilinxImpl : HimbaechelAPI
     bool load_delay_matrix(const std::string &path);
     void save_delay_matrix(const std::string &path) const;
 
+    // What leaving a slice by an output mux adds; see output_mux.cc
+    std::vector<std::vector<delay_t>> om_delay; // by tile type, then position and source; empty for a tile without slices
+    int output_mux_index(int z, IdString pin) const;
+    delay_t site_exit_delay(BelId bel, IdString pin, const char *exit) const;
+    void init_output_mux_delays();
+    delay_t output_mux_delay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const;
+
     // The global clock tree's insertion delay; see clock_tree.cc
     struct ClockTreeRates
     {
