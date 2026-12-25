@@ -92,6 +92,14 @@ po::options_description XilinxImpl::getUArchOptions()
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
     specific.add_options()("carry-both-slices", po::value<std::string>(),
                            "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
+    specific.add_options()("hpwl-scale-x", po::value<std::string>(),
+                           "HeAP horizontal wirelength scale factor (default 1)");
+    specific.add_options()("spread-scale-x", po::value<std::string>(),
+                           "HeAP horizontal spreading scale factor (default 2)");
+    specific.add_options()("heap-arc-weight", po::value<std::string>(),
+                           "HeAP direct critical-arc pull weight when timing-driven (default 2.0)");
+    specific.add_options()("congestion-spread", po::value<std::string>(),
+                           "on/off: override automatic HeAP RUDY congestion spreading (auto-enabled on >25k cells below 55% LUT utilisation)");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -1258,8 +1266,47 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 {
-    cfg.hpwl_scale_x = 2;
+    // On xc7 grid coordinates, CLB columns are spaced ~2.3 grid_x apart while rows are 1 grid_y apart,
+    // and measured delay_matrix rates are nearly isotropic (~19.0 ps/grid_x vs ~19.5 ps/grid_y).
+    // Keep hpwl 1:1 to match real delay and spread 2:1 in X:Y so overused regions grow equally in CLBs
+    // horizontally and vertically instead of forming tall narrow vertical strips.
+    cfg.hpwl_scale_x =
+            ctx->args.options.count("hpwl-scale-x") ? std::atoi(ctx->args.options.at("hpwl-scale-x").as<std::string>().c_str()) : 1;
     cfg.hpwl_scale_y = 1;
+    cfg.spread_scale_x =
+            ctx->args.options.count("spread-scale-x") ? std::atoi(ctx->args.options.at("spread-scale-x").as<std::string>().c_str()) : 2;
+    cfg.spread_scale_y = 1;
+    const std::string cs_opt = ctx->args.options.count("congestion-spread")
+                                       ? ctx->args.options.at("congestion-spread").as<std::string>()
+                                       : "";
+    if (cs_opt == "on" || cs_opt == "1") {
+        cfg.congestionSpread = true;
+    } else if (cs_opt == "off" || cs_opt == "0") {
+        cfg.congestionSpread = false;
+    }
+    if (cfg.timing_driven) {
+        if (ctx->args.options.count("heap-arc-weight"))
+            cfg.arcWeight = std::atof(ctx->args.options.at("heap-arc-weight").as<std::string>().c_str());
+        else
+            cfg.arcWeight = 2.0;
+        cfg.arcCritMin = 0.75;
+        // On larger designs (> 25k cells) with sufficient device headroom (< 55% LUT utilisation),
+        // direct critical-arc pull can pack switchboxes past capacity unless RUDY congestion
+        // spreading relieves hot tiles during HeAP.  On near-full chips (>= 55% LUTs), halving
+        // hot-tile spreader capacity drops total spreader capacity below actual demand and causes
+        // legalisation thrashing, so keep congestionSpread off unless explicitly requested.
+        if (cs_opt.empty() && cfg.arcWeight > 0.0 && ctx->cells.size() > 25000) {
+            int64_t lut_cells = 0, total_lut6_bels = 0;
+            for (const auto &cell : ctx->cells)
+                if (cell.second->type == id_SLICE_LUTX)
+                    lut_cells++;
+            for (BelId b : ctx->getBels())
+                if (ctx->getBelType(b) == id_SLICE_LUTX && (ctx->getBelLocation(b).z & 0xF) == BEL_6LUT)
+                    total_lut6_bels++;
+            if (total_lut6_bels > 0 && lut_cells * 100 < total_lut6_bels * 55)
+                cfg.congestionSpread = true;
+        }
+    }
     // command.cc stores the generic HeAP default when --placer-heap-beta is
     // absent, as the text std::to_string(0.9), so the setting is always
     // present.  This arch wants 0.5 in that case.  Any other value came from
@@ -1296,7 +1343,7 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 
 void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 {
-    cfg.hpwl_scale_x = 2;
+    cfg.hpwl_scale_x = 1;
     cfg.hpwl_scale_y = 1;
 
     cfg.glbBufTypes.insert(id_PSEUDO_GND);
@@ -2378,8 +2425,11 @@ delay_t XilinxImpl::predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdS
     if (dst_pin == id_CIN && src_pin == id_CO3)
         return 0;
     // Tuned predict-delay ported from nextpnr-xilinx arch.cc
+    // Note: LUT inputs (A1..A6) have no intra-slice bypass from another LUT/FF output;
+    // they must leave to the switchbox and re-enter, so do not price them at 0 ps.
     const bool same_tile = src_loc.x == dst_loc.x && src_loc.y == dst_loc.y;
-    if (same_tile) {
+    const bool dst_is_lut_input = dst_pin.in(id_A1, id_A2, id_A3, id_A4, id_A5, id_A6);
+    if (same_tile && !dst_is_lut_input) {
         bool same_slice = (src_loc.z >> 4) == (dst_loc.z >> 4);
         bool source_is_ff2 = (src_loc.z & 0xF) == BEL_FF2;
         if (same_slice)
