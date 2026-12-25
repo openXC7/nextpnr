@@ -187,6 +187,7 @@ struct XC7Packer : public XilinxPacker
     // Carries
     bool has_illegal_fanout(NetInfo *carry);
     void tie_open_carry_inputs();
+    bool carry_co_out = false; // -o carry-co-out (on with preplaced-share)
     void pack_carries();
     void place_chain_by_carry4_bels(const std::vector<CellInfo *> &carry4s,
                                     const std::vector<std::pair<int, std::string>> &placed_carry4s);
@@ -215,6 +216,7 @@ struct XC7Packer : public XilinxPacker
     void prepare_iologic();
 
     void pack_iologic();
+    void pack_iob_ffs();
     void pack_idelayctrl();
     void pack_cfg();
     // JTAG chain number -> the BSCAN bel of the site that serves it.  USER<n>

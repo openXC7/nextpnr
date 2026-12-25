@@ -119,6 +119,8 @@ void get_invertible_pins(Context *ctx, dict<IdString, pool<IdString>> &invertibl
     for (int i = 0; i < 4; i++)
         invertible_pins[id_DSP48E1].insert(ctx->idf("ALUMODE[%d]", i));
     invertible_pins[id_DSP48E1].insert(id_CARRYIN);
+    // a DSP with no clock: Vivado ties CLK to GND as VCC through CLKINV (ZIS_CLK_INVERTED clear)
+    invertible_pins[id_DSP48E1].insert(id_CLK);
     for (int i = 0; i < 5; i++)
         invertible_pins[id_DSP48E1].insert(ctx->idf("INMODE[%d]", i));
     for (int i = 0; i < 7; i++)
@@ -209,14 +211,10 @@ void get_invertible_pins(Context *ctx, dict<IdString, pool<IdString>> &invertibl
     // invertible_pins[id_ODELAYE2].insert(id_ODATAIN);
     invertible_pins[id_OSERDESE2].insert(id_CLKDIV);
     invertible_pins[id_OSERDESE2].insert(id_CLK);
-    // invertible_pins[id_OSERDESE2].insert(id_D1);
-    // invertible_pins[id_OSERDESE2].insert(id_D2);
-    // invertible_pins[id_OSERDESE2].insert(id_D3);
-    // invertible_pins[id_OSERDESE2].insert(id_D4);
-    // invertible_pins[id_OSERDESE2].insert(id_D5);
-    // invertible_pins[id_OSERDESE2].insert(id_D6);
-    // invertible_pins[id_OSERDESE2].insert(id_D7);
-    // invertible_pins[id_OSERDESE2].insert(id_D8);
+    // A data input tied to GND is tied as Vivado does it: VCC (the input mux's unprogrammed default) through the
+    // site's D<n> inverter (OLOGIC_Y<n>.IS_D<n>_INVERTED, which the FASM writer emits).
+    for (int i = 1; i <= 8; i++)
+        invertible_pins[id_OSERDESE2].insert(ctx->idf("D%d", i));
     invertible_pins[id_OSERDESE2].insert(id_T1);
     invertible_pins[id_OSERDESE2].insert(id_T2);
     invertible_pins[id_OSERDESE2].insert(id_T3);

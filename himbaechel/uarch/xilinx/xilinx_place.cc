@@ -17,6 +17,9 @@
  *
  */
 
+#include <cctype>
+#include <set>
+#include <fstream>
 #include <boost/algorithm/string.hpp>
 #include <regex>
 
@@ -33,10 +36,13 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+extern const char *placer_invalid_reason; // common/place/placer_heap.cc: why a placement was refused
+
+
 // #define DEBUG_VALIDITY
 #ifdef DEBUG_VALIDITY
 #define DBG() log_info("invalid: %s %d\n", __FILE__, __LINE__)
-#else
+#else // the failing rule is recorded by line in last_invalid_line instead
 #define DBG()
 #endif
 
@@ -61,15 +67,33 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
     // later as an unroutable "Pin 'DI1'/'WE' of bel ... has no associated
     // wire".  A cheap O(16) scan here closes that hole for both the 6LUT
     // and 5LUT bels.  (Port of nextpnr-xilinx arch_place.cc.)
-    if (!is_slicem) {
-        for (int i = 0; i < 8; i++) {
-            auto l6 = get_tags(lts.cells[(i << 4) | BEL_6LUT]);
-            auto l5 = get_tags(lts.cells[(i << 4) | BEL_5LUT]);
-            bool l6_needs_slicem = l6 != nullptr && (l6->lut.is_memory || l6->lut.is_srl);
-            bool l5_needs_slicem = l5 != nullptr && (l5->lut.is_memory || l5->lut.is_srl);
-            if (l6_needs_slicem || l5_needs_slicem)
-                return false;
-        }
+    //  Whether a position is in a SLICEM is a question about its slice, not its tile: a CLBLM tile has one SLICEM, its
+    // first slice (eighths 0-3), and one SLICEL, its second (eighths 4-7).  Asked of the tile, the guard let an SRL or
+    // a LUT-RAM onto a 5LUT of a CLBLM's SLICEL (the 6LUT has its own "upper half" rule below; the 5LUT had none), and
+    // the router then found no wire for its CLK pin.
+    for (int i = 0; i < 8; i++) {
+        const bool in_slicem = is_slicem && i < 4;
+        if (in_slicem)
+            continue;
+        auto l6 = get_tags(lts.cells[(i << 4) | BEL_6LUT]);
+        auto l5 = get_tags(lts.cells[(i << 4) | BEL_5LUT]);
+        bool l6_needs_slicem = l6 != nullptr && (l6->lut.is_memory || l6->lut.is_srl);
+        bool l5_needs_slicem = l5 != nullptr && (l5->lut.is_memory || l5->lut.is_srl);
+        if (l6_needs_slicem || l5_needs_slicem)
+            return (last_invalid_line = __LINE__, last_invalid_reason = "memory/SRL LUT in a SLICEL", false);
+    }
+    // An SRL's pins are named for the LUT it was packed for: one the reference puts in a 5LUT gives Q on O5 and takes
+    // D on DI1 with no A6 (pack_dram), one for a 6LUT gives Q on O6.  Neither may move to the other size: a 6LUT has
+    // no O5 pin for it ("No wire found for port O5"), a 5LUT no O6.  Run unconditionally, as the SLICEM guard is.
+    for (int i = 0; i < 8; i++) {
+        const CellInfo *c6 = lts.cells[(i << 4) | BEL_6LUT];
+        const CellInfo *c5 = lts.cells[(i << 4) | BEL_5LUT];
+        auto t6 = get_tags(c6);
+        auto t5 = get_tags(c5);
+        if (t6 != nullptr && t6->lut.is_srl && c6->getPort(id_O5) != nullptr && c6->getPort(id_O6) == nullptr)
+            return (last_invalid_line = __LINE__, last_invalid_reason = "5LUT-shaped SRL on a 6LUT", false);
+        if (t5 != nullptr && t5->lut.is_srl && c5->getPort(id_O6) != nullptr)
+            return (last_invalid_line = __LINE__, last_invalid_reason = "6LUT-shaped SRL on a 5LUT", false);
     }
     // A 5LUT bel has neither an A6 input nor a second output; a cell there
     // must not use either.  Enforce UNCONDITIONALLY -- the dirty-gated loop
@@ -96,7 +120,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
         bool needs_a6_or_second_output =
                 l5->lut.input_count > 5 || l5->lut.output_count == 2 || l5c->getPort(id_A6) != nullptr;
         if (needs_a6_or_second_output)
-            return false;
+            return (last_invalid_line = __LINE__, last_invalid_reason = "cell on 5LUT needs A6 or two outputs", false);
     }
     // Per-position site-exit (OUTMUX) budget, run UNCONDITIONALLY.  Each
     // letter position has exactly ONE selectable output pin ([A-D]MUX: O5,
@@ -175,7 +199,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             bool outmux_oversubscribed = claims > 1;
             if (outmux_oversubscribed) {
                 DBG();
-                return false;
+                return (last_invalid_line = __LINE__, last_invalid_reason = "position output mux (OUTMUX) claimed twice", false);
             }
         }
     }
@@ -193,11 +217,11 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (lut6) {
                 if (!is_slicem && (lut6->lut.is_memory || lut6->lut.is_srl)) {
                     DBG();
-                    return false;
+                    return (last_invalid_line = __LINE__, last_invalid_reason = "memory/SRL 6LUT in a SLICEL", false);
                 } // Memory and SRLs only valid in SLICEMs
                 if (lut6->lut.is_srl && (i >= 4)) {
                     DBG();
-                    return false;
+                    return (last_invalid_line = __LINE__, last_invalid_reason = "SRL in upper half", false);
                 }
                 if (lut6->lut.is_memory || lut6->lut.is_srl) {
                     if (wclk == nullptr) {
@@ -208,7 +232,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         const bool wclk_polarity_differs = lut6->lut.wclk_inv != wclk_inv;
                         if (wclk_differs || wclk_polarity_differs) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM write clock differs within slice", false);
                         }
                     }
                 }
@@ -216,7 +240,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     // Can't mix memory and non-memory
                     if (lut6->lut.is_memory != lut5->lut.is_memory || lut6->lut.is_srl != lut5->lut.is_srl) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "memory and logic LUT share a position", false);
                     }
                     // SRL16E pairs are exempt from the input/output sharing
                     // checks below: their address pins are constant-tied and
@@ -228,7 +252,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     bool lut6_excludes_lut5 = !srl_pair && lut6_uses_whole_lut;
                     if (lut6_excludes_lut5) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "6LUT uses 6 inputs or 2 outputs, 5LUT occupied", false);
                     }
                     // The pair shares A1-A5 (A6 is tied high), so together they may read at most
                     // 5 distinct nets: fixup_placement gives each one a pin.  Counted as distinct
@@ -250,7 +274,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         const bool more_than_five_nets = nets.size() > 5;
                         if (more_than_five_nets) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "6LUT+5LUT need more than 5 distinct inputs", false);
                         }
                     }
                 }
@@ -258,7 +282,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (lut5 != nullptr) {
                 if (!is_slicem && (lut5->lut.is_memory || lut5->lut.is_srl)) {
                     DBG();
-                    return false; // Memory and SRLs only valid in SLICEMs
+                    return (last_invalid_line = __LINE__, last_invalid_reason = "memory/SRL 5LUT in a SLICEL", false); // Memory and SRLs only valid in SLICEMs
                 }
                 if (lut5->lut.is_srl) {
                     if (wclk == nullptr) {
@@ -269,14 +293,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         const bool wclk_polarity_differs = lut5->lut.wclk_inv != wclk_inv;
                         if (wclk_differs || wclk_polarity_differs) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "SRL write clock differs (5LUT)", false);
                         }
                     }
                 }
                 // 5LUT can use at most 5 inputs and 1 output
                 if (lut5->lut.input_count > 5 || lut5->lut.output_count == 2) {
                     DBG();
-                    return false; // Memory and SRLs only valid in SLICEMs
+                    return (last_invalid_line = __LINE__, last_invalid_reason = "5LUT with more than 5 inputs or 2 outputs", false); // Memory and SRLs only valid in SLICEMs
                 }
             }
 
@@ -299,7 +323,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     x_net = mux->mux.sel;
                 else if (x_net != mux->mux.sel) {
                     DBG();
-                    return false; // conflict between existing X use and mux select
+                    return (last_invalid_line = __LINE__, last_invalid_reason = "X pin: F7/F8 select vs other use", false); // conflict between existing X use and mux select
                 }
             }
 
@@ -318,14 +342,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     x_net = carry4->carry.x_sigs[i % 4];
                 else if (x_net != carry4->carry.x_sigs[i % 4]) {
                     DBG();
-                    return false;
+                    return (last_invalid_line = __LINE__, last_invalid_reason = "X pin: carry CYINIT/DI bypass vs other use", false);
                 }
             }
 
             // FF1 might use X, if it isn't driven directly
             CellInfo *ff1_cell = lts.cells[i << 4 | BEL_FF];
             auto ff1 = get_tags(ff1_cell);
-            bool ff1_uses_x = false;
+            bool ff1_uses_x = false, ff1_indirect = false;
             if (ff1 != nullptr && ff1->ff.d != nullptr && ff1->ff.d->driver.cell != nullptr) {
                 auto &drv = ff1->ff.d->driver;
                 CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
@@ -353,23 +377,22 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     // ("Failed to route arc ... CARRY4_O2 to AFFMUX_OUT").
                     // Flat reject; the FF is placeable in any OTHER slice via
                     // a normal fabric route.  (Port of nextpnr-xilinx.)
-                    if (driven_by_this_slice_carry) {
+                    // A chipdb with LUT route-through pips into the FF mux has the path Vivado uses: the carry
+                    // output leaves by its own position's xMUX and comes back on a LUT pin of this position, through
+                    // the idle LUT to the xFFMUX (or on the X pin) -- an indirect feed like any other from the fabric.
+                    if (driven_by_this_slice_carry && !ff_routethru_pips) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "main FF fed by another position's carry output", false);
                     }
-                    // Indirect, must use X input
-                    ff1_uses_x = true;
-                    if (x_net == nullptr)
-                        x_net = ff1->ff.d;
-                    else if (x_net != ff1->ff.d) {
-                        DBG();
-                        return false;
-                    }
+                    // Indirect: the X input, or the position's idle LUT as a
+                    // route-through (see below)
+                    ff1_indirect = true;
                 }
             }
 
             // FF2 might use X, if it isn't driven directly
             auto ff2 = get_tags(lts.cells[i << 4 | BEL_FF2]);
+            bool ff2_indirect = false;
             if (ff2 != nullptr && ff2->ff.d != nullptr && ff2->ff.d->driver.cell != nullptr) {
                 auto &drv = ff2->ff.d->driver;
                 CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
@@ -383,17 +406,110 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     // via X it would need the same exit-and-reenter the router
                     // does not model.  Flat reject (same class as the main-FF
                     // case above).  (Port of nextpnr-xilinx.)
-                    if (driven_by_this_slice_carry) {
+                    // As for the main FF: with LUT route-through pips into the FF mux the chipdb is the one
+                    // Vivado's import uses, and the carry output reaches X by its own position's xMUX and the
+                    // fabric, the way Vivado routes it
+                    if (driven_by_this_slice_carry && !ff_routethru_pips) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "5FF fed by carry output", false);
                     }
-                    // Indirect, must use X input
-                    if (x_net == nullptr)
-                        x_net = ff2->ff.d;
-                    else if (x_net != ff2->ff.d) {
+                    ff2_indirect = true;
+                }
+            }
+
+            // The bypass pin and the route-through.  A fabric signal reaches
+            // the 5FF only through the X pin.  The main FF can take X too,
+            // or, when the position's two LUT bels are idle, come in through
+            // the 6LUT programmed as a buffer (the router's LUT route-through
+            // pip, which the FASM writer turns into an INIT): that is how
+            // Vivado packs two fabric-fed flip-flops into one position.
+            // Position A of the lower slice has no route-through (its LUT
+            // serves the ground driver, see is_pip_unavail).
+            const bool route_through_available = ff_routethru_pips && lut6 == nullptr && lut5 == nullptr && i != 0;
+            // -o ff-o5-pass: with the X pin taken, a flip-flop -- the main FF or the 5FF -- can still take a
+            // fabric signal through the position's idle 5LUT as a buffer (O5 -> xFFMUX or x5FFMUX), the 6LUT
+            // keeping its function on at most five inputs with the signal on one of them -- how Vivado packs
+            // such a position.  One 5LUT, one buffer.  fixup_placement() makes the buffer a LUT1 cell on the
+            // 5LUT bel (insert_ff_o5_passes).
+            bool o5_pass_taken = false;
+            auto o5_pass_available = [&](const NetInfo *d) {
+                if (!ff_o5_pass || lut5 != nullptr || o5_pass_taken)
+                    return false;
+                if (lut6 == nullptr)
+                    return true;
+                if (lut6->lut.is_memory || lut6->lut.is_srl || lut6->lut.output_count > 1)
+                    return false;
+                // a constant D is a 5LUT with no pin (INIT 00 or 11), beside a 6LUT on any five inputs
+                const bool d_is_constant = d != nullptr && (d->name == ctx->id("$PACKER_GND_NET") ||
+                                                            d->name == ctx->id("$PACKER_VCC_NET"));
+                if (d_is_constant)
+                    return lut6->lut.input_count <= 5;
+                bool reads_d = false;
+                for (int k = 0; k < lut6->lut.input_count; k++)
+                    reads_d |= lut6->lut.input_sigs[k] == d;
+                return lut6->lut.input_count + (reads_d ? 0 : 1) <= 5;
+            };
+            // The reference's own pass (-o lut-routethru-ref, X_LUT_PASS_BEL): the flip-flop's D through an idle LUT
+            // of this position, as Vivado routes it -- in position A of the lower slice too, where the router may
+            // not route through the LUT (the ground driver's) but a pass cell, which insert_ff_o5_passes makes,
+            // simply takes the LUT, and the ground driver with it (is_pip_unavail).
+            auto ref_pass_here = [&](const CellInfo *ff, int lut_bel) {
+                if (ff == nullptr || (lut_bel == BEL_6LUT ? lut6 : lut5) != nullptr)
+                    return false;
+                auto a = ff->attrs.find(ctx->id("X_LUT_PASS_BEL"));
+                if (a == ff->attrs.end())
+                    return false;
+                BelId want = ctx->getBelByNameStr(a->second.as_string());
+                if (want == BelId() || ff->bel == BelId())
+                    return false;
+                Loc lw = ctx->getBelLocation(want), lf = ctx->getBelLocation(ff->bel);
+                return lw.x == lf.x && lw.y == lf.y && (lw.z >> 4) == i && (lw.z & 0xF) == lut_bel;
+            };
+            if (ff2_indirect) {
+                if (x_net == nullptr)
+                    x_net = ff2->ff.d;
+                else if (x_net != ff2->ff.d && !ref_pass_here(lts.cells[i << 4 | BEL_FF2], BEL_5LUT)) {
+                    if (!o5_pass_available(ff2->ff.d)) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "X pin: 5FF fed from fabric vs other use", false);
                     }
+                    o5_pass_taken = true;
+                    if (o5_pass_record)
+                        o5_pass_wanted.push_back(lts.cells[i << 4 | BEL_FF2]);
+                }
+            }
+            if (ff1_indirect) {
+                if (x_net == nullptr || x_net == ff1->ff.d) {
+                    x_net = ff1->ff.d;
+                    ff1_uses_x = true;
+                } else if (!route_through_available && !ref_pass_here(lts.cells[i << 4 | BEL_FF], BEL_6LUT) &&
+                           !ref_pass_here(lts.cells[i << 4 | BEL_FF], BEL_5LUT)) {
+                    // the 6LUT as the buffer when the 5LUT is in use and the 6LUT idle (O6 -> xFFMUX): a LUT1 beside
+                    // the 5LUT, the pair on at most five inputs, A6 high -- as Vivado routes through the 6LUT then
+                    auto o6_pass_available = [&](const NetInfo *d) {
+                        if (!ff_o5_pass || lut6 != nullptr || lut5 == nullptr || o5_pass_taken)
+                            return false;
+                        if (lut5->lut.is_memory || lut5->lut.is_srl || lut5->lut.output_count > 1)
+                            return false;
+                        bool reads_d = false;
+                        for (int k = 0; k < lut5->lut.input_count; k++)
+                            reads_d |= lut5->lut.input_sigs[k] == d;
+                        return lut5->lut.input_count + (reads_d ? 0 : 1) <= 5;
+                    };
+                    if (!o5_pass_available(ff1->ff.d) && !o6_pass_available(ff1->ff.d)) {
+                        DBG();
+                        static std::string why;
+                        auto nm = [&](const CellInfo *c) { return c ? c->name.str(ctx) : std::string("-"); };
+                        auto nn = [&](const NetInfo *n) { return n ? n->name.str(ctx) : std::string("-"); };
+                        why = stringf("main FF fed from fabric, X pin taken, no LUT route-through/5LUT pass (position %d: "
+                                      "X=%s FF D=%s FF=%s 6LUT=%s 5LUT=%s)", i, nn(x_net).c_str(), nn(ff1->ff.d).c_str(),
+                                      nm(lts.cells[i << 4 | BEL_FF]).c_str(), nm(lut6 ? lts.cells[i << 4 | BEL_6LUT] : nullptr).c_str(),
+                                      nm(lut5 ? lts.cells[i << 4 | BEL_5LUT] : nullptr).c_str());
+                        return (last_invalid_line = __LINE__, last_invalid_reason = why.c_str(), false);
+                    }
+                    o5_pass_taken = true;
+                    if (o5_pass_record)
+                        o5_pass_wanted.push_back(lts.cells[i << 4 | BEL_FF]);
                 }
             }
 
@@ -404,23 +520,27 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // floating (observed via physical sim: the bypass-fed AFF's D = X,
             // corrupting an LFSR).  Forbid that co-pack so the placer
             // separates the two FFs.  (Port of nextpnr-xilinx.)
-            bool bypass_fed_ff_shares_with_5ff = ff1_uses_x && ff2 != nullptr;
+            // -o ff-x-share-5ff=on drops the rule (Vivado packs exactly this: AFF from AX beside A5FF from O5), to find
+            // whether the router and the FASM writer now get it right (judged by Vivado's route status of the result).
+            bool bypass_fed_ff_shares_with_5ff = ff1_uses_x && ff2 != nullptr && !ff_x_share_5ff;
             if (bypass_fed_ff_shares_with_5ff) {
                 DBG();
-                return false;
+                return (last_invalid_line = __LINE__, last_invalid_reason = "main FF on X with 5FF in same position", false);
             }
 
             // collision with top address bits
             if (tile_is_memory && !small_memory) {
                 auto top_lut = get_tags(lts.cells[(3 << 4) | BEL_6LUT]);
+                // a write-address bit the top LUTRAM does not have (a 32-deep RAM has neither WA6 nor WA7)
+                // leaves its X pin to other uses
                 if (top_lut) {
-                    if ((i == 2) && x_net != top_lut->lut.address_msb[0]) {
+                    if ((i == 2) && top_lut->lut.address_msb[0] != nullptr && x_net != top_lut->lut.address_msb[0]) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM address MSB vs X use (C)", false);
                     }
-                    if ((i == 1) && x_net != top_lut->lut.address_msb[1]) {
+                    if ((i == 1) && top_lut->lut.address_msb[1] != nullptr && x_net != top_lut->lut.address_msb[1]) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM address MSB vs X use (B)", false);
                     }
                 }
             }
@@ -431,17 +551,17 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 out5 = lut6->lut.output_sigs[1];
             else if (lut5 != nullptr && !lut5->lut.only_drives_carry)
                 out5 = lut5->lut.output_sigs[0];
-            if (out5 != nullptr && (out5->users.entries() > 1 ||
+            if (out5 != nullptr && !out5->users.empty() && (out5->users.entries() > 1 ||
                                     ((ff1 == nullptr || out5 != ff1->ff.d) && (ff2 == nullptr || out5 != ff2->ff.d)))) {
                 mux_output_used = true;
             }
 
             if (carry4 != nullptr && carry4->carry.out_sigs[i % 4] != nullptr) {
                 NetInfo *o = carry4->carry.out_sigs[i % 4];
-                if (o->users.entries() > 1 || (ff1 == nullptr || o != ff1->ff.d)) {
+                if (!o->users.empty() && (o->users.entries() > 1 || (ff1 == nullptr || o != ff1->ff.d))) { // an unused sum claims nothing
                     if (mux_output_used) {
                         DBG();
-                        return false; // Memory and SRLs only valid in SLICEMs
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "OUTMUX: carry O plus other user", false); // Memory and SRLs only valid in SLICEMs
                     }
                     mux_output_used = true;
                 }
@@ -457,17 +577,24 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                 NetInfo *co = carry4->carry.cout_sigs[i % 4];
                 bool co_uses_mux = false;
                 bool co_is_chain_output = (i % 4) == 3;
+                // the position's main FF takes CO through its own D mux (the CY input), no output mux needed
+                CellInfo *ff_here = lts.cells[i << 4 | BEL_FF];
+                auto is_own_ff = [&](const PortRef &usr) {
+                    return ff_here != nullptr && usr.cell == ff_here && ff1 != nullptr && ff1->ff.d == co;
+                };
                 if (co_is_chain_output) {
                     for (auto &usr : co->users)
-                        if (usr.port != id_CIN)
+                        if (usr.port != id_CIN && !is_own_ff(usr))
                             co_uses_mux = true;
                 } else {
-                    co_uses_mux = !co->users.empty();
+                    for (auto &usr : co->users)
+                        if (!is_own_ff(usr))
+                            co_uses_mux = true;
                 }
                 if (co_uses_mux) {
                     if (mux_output_used) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "OUTMUX: carry CO plus other user", false);
                     }
                     mux_output_used = true;
                 }
@@ -475,10 +602,20 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (out_fmux_cell != nullptr) {
                 auto out_fmux = get_tags(out_fmux_cell);
                 NetInfo *f7f8 = out_fmux->mux.out;
-                if (f7f8 != nullptr && (f7f8->users.entries() > 1 || ((ff1 == nullptr || f7f8 != ff1->ff.d)))) {
+                // the loads that leave the position: not its own FF, and not the F8 an F7 feeds in this slice
+                int f7f8_outside = 0;
+                if (f7f8 != nullptr)
+                    for (auto &usr : f7f8->users) {
+                        const bool own_ff = ff1 != nullptr && usr.cell == lts.cells[i << 4 | BEL_FF] && f7f8 == ff1->ff.d;
+                        const bool f8_in_slice = usr.cell->type == out_fmux_cell->type && usr.port != id_S &&
+                                                 usr.cell->bel != BelId() && usr.cell->bel.tile == out_fmux_cell->bel.tile;
+                        if (!own_ff && !f8_in_slice)
+                            ++f7f8_outside;
+                    }
+                if (f7f8_outside > 0) {
                     if (mux_output_used) {
                         DBG();
-                        return false; // Memory and SRLs only valid in SLICEMs
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "OUTMUX: F7/F8 out plus other user", false); // Memory and SRLs only valid in SLICEMs
                     }
                     mux_output_used = true;
                 }
@@ -486,7 +623,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (ff2 != nullptr) {
                 if (mux_output_used) {
                     DBG();
-                    return false; // Memory and SRLs only valid in SLICEMs
+                    return (last_invalid_line = __LINE__, last_invalid_reason = "OUTMUX: 5FF Q plus other user", false); // Memory and SRLs only valid in SLICEMs
                 }
                 mux_output_used = true;
             }
@@ -494,7 +631,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             lts.eights[i].valid = true;
         } else if (!lts.eights[i].valid) {
             DBG();
-            return false;
+            return (last_invalid_line = __LINE__, last_invalid_reason = "cached invalid (eighth)", false);
         }
     }
     // Check half-tiles
@@ -546,7 +683,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                             we = lut->lut.we;
                         } else if (we_disagrees_with_recorded) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "LUTRAM WE differs within slice", false);
                         }
                     }
                 }
@@ -560,36 +697,36 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         continue;
                     if (ff->ff.is_latch && k == 1) {
                         DBG();
-                        return false;
+                        return (last_invalid_line = __LINE__, last_invalid_reason = "latch in 5FF", false);
                     }
                     if (found_ff[0] || found_ff[1]) {
                         if (ff->ff.clk != clk) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF control set: CLK differs in slice half", false);
                         }
                         if (ff->ff.sr != sr) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF control set: SR differs in slice half", false);
                         }
                         if (ff->ff.ce != ce) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF control set: CE differs in slice half", false);
                         }
                         if (ff->ff.is_clkinv != clkinv) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF clock inversion differs", false);
                         }
                         if (ff->ff.is_srinv != srinv) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF SR inversion differs", false);
                         }
                         if (ff->ff.is_latch != islatch) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF latch/flop mix in half", false);
                         }
                         if (ff->ff.ffsync != ffsync) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF sync/async mix in half", false);
                         }
                     } else {
                         clk = ff->ff.clk;
@@ -598,7 +735,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         const bool ff_polarity_is_not_wclk = ff->ff.is_clkinv != wclk_inv;
                         if (ff_in_the_memory_half && (ff_clock_is_not_wclk || ff_polarity_is_not_wclk)) {
                             DBG();
-                            return false;
+                            return (last_invalid_line = __LINE__, last_invalid_reason = "FF clock vs LUTRAM write clock", false);
                         }
                         sr = ff->ff.sr;
                         ce = ff->ff.ce;
@@ -613,7 +750,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             lts.halfs[i].valid = true;
         } else if (!lts.halfs[i].valid) {
             DBG();
-            return false;
+            return (last_invalid_line = __LINE__, last_invalid_reason = "cached invalid (half)", false);
         }
     }
     return true;
@@ -651,6 +788,18 @@ void XilinxImpl::explain_invalid_logic_tile(BelId bel) const
         if (tile_is_legal_without_it)
             culprits.push_back(ci);
     }
+    {
+        LogicTileStatus again = lts;
+        for (auto &eight : again.eights)
+            eight.dirty = true;
+        for (auto &half : again.halfs)
+            half.dirty = true;
+        last_invalid_line = 0;
+        last_invalid_reason = "?";
+        xc7_logic_tile_valid(bel_tile_type(bel), again);
+    }
+    const int rule_line = last_invalid_line;
+    const char *rule_reason = last_invalid_reason;
     const bool no_single_cell_is_to_blame = culprits.empty();
     if (no_single_cell_is_to_blame)
         culprits = cells;
@@ -660,7 +809,15 @@ void XilinxImpl::explain_invalid_logic_tile(BelId bel) const
     // Under --force the placer goes on after a failed check and only warns; a
     // nonfatal error here would still make the run exit with 1.
     const bool the_run_goes_on = ctx->force;
-    if (the_run_goes_on)
+    if (getenv("NPNR_EXPLAIN_DROPS")) {
+        // diagnostics of an imported placement: the rule (xilinx_place.cc line) and the cells to blame
+        std::string detail;
+        for (CellInfo *ci : culprits)
+            detail += stringf("\t%s\t%s\t%s\t%s", ctx->nameOf(ci), ctx->nameOfBel(ci->bel), ci->type.c_str(ctx),
+                              ci->cluster != ClusterId() ? ci->cluster.c_str(ctx) : "-");
+        log_info("invalid-tile\t%s\t%s (line %d)\t%s%s\n", ctx->getBelName(bel)[0].c_str(ctx), rule_reason, rule_line,
+                 no_single_cell_is_to_blame ? "no-single-culprit" : "culprits", detail.c_str());
+    } else if (the_run_goes_on)
         log_warning("illegal placement in logic tile %s: %s\n", ctx->getBelName(bel)[0].c_str(ctx), names.c_str());
     else
         log_nonfatal_error("illegal placement in logic tile %s: %s\n", ctx->getBelName(bel)[0].c_str(ctx),
@@ -706,6 +863,17 @@ bool XilinxImpl::isBelLocationValid(BelId bel, bool explain_invalid) const
         if (!tile_status.at(bel.tile).lts)
             return true;
         const bool tile_is_valid = xc7_logic_tile_valid(bel_tile_type(bel), *tile_status.at(bel.tile).lts);
+        if (!tile_is_valid && preplaced_why) {
+            // the cached verdicts carry no reason: ask again from scratch
+            LogicTileStatus again = *tile_status.at(bel.tile).lts;
+            for (auto &eight : again.eights)
+                eight.dirty = true;
+            for (auto &half : again.halfs)
+                half.dirty = true;
+            last_invalid_reason = "?";
+            xc7_logic_tile_valid(bel_tile_type(bel), again);
+            placer_invalid_reason = last_invalid_reason;
+        }
         const bool explain_the_illegal_tile = !tile_is_valid && explain_invalid;
         if (explain_the_illegal_tile)
             explain_invalid_logic_tile(bel);
@@ -948,9 +1116,228 @@ Loc XilinxImpl::getClusterOffset(const CellInfo *cell) const
     return HimbaechelAPI::getClusterOffset(cell);
 }
 
+// The flip-flops whose tile is legal only with a buffer in the position's 5LUT (see o5_pass_available in
+// xc7_logic_tile_valid): each gets a LUT1 there, between its D net and its D pin.
+// -o lut-routethru-ref=<file>: "<cell>\t<port>\t<site>/<bel>\t<pin>", the LUT route-throughs of the reference.
+// A flip-flop's (port D): X_LUT_PASS_BEL and X_LUT_PIN_REF on the flip-flop, for insert_ff_o5_passes. A carry
+// input's (S[k], DI[k]): X_LUT_PIN_REF on the feed-through LUT the packer made for it ("<net>$LUT$<carry>$<port>"),
+// for fit_packer_lut_pins.
+void XilinxImpl::read_lut_routethru_ref()
+{
+    if (lut_routethru_ref_read || !ctx->args.options.count("lut-routethru-ref"))
+        return;
+    lut_routethru_ref_read = true;
+    std::string path = ctx->args.options.at("lut-routethru-ref").as<std::string>();
+    std::ifstream in(path);
+    if (!in)
+        log_error("cannot read lut-routethru-ref file '%s'\n", path.c_str());
+    // the feed-through LUTs by "<carry>$<port>"
+    dict<std::string, CellInfo *> feed_through;
+    for (auto &cell : ctx->cells) {
+        const std::string n = cell.first.str(ctx);
+        auto k = n.find("$LUT$");
+        if (k != std::string::npos && cell.second->type == id_SLICE_LUTX)
+            feed_through[n.substr(k + 5)] = cell.second.get();
+    }
+    int ffs = 0, carries = 0, missing = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        boost::split(f, line, boost::is_any_of("\t"));
+        if (f.size() < 4 || f[3].size() != 2 || f[3][0] != 'A')
+            continue;
+        if (f[1] == "D") {
+            auto it = ctx->cells.find(ctx->id(f[0]));
+            if (it == ctx->cells.end() || it->second->type != id_SLICE_FFX) {
+                missing++;
+                continue;
+            }
+            std::string bel = bel_name_from_site_form(it->second.get(), f[2], false);
+            if (bel.empty() || ctx->getBelByNameStr(bel) == BelId()) {
+                missing++;
+                continue;
+            }
+            it->second->attrs[ctx->id("X_LUT_PASS_BEL")] = bel;
+            it->second->attrs[ctx->id("X_LUT_PIN_REF")] = f[3];
+            ffs++;
+        } else {
+            auto it = feed_through.find(f[0] + "$" + f[1]);
+            if (it == feed_through.end()) {
+                missing++; // the packer kept a LUT of the netlist there, or fed the input otherwise
+                continue;
+            }
+            it->second->attrs[ctx->id("X_LUT_PIN_REF")] = f[3];
+            carries++;
+        }
+    }
+    if (ffs + carries == 0 && missing > 0) {
+        // read before packing (the first apply_preplaced): nothing is a slice cell yet, so read it again later
+        lut_routethru_ref_read = false;
+        return;
+    }
+    log_info("lut-routethru-ref: %d flip-flop passes and %d carry or MUXF7 feed-throughs as the reference has them, %d not "
+             "in this design\n",
+             ffs, carries, missing);
+}
+
+void XilinxImpl::insert_ff_o5_passes()
+{
+    read_lut_routethru_ref();
+    struct Pass
+    {
+        CellInfo *ff;
+        BelId bel;
+        IdString pin;
+    };
+    std::vector<Pass> passes;
+    pool<IdString> passed;
+    const IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+    // A pass the reference has: the flip-flop's D through the LUT bel and pin Vivado used, when that bel is free and in
+    // the flip-flop's position, and the pair still fits (five pins between a 5LUT and a 6LUT, A6 high)
+    int ref_made = 0, ref_skipped = 0;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ff = cell.second.get();
+        if (ff->type != id_SLICE_FFX || ff->bel == BelId())
+            continue;
+        auto fb = ff->attrs.find(ctx->id("X_LUT_PASS_BEL"));
+        if (fb == ff->attrs.end())
+            continue;
+        NetInfo *d = ff->getPort(id_D);
+        BelId lb = ctx->getBelByNameStr(fb->second.as_string());
+        IdString pin = ctx->id(ff->attrs.at(ctx->id("X_LUT_PIN_REF")).as_string());
+        if (d == nullptr || lb == BelId() || ctx->getBoundBelCell(lb) != nullptr) {
+            ref_skipped++;
+            continue;
+        }
+        Loc lf = ctx->getBelLocation(ff->bel), ll = ctx->getBelLocation(lb);
+        const bool same_position = lf.x == ll.x && lf.y == ll.y && (lf.z >> 4) == (ll.z >> 4);
+        const bool on_5lut = (ll.z & 0xF) == BEL_5LUT;
+        const bool main_ff = (lf.z & 0xF) == BEL_FF;
+        // the driver already in the position (the LUT pair, the carry, an F7/F8) feeds it directly; a flip-flop there
+        // (the 5FF beside the main FF) does not: its Q reaches the FF mux only through the fabric or a LUT
+        // A carry's output is its stage's (O<k>, CO<k>): only stage k feeds position k directly; another stage's comes
+        // out on its own position's xMUX and back through the fabric, as Vivado routes it.
+        auto driver_position = [&]() {
+            int pos = ctx->getBelLocation(d->driver.cell->bel).z >> 4;
+            if (d->driver.cell->type == id_CARRY4) {
+                const std::string port = d->driver.port.str(ctx);
+                // O0..O3 / CO0..CO3, or O[k] / CO[k]
+                for (auto it = port.rbegin(); it != port.rend(); ++it)
+                    if (std::isdigit((unsigned char)*it)) {
+                        pos += *it - '0';
+                        break;
+                    }
+            }
+            return pos;
+        };
+        const bool driven_here = d->driver.cell != nullptr && d->driver.cell->bel != BelId() &&
+                                 d->driver.cell->type != id_SLICE_FFX &&
+                                 d->driver.cell->bel.tile == ff->bel.tile && driver_position() == (lf.z >> 4);
+        CellInfo *other = ctx->getBoundBelCell(
+                ctx->getBelByLocation(Loc(ll.x, ll.y, (ll.z & ~0xF) | (on_5lut ? BEL_6LUT : BEL_5LUT))));
+        bool fits = same_position && !driven_here && (on_5lut || main_ff) && !(on_5lut && pin == id_A6);
+        if (fits && other != nullptr) {
+            auto ot = get_tags(other);
+            std::set<NetInfo *> nets;
+            for (int k = 0; k < ot->lut.input_count; k++)
+                if (ot->lut.input_sigs[k] != nullptr &&
+                    ot->lut.input_sigs[k]->name != ctx->id("$PACKER_VCC_NET"))
+                    nets.insert(ot->lut.input_sigs[k]);
+            nets.insert(d);
+            fits = !ot->lut.is_memory && !ot->lut.is_srl && ot->lut.output_count <= 1 && int(nets.size()) <= 5 &&
+                   pin != id_A6;
+        }
+        if (!fits) {
+            ref_skipped++;
+            continue;
+        }
+        passes.push_back({ff, lb, pin});
+        passed.insert(ff->name);
+        ref_made++;
+    }
+    if (ff_o5_pass) {
+        o5_pass_wanted.clear();
+        o5_pass_record = true;
+        for (int t = 0; t < int(tile_status.size()); t++) {
+            auto &ts = tile_status.at(t);
+            if (!ts.lts)
+                continue;
+            for (auto &e : ts.lts->eights)
+                e.dirty = true;
+            BelId probe;
+            probe.tile = t;
+            probe.index = 0;
+            xc7_logic_tile_valid(bel_tile_type(probe), *ts.lts);
+        }
+        o5_pass_record = false;
+        for (CellInfo *ff : o5_pass_wanted) {
+            if (passed.count(ff->name))
+                continue;
+            Loc l = ctx->getBelLocation(ff->bel);
+            BelId l5bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_5LUT));
+            BelId l6bel = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_6LUT));
+            const bool main_ff = (l.z & 0xF) == BEL_FF;
+            const bool l5_free = l5bel != BelId() && ctx->getBoundBelCell(l5bel) == nullptr;
+            const bool l6_free = main_ff && l6bel != BelId() && ctx->getBoundBelCell(l6bel) == nullptr;
+            bool claimed5 = false, claimed6 = false;
+            for (auto &p : passes) {
+                claimed5 |= p.bel == l5bel;
+                claimed6 |= p.bel == l6bel;
+            }
+            // the 5LUT, or with it in use the main FF's 6LUT (O6 -> xFFMUX)
+            BelId b = (l5_free && !claimed5) ? l5bel : (l6_free && !claimed6) ? l6bel : BelId();
+            if (b == BelId())
+                continue;
+            passes.push_back({ff, b, id_A1});
+            passed.insert(ff->name);
+        }
+    }
+    int made = 0;
+    std::vector<std::pair<IdString, BelId>> to_bind;
+    for (auto &p : passes) {
+        CellInfo *ff = p.ff;
+        NetInfo *d = ff->getPort(id_D);
+        IdString nn = ctx->idf("%s$o5pass", ff->name.c_str(ctx));
+        NetInfo *out = ctx->createNet(nn);
+        CellInfo *buf = ctx->createCell(nn, id_SLICE_LUTX);
+        const bool d_is_constant =
+                d != nullptr && (d->name == ctx->id("$PACKER_GND_NET") || d->name == ctx->id("$PACKER_VCC_NET"));
+        buf->addOutput(id_O6);
+        buf->attrs[id_X_ORIG_TYPE] = std::string("LUT1");
+        buf->attrs[ctx->id("X_ORIG_PORT_O6")] = std::string("O");
+        ff->disconnectPort(id_D);
+        if (d_is_constant) {
+            // no pin: the LUT's every bit the constant
+            buf->params[id_INIT] = Property(d->name == ctx->id("$PACKER_VCC_NET") ? 3 : 0, 2);
+        } else {
+            buf->addInput(p.pin);
+            buf->params[id_INIT] = Property(2, 2);
+            buf->attrs[ctx->idf("X_ORIG_PORT_%s", p.pin.c_str(ctx))] = std::string("I0");
+            buf->connectPort(p.pin, d);
+            if (ff->attrs.count(ctx->id("X_LUT_PIN_REF")))
+                buf->attrs[ctx->id("X_LUT_PIN_REF")] = p.pin.str(ctx);
+        }
+        buf->connectPort(id_O6, out);
+        ff->connectPort(id_D, out);
+        to_bind.emplace_back(nn, p.bel);
+        ++made;
+    }
+    (void)ports;
+    if (made) {
+        ctx->assignArchInfo(); // the new cells' flat indices, which their tags are found by
+        assign_cell_tags();
+        for (auto &tb : to_bind)
+            ctx->bindBel(tb.second, ctx->cells.at(tb.first).get(), STRENGTH_LOCKED);
+    }
+    log_info("ff-o5-pass: %d flip-flops fed through their position's 5LUT or 6LUT (%d as the reference has them, %d "
+             "of its passes not taken)\n",
+             made, ref_made, ref_skipped);
+}
+
 void XilinxImpl::fixup_placement()
 {
     log_info("Running post-placement legalisation...\n");
+    insert_ff_o5_passes();
     for (auto &ts : tile_status) {
         if (!ts.lts)
             continue;
@@ -977,7 +1364,14 @@ void XilinxImpl::fixup_placement()
                     if (!lut6->ports.count(id_A6)) {
                         lut6->addInput(id_A6);
                     }
-                    lut6->connectPort(id_A6, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                    // A6 high for the fractured LUT; a 6LUT SRL16 has it so already
+                    NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+                    NetInfo *a6 = lut6->getPort(id_A6);
+                    if (a6 != nullptr && a6 != vcc)
+                        log_error("LUT '%s' in the 6LUT beside the LUT-RAM/SRL '%s' uses A6, which must be high\n",
+                                  ctx->nameOf(lut6), ctx->nameOf(lut5));
+                    if (a6 == nullptr)
+                        lut6->connectPort(id_A6, vcc);
                 }
                 continue;
             }
@@ -986,6 +1380,13 @@ void XilinxImpl::fixup_placement()
                 uniqueInputs.insert(i5.first);
             for (auto i6 : lut6Inputs)
                 uniqueInputs.insert(i6.first);
+            if (uniqueInputs.size() > 5) {
+                std::string l;
+                for (auto i : uniqueInputs)
+                    l += " " + i.str(ctx);
+                log_warning("fixup: %s (5LUT) and %s (6LUT) need %d pins:%s\n", ctx->nameOf(lut5),
+                            lut6 ? ctx->nameOf(lut6) : "-", int(uniqueInputs.size()), l.c_str());
+            }
             // Disconnect LUT inputs, and re-connect them to not overlap
             IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
             for (auto p : ports) {
@@ -1117,12 +1518,14 @@ void XilinxImpl::fixup_routing()
                     continue;
                 new_connections[ports[(pip >> 4) & 0xF]].push_back(ports[pip & 0xF]);
             }
-            dict<IdString, NetInfo *> orig_nets;
+            dict<IdString, NetInfo *> orig_nets, orig_nets_l6, orig_nets_l5;
             dict<IdString, std::string> orig_ports_l6, orig_ports_l5;
             for (int i = 0; i < 6; i++) {
                 NetInfo *l6net = lut6 ? lut6->getPort(ports[i]) : nullptr;
                 NetInfo *l5net = lut5 ? lut5->getPort(ports[i]) : nullptr;
                 orig_nets[ports[i]] = (l6net ? l6net : l5net);
+                orig_nets_l6[ports[i]] = l6net;
+                orig_nets_l5[ports[i]] = l5net;
                 if (lut6)
                     orig_ports_l6[ports[i]] =
                             str_or_default(lut6->attrs, ctx->idf("X_ORIG_PORT_%s", ports[i].c_str(ctx)));
@@ -1152,34 +1555,40 @@ void XilinxImpl::fixup_routing()
                 auto p = ports[i];
                 if (!new_connections.count(p) || new_connections.at(p).empty())
                     continue;
-                if (lut6) {
+                // only on a LUT that read the pin: the pair shares its physical pins, but a pin its partner alone
+                // reads is no input of this LUT (a false timing arc, a loop through a constant feed-through)
+                if (lut6 && orig_nets_l6[new_connections.at(p).front()] != nullptr) {
                     if (!lut6->ports.count(p)) {
                         lut6->addInput(p);
                     }
                     lut6->connectPort(p, orig_nets[new_connections.at(p).front()]);
                     lut6->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))] = std::string("");
                     auto &orig_attr = lut6->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))].str;
-                    bool first = true;
+                    // the logical inputs of every pin permuted onto this one; a pin this LUT does not read (its
+                    // partner's) has none, and must not leave an empty name in the list
                     for (auto &nc : new_connections.at(p)) {
-                        const std::string separator = first ? "" : " ";
-                        orig_attr += separator + orig_ports_l6[nc];
-                        first = false;
+                        const std::string &name = orig_ports_l6[nc];
+                        if (name.empty())
+                            continue;
+                        orig_attr += (orig_attr.empty() ? "" : " ") + name;
                     }
                     if (orig_attr.empty())
                         lut6->attrs.erase(ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx)));
                 }
-                if (lut5) {
+                if (lut5 && orig_nets_l5[new_connections.at(p).front()] != nullptr) {
                     if (!lut5->ports.count(p)) {
                         lut5->addInput(p);
                     }
                     lut5->connectPort(p, orig_nets[new_connections.at(p).front()]);
                     lut5->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))] = std::string("");
                     auto &orig_attr = lut5->attrs[ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx))].str;
-                    bool first = true;
+                    // the logical inputs of every pin permuted onto this one; a pin this LUT does not read (its
+                    // partner's) has none, and must not leave an empty name in the list
                     for (auto &nc : new_connections.at(p)) {
-                        const std::string separator = first ? "" : " ";
-                        orig_attr += separator + orig_ports_l5[nc];
-                        first = false;
+                        const std::string &name = orig_ports_l5[nc];
+                        if (name.empty())
+                            continue;
+                        orig_attr += (orig_attr.empty() ? "" : " ") + name;
                     }
                     if (orig_attr.empty())
                         lut5->attrs.erase(ctx->idf("X_ORIG_PORT_%s", p.c_str(ctx)));

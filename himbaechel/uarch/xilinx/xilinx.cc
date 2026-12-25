@@ -87,11 +87,39 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("replicate", po::value<std::string>(),
                            "on: after placing, split a flip-flop whose sinks the placement spread apart, a copy per "
                            "group of sinks, where that saves enough wire (replicate.cc; off by default)");
+    specific.add_options()("carry-di-share", po::value<std::string>(),
+                           "1: a carry DI net already on a pin of the S LUT passes through the 5LUT, leaving the bypass "
+                           "pin to the flip-flop (on with preplaced-share)");
+    specific.add_options()("carry-di-bypass", po::value<std::string>(),
+                           "off: buffer every carry DI input through the 5LUT instead of using the bypass pin");
+    specific.add_options()("ff-routethru", po::value<std::string>(),
+                           "off: never feed a main flip-flop through an idle LUT beside a bypass-fed 5FF");
+    specific.add_options()("ff-o5-pass", po::value<std::string>(),
+                           "1: a fabric-fed flip-flop whose X pin is taken may take its D through the position's idle 5LUT "
+                           "(on with preplaced-share)");
+    specific.add_options()("preplaced-why", po::value<std::string>(),
+                           "with preplaced=: write every refused or unplaced reference cell and the reason to this file");
+    specific.add_options()("carry-co-out", po::value<std::string>(),
+                           "1: a carry net with fabric loads leaves through the CARRY4 CO pin instead of a feed-out stage "
+                           "(on with preplaced-share)");
+    specific.add_options()("carry-di-ref", po::value<std::string>(),
+                           "with preplaced=: each carry stage's DI source in the reference, \"<carry4>\\t<stage>\\t<X|O5>\" "
+                           "per line (vivado_import/match.py's .carrydi): X the bypass pin, O5 the 5LUT");
+    specific.add_options()("carry-cyinit-const", po::value<std::string>(),
+                           "1: a constant carry-in is PRECYINIT's 0/1, leaving AX free (on with preplaced-share)");
+    specific.add_options()("carry-s-keep", po::value<std::string>(),
+                           "1: a LUT (also a LUT6) driving carry S keeps its position, the DI taking the bypass pin "
+                           "(on with preplaced-share)");
     specific.add_options()("preplaced", po::value<std::string>(),
                            "before placing, pin the cells named in this file to the bels they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
     specific.add_options()("carry-both-slices", po::value<std::string>(),
                            "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
+    specific.add_options()("ff-routethru-ref", po::value<std::string>(),
+                           "with preplaced=: the main flip-flops the reference uses as route-throughs (vivado_import/"
+                           "ffroutethru.py), \"<site>/<bel>\\t<O5|XOR>\" per line: each gets a transparent latch there");
+    specific.add_options()("preplaced-share", po::value<std::string>(),
+                           "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -111,6 +139,21 @@ po::options_description XilinxImpl::getUArchOptions()
                            "before routing, give the nets named in this file the routes they had in a reference "
                            "build (scripts/routing_dump.py from that build's --write JSON), locked; the router "
                            "then routes only what is new -- a frozen routing, for adding to a routed design");
+    specific.add_options()("vivado-routes", po::value<std::string>(),
+                           "before routing, bind a Vivado route of this placement (vivroutes2nx.py from dcp2routes): "
+                           "nets are found by what the route connects, each sink is joined to it inside its site, "
+                           "and the router routes what is left");
+    specific.add_options()("vivado-routes-strength", po::value<std::string>(),
+                           "with -o vivado-routes: strong (default; the router may rip them up) or locked");
+    specific.add_options()("vivado-routes-why", po::value<std::string>(),
+                           "with -o vivado-routes: write each Vivado route no net was found for, with what was seen");
+    specific.add_options()("lut-routethru-ref", po::value<std::string>(),
+                           "with preplaced=: the LUT route-throughs of the reference (match.py's .routethru, "
+                           "\"<cell>\\t<D|S[k]|DI[k]>\\t<site>/<bel>\\t<pin>\"): a flip-flop's 5LUT/6LUT pass and a "
+                           "carry input's feed-through LUT on Vivado's bel and pin");
+    specific.add_options()("lut-pins", po::value<std::string>(),
+                           "with -o vivado-routes: each LUT's inputs on the physical pins Vivado gave them (match.py's "
+                           ".lutpins), so its routes can be followed into A6");
     specific.add_options()("holdbufs", po::value<std::string>(),
                            "before placing, re-create the reference build's hold-fix feedthrough buffers listed in "
                            "this file (scripts/routing_dump.py), so -o preplaced / -o prerouted replay them too");
@@ -143,6 +186,9 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("sparse-refine", po::value<std::string>(),
                            "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
                            "that shortens their nets most (off by default)");
+    specific.add_options()("ff-x-share-5ff", po::value<std::string>(),
+                           "on: a main flip-flop fed through the bypass pin may share its position with a 5FF (as Vivado "
+                           "packs it); off by default (an old router fault left such a D unconnected)");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
@@ -270,6 +316,7 @@ void XilinxImpl::init(Context *ctx)
     HimbaechelAPI::init(ctx);
     for (int i = 0; i < 6; i++)
         x_orig_port_ids[i] = ctx->id(stringf("X_ORIG_PORT_A%d", i + 1));
+    id_x_ff_routethru = ctx->id("X_FF_ROUTETHRU");
 
     // Resolve the repeated-name bel types once (the placer looks buckets up per
     // cell); everything else buckets as its own type.
@@ -288,6 +335,31 @@ void XilinxImpl::init(Context *ctx)
     }
     init_part_resources();
     init_pr_window();
+    init_ff_routethru_pips();
+    // -o ff-routethru=off: never feed a main flip-flop through an idle LUT
+    // (the route-through pips stay in the graph for fabric buffering)
+    if (ctx->args.options.count("ff-routethru") && ctx->args.options.at("ff-routethru").as<std::string>() == "off")
+        ff_routethru_pips = false;
+    {
+        auto opt = [&](const char *n) {
+            return ctx->args.options.count(n) && ctx->args.options.at(n).as<std::string>() != "0" &&
+                   ctx->args.options.at(n).as<std::string>() != "off";
+        };
+        ff_o5_pass = opt("ff-o5-pass") || (opt("preplaced-share") && !ctx->args.options.count("ff-o5-pass"));
+        ff_x_share_5ff = opt("ff-x-share-5ff");
+    }
+}
+
+void XilinxImpl::init_ff_routethru_pips()
+{
+    // the chipdb has the flip-flop route-through pips (a LUT's O5/O6 to its position's flip-flop mux) or not
+    for (const auto &tt : ctx->chip_info->tile_types)
+        for (int p = 0; p < tt.pips.ssize() && !ff_routethru_pips; p++) {
+            const auto &pd = tt.pips[p];
+            const auto &xd = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pd.extra_data.get());
+            if (pd.flags == PIP_LUT_ROUTETHRU && (xd.pip_config & 1))
+                ff_routethru_pips = true;
+        }
 }
 
 IdString XilinxImpl::getBelBucketForCellType(IdString cell_type) const
@@ -568,6 +640,9 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     // The pseudo-pip table is the exception: those pips carry hand-written fasm
     // in fasm.cc and are emittable despite having no database entry, so the
     // router must still be allowed to use them.
+    // the router leaves these to an imported route, which binds them directly (vivado_routes.cc)
+    if (pip_type == PIP_TILE_ROUTING && (uint32_t(extra_data.pip_config) & PIP_CFG_IMPORT_ONLY))
+        return true;
     bool routing_pip_without_bits =
             pip_type == PIP_TILE_ROUTING && (uint32_t(extra_data.pip_config) & PIP_CFG_NO_BITS);
     if (routing_pip_without_bits) {
@@ -611,10 +686,12 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
                 return true; // Ground driver only available if lowest 5LUT and 6LUT not used
         }
     } else if (pip_type == PIP_CONST_DRIVER) {
-        WireId dst = ctx->getPipDstWire(pip);
-        const auto &lts = tile_status[dst.tile].lts;
-        if (lts && (lts->cells[BEL_5LUT] != nullptr || lts->cells[BEL_6LUT] != nullptr))
-            return true; // Ground driver only available if lowest 5LUT and 6LUT not used
+        // a LUT tie-off (gen: CLB_LUT_GND/VCC into a position's O6 wire, INIT all 0 or all 1): only from a position
+        // whose 6LUT and 5LUT are both free.  A route-through ends on the same O6 wire, so the two exclude each other.
+        const int eight = (extra_data.pip_config >> 8) & 0xF;
+        const auto &lts = tile_status[pip.tile].lts;
+        if (lts && (lts->cells[(eight << 4) | BEL_5LUT] != nullptr || lts->cells[(eight << 4) | BEL_6LUT] != nullptr))
+            return true;
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;
@@ -627,6 +704,32 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
         const bool crosses_bufr_site = extra_data.bel_name == ID_BUFR;
         if (crosses_bufr_site)
             return true;
+        // A DI1 mux's write-data leg (ADI1MUX <- BDI1, BDI1MUX <- DI, CDI1MUX <- DI: the next position's data
+        // input, as a RAM32M/RAM64M shares it) only into a LUTRAM: its config bit (BDI1_BMC31, DI_CMC31, DI_DMC31)
+        // selects the MC31 cascade for an SRL, and nothing for a logic LUT. The one SLICEM of a CLBLM is its lower
+        // site, so the position is the mux's letter.
+        static const IdString di1mux[3] = {ctx->id("ADI1MUX"), ctx->id("BDI1MUX"), ctx->id("CDI1MUX")};
+        static const IdString own_leg[3] = {ctx->id("AI"), ctx->id("BI"), ctx->id("CI")};
+        for (int k = 0; k < 3; k++) {
+            if (extra_data.bel_name != di1mux[k].index)
+                continue;
+            if (extra_data.pip_config == own_leg[k].index)
+                break;
+            const auto &lts = tile_status[pip.tile].lts;
+            if (!lts)
+                return true;
+            bool into_lutram = false;
+            for (int b : {BEL_6LUT, BEL_5LUT}) {
+                const CellInfo *l = lts->cells[(k << 4) | b];
+                if (l != nullptr) {
+                    auto t = get_tags(l);
+                    into_lutram |= t->lut.is_memory && !t->lut.is_srl;
+                }
+            }
+            if (!into_lutram)
+                return true;
+            break;
+        }
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {
@@ -653,8 +756,7 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
         int dest = (extra_data.pip_config & 0x1);
         if (eight == 0)
             return true; // FIXME: conflict with ground
-        if (dest & 0x1)
-            return true; // FIXME: routethru to MUX
+        (void)dest; // bit 0: the pip ends at the flip-flop mux rather than the slice output pin; same LUT either way
         const auto &lts = tile_status[pip.tile].lts;
         if (!lts)
             return false;
@@ -801,7 +903,8 @@ void XilinxImpl::apply_loc_constraints(const pool<IdString> &only_types)
 // no prefix (X<x>Y<y>), so a first part with "_X<x>Y<y>" is a site; the bel
 // part may have dots of its own. Names are compared as strings: this interns
 // no id.
-std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name) const
+std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::string &name,
+                                                bool absent_is_error) const
 {
     const size_t slash = name.find('/');
     const bool name_has_one_slash = slash != std::string::npos && name.find('/', slash + 1) == std::string::npos;
@@ -842,6 +945,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool device_has_no_such_site = site.tile < 0;
+    if (device_has_no_such_site && !absent_is_error)
+        return name;
     if (device_has_no_such_site)
         log_error("cell '%s' has BEL '%s', but this device has no site '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str());
@@ -857,6 +962,8 @@ std::string XilinxImpl::bel_name_from_site_form(const CellInfo *ci, const std::s
         }
     }
     const bool site_has_no_such_bel = bel == BelId();
+    if (site_has_no_such_bel && !absent_is_error)
+        return name;
     if (site_has_no_such_bel)
         log_error("cell '%s' has BEL '%s', but site '%s' has no bel '%s'\n", ctx->nameOf(ci), name.c_str(),
                   site_part.c_str(), bel_part.c_str());
@@ -922,11 +1029,26 @@ void XilinxImpl::apply_preplaced(bool verbose)
     const ArchArgs &args = ctx->args;
     if (!args.options.count("preplaced"))
         return;
+    // the reference's LUT passes (X_LUT_PASS_BEL), which the slice rule consults for its fabric-fed flip-flops
+    read_lut_routethru_ref();
     std::string path = args.options.at("preplaced").as<std::string>();
     std::ifstream in(path);
     if (!in)
         log_error("cannot read preplaced file '%s'\n", path.c_str());
-    int pinned = 0, missing = 0;
+    int pinned = 0, missing = 0, unknown = 0;
+    std::unique_ptr<std::ofstream> why_out;
+    if (verbose && args.options.count("preplaced-why")) {
+        std::string wp = args.options.at("preplaced-why").as<std::string>();
+        why_out = std::make_unique<std::ofstream>(wp, std::ios::trunc);
+        preplaced_why = true;
+        ctx->settings[ctx->id("placer/preplacedWhy")] = Property(wp);
+    }
+    // -o preplaced-share=1: cells the file does not name may be placed beside those it does (a placement taken
+    // from another tool, with no routes to protect)
+    const bool share_tiles = args.options.count("preplaced-share") != 0;
+    if (share_tiles)
+        ctx->settings[ctx->id("placer/dropBadConstraints")] = Property(1);
+    dict<std::string, BelId> by_site_name;
     std::string line;
     while (std::getline(in, line)) {
         auto tab = line.find('\t');
@@ -942,14 +1064,35 @@ void XilinxImpl::apply_preplaced(bool verbose)
             missing++;
             continue;
         }
-        // A routed JSON names a site's bel "<site>/<bel>" (NEXTPNR_BEL, which
-        // routing_dump.py copies): it is a BEL attribute like any other, resolved
-        // and checked after placement.
         const std::string reference_bel = line.substr(tab + 1);
-        const std::string bel_name = bel_name_from_site_form(it->second.get(), reference_bel);
+        std::string bel_name = reference_bel;
+        // "<site>/<bel>" (SLICE_X78Y134/A6LUT), the form Vivado and NEXTPNR_BEL use, as well as the bel's own name
+        if (ctx->getBelByNameStr(bel_name) == BelId()) {
+            if (by_site_name.empty())
+                for (auto bel : ctx->getBels()) {
+                    SiteIndex si = get_bel_site(bel);
+                    if (si.site >= 0 && si.site < int32_t(tile_extra_data(si.tile)->sites.ssize()))
+                        by_site_name[get_site_bel_name(bel).str(ctx)] = bel;
+                }
+            auto found = by_site_name.find(bel_name);
+            if (found == by_site_name.end()) {
+                if (verbose && unknown < 40)
+                    log_info("Pre-placed: no bel '%s' (for cell '%s')\n", bel_name.c_str(), line.substr(0, tab).c_str());
+                if (why_out)
+                    *why_out << "refused\t" << it->second->type.c_str(ctx) << "\t" << line.substr(0, tab) << "\t" << bel_name
+                             << "\tno such bel\t-\t\n";
+                unknown++;
+                continue;
+            }
+            bel_name = ctx->nameOfBel(found->second);
+        }
         it->second->attrs[ctx->id("BEL")] = bel_name;
-        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         pinned++;
+        if (share_tiles)
+            continue;
+        // A reference build's own placement is a requirement, checked after placement like a BEL attribute; one
+        // taken from another tool (preplaced-share) is taken where legal, so its cells may end elsewhere.
+        user_bels[it->first] = std::make_pair(reference_bel, bel_name);
         // The pinned cells' tiles are theirs alone: a new cell placed beside
         // them would need site routing (bypass pins, output muxes) the
         // reference routes may already lock, and the router cannot rip those up.
@@ -958,9 +1101,26 @@ void XilinxImpl::apply_preplaced(bool verbose)
         if (bel_name_resolved)
             frozen_tiles.insert(bel.tile);
     }
+    if (why_out) {
+        // the cells the reference does not place at all: the packer's own (feed-throughs, duplicates) and any
+        // the name matching missed
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->attrs.count(id_BEL) || ci->bel != BelId() || ci->isPseudo())
+                continue;
+            const std::string n = ci->name.str(ctx);
+            const char *kind = n.find("$LUT$") != std::string::npos   ? "packer feed-through LUT"
+                               : n.find("_DUP") != std::string::npos  ? "packer duplicate LUT"
+                               : n.find("$o5pass") != std::string::npos ? "packer 5LUT pass"
+                               : n.find('$') != std::string::npos      ? "packer-made cell"
+                                                                        : "netlist cell not named in the reference";
+            *why_out << "unplaced\t" << ci->type.c_str(ctx) << "\t" << n << "\t-\t" << kind << "\t"
+                     << (ci->cluster != ClusterId() ? ci->cluster.str(ctx) : std::string("-")) << "\t\n";
+        }
+    }
     if (verbose)
-        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design; %d tile(s) closed to other cells.\n",
-                 pinned, missing, int(frozen_tiles.size()));
+        log_info("Pre-placed: %d cell(s) pinned to their reference bel, %d not in this design, %d with an unknown bel; %d tile(s) closed to other cells.\n",
+                 pinned, missing, unknown, int(frozen_tiles.size()));
 }
 
 // -o holdbufs=<file>: one line per port a hold-fix feedthrough buffer of the
@@ -1180,6 +1340,7 @@ void XilinxImpl::prePlace()
     apply_holdbufs();
     check_part_limits();
     apply_preplaced();
+    apply_ff_routethrus();
     close_routed_tiles();
     pr_window_constrain_cells();
     // Before placement, so the measured table reaches the placer (through
@@ -1410,6 +1571,7 @@ void XilinxImpl::preRoute()
     }
     route_clocks();
     apply_prerouted();
+    apply_vivado_routes();
 }
 
 // -o prerouted=<file>: one line per net, "<net name>\t<wire>;<pip>;<strength>;..."
@@ -1735,6 +1897,14 @@ bool XilinxImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString 
     // A 5LUT and a 6LUT in one position share pins A1-A5, and fixup_routing connects both cells to every net on them, so a
     // cell can carry nets its function does not read (even its own output, through its partner). The packer names the
     // inputs a LUT does read X_ORIG_PORT_<pin>; when a LUT has them, a pin without one has no arc to the output.
+    // a flip-flop route-through: a transparent latch, D to Q (7-series latch D-to-Q, about 0.3 ns)
+    const bool is_routethru = cell->type == id_SLICE_FFX && cell->attrs.count(id_x_ff_routethru);
+    if (is_routethru) {
+        if (fromPort != id_D || toPort != id_Q)
+            return false;
+        delay = DelayQuad(ctx->getDelayFromNS(0.30));
+        return true;
+    }
     const bool is_lut = cell->type == id_SLICE_LUTX;
     if (is_lut) {
         static const IdString pins[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
@@ -2033,6 +2203,105 @@ bool XilinxImpl::clock_on_falling_edge(const CellInfo *cell, IdString clock_port
     return false;
 }
 
+// -o ff-routethru-ref=<file>: Vivado passes a signal through a main flip-flop held transparent when the position's
+// output mux is taken -- a 5LUT's O5 out through AQ beside an F7 on AMUX, or a carry's top sum out through DQ beside
+// the carry-out on DMUX.  Its bitstream for such a slice: LATCH, CLKINV, xFF.ZINI/ZRST, xFFMUX on the passed signal,
+// and the CLK pin left undriven (its idle 0, inverted: the latch always open), no CE or SR.  Each line names the
+// flip-flop bel and its mux input; a route-through cell (SLICE_FFX, X_FF_ROUTETHRU) is put there with D on the
+// passed net and Q taking that net's loads.  Its CK, CE and SR stay unconnected, which is what Vivado programs, and
+// for timing it is a wire (getPortTimingClass, getCellDelay).
+void XilinxImpl::apply_ff_routethrus()
+{
+    const ArchArgs &args = ctx->args;
+    if (!args.options.count("ff-routethru-ref"))
+        return;
+    std::string path = args.options.at("ff-routethru-ref").as<std::string>();
+    std::ifstream in(path);
+    if (!in)
+        log_error("cannot read ff-routethru-ref file '%s'\n", path.c_str());
+    // the cells the reference pinned, by bel
+    dict<std::string, CellInfo *> at_bel;
+    for (auto &cell : ctx->cells) {
+        auto b = cell.second->attrs.find(id_BEL);
+        if (b != cell.second->attrs.end())
+            at_bel[b->second.as_string()] = cell.second.get();
+    }
+    CellInfo *any = ctx->cells.begin()->second.get();
+    int made = 0, skipped = 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        auto tab = line.find('\t');
+        if (tab == std::string::npos)
+            continue;
+        const std::string ff_ref = line.substr(0, tab), mux = line.substr(tab + 1);
+        auto slash = ff_ref.find('/');
+        if (slash == std::string::npos || ff_ref.size() < slash + 4)
+            continue;
+        const std::string site = ff_ref.substr(0, slash);
+        const char pos = ff_ref[slash + 1]; // A..D
+        const std::string ff_bel = bel_name_from_site_form(any, ff_ref, false);
+        NetInfo *d = nullptr;
+        if (mux == "O5") {
+            auto f = at_bel.find(bel_name_from_site_form(any, site + "/" + std::string(1, pos) + "5LUT", false));
+            if (f != at_bel.end())
+                for (auto &p : f->second->ports)
+                    if (p.second.type == PORT_OUT && p.second.net != nullptr)
+                        d = p.second.net;
+        } else if (mux == "XOR") {
+            auto f = at_bel.find(bel_name_from_site_form(any, site + "/CARRY4", false));
+            if (f != at_bel.end())
+                d = f->second->getPort(ctx->idf("O%d", pos - 'A')); // the packer drops the brackets of bus ports
+        }
+        const bool bel_taken = at_bel.count(ff_bel) > 0;
+        if (d == nullptr || bel_taken || ctx->getBelByNameStr(ff_bel) == BelId()) {
+            if (skipped < 20)
+                log_info("ff-routethru: %s (%s) skipped: %s\n", ff_ref.c_str(), ff_bel.c_str(),
+                         d == nullptr ? "no cell pinned to the passed signal's bel" : bel_taken ? "bel taken" : "no such bel");
+            skipped++;
+            continue;
+        }
+        CellInfo *rt = ctx->createCell(ctx->idf("%s$ffrt", d->name.c_str(ctx)), id_SLICE_FFX);
+        rt->addInput(id_D);
+        rt->addOutput(id_Q);
+        NetInfo *q = ctx->createNet(ctx->idf("%s$ffrt_Q", d->name.c_str(ctx)));
+        std::vector<PortRef> loads;
+        for (auto &u : d->users) // a loop: indexed_store's iterator has no iterator_category
+            loads.push_back(u);
+        for (auto &u : loads) {
+            u.cell->disconnectPort(u.port);
+            u.cell->connectPort(u.port, q);
+        }
+        rt->connectPort(id_D, d);
+        rt->connectPort(id_Q, q);
+        // The latch's gate is the slice's clock, held by a constant as Vivado ties it: CLK from VCC (CLK0 <-
+        // FAN_BOUNCE5 <- FAN_ALT5, whose unprogrammed default is VCC) through the slice's CLKINV.  Without a net on
+        // CK that pip is never set, and the gate is left to whatever the unrouted clock mux gives.
+        rt->addInput(id_CK);
+        rt->connectPort(id_CK, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+        rt->attrs[id_X_ORIG_TYPE] = std::string("FF_ROUTETHRU");
+        rt->attrs[id_X_FF_AS_LATCH] = Property(1);
+        rt->attrs[id_x_ff_routethru] = Property(1);
+        rt->attrs[id_BEL] = ff_bel;
+        at_bel[ff_bel] = rt;
+        made++;
+    }
+    if (made) {
+        ctx->assignArchInfo();
+        assign_cell_tags();
+    }
+    log_info("ff-routethru: %d flip-flops made route-throughs as the reference has them, %d skipped\n", made, skipped);
+}
+
+TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const
+{
+    const bool is_routethru = cell->type == id_SLICE_FFX && cell->attrs.count(id_x_ff_routethru);
+    if (is_routethru) {
+        clockInfoCount = 0;
+        return port == id_D ? TMG_COMB_INPUT : port == id_Q ? TMG_COMB_OUTPUT : TMG_IGNORE;
+    }
+    return HimbaechelAPI::getPortTimingClass(cell, port, clockInfoCount);
+}
+
 TimingClockingInfo XilinxImpl::getPortClockingInfo(const CellInfo *cell, IdString port, int index) const
 {
     TimingClockingInfo info = ctx->get_port_clocking_info_default(cell, port, index);
@@ -2132,6 +2401,12 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
+            // DI inputs on the bypass pin (pack_carry): the pin is then this
+            // net's for the whole position
+            const int di_bypass = int_or_default(ci->params, ctx->id("DI_BYPASS"), 0);
+            for (int i = 0; i < 4; i++)
+                if (di_bypass & (1 << i))
+                    ct.carry.x_sigs[i] = ci->getPort(ctx->idf("DI%d", i)); // the bel pin name by now
         } else if (ci->type == id_RAMB18E1_RAMB18E1 || ci->type == id_RAMB36E1_RAMB36E1) {
             bool read_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
                               int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 36) ||

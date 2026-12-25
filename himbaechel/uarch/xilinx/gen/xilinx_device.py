@@ -125,10 +125,14 @@ class Wire:
         if self.index not in self.tile.wire_to_node:
             self.tile.wire_to_node[self.index] = Node(self.tile, [self])
         return self.tile.wire_to_node[self.index]
+    # a tile's tie-off: GND_WIRE / VCC_WIRE, and the DSP tiles' own DSP_GND_[LR] / DSP_VCC_[LR], which Vivado
+    # routes its constants from (their pips into the DSP48 inputs have bits like any other)
     def is_gnd(self):
-        return "GND_WIRE" in self.name()
+        n = self.name()
+        return "GND_WIRE" in n or n in ("DSP_GND_L", "DSP_GND_R")
     def is_vcc(self):
-        return "VCC_WIRE" in self.name()
+        n = self.name()
+        return "VCC_WIRE" in n or n in ("DSP_VCC_L", "DSP_VCC_R")
     def resistance(self):
         return self.data.resistance
     def capacitance(self):
@@ -365,6 +369,15 @@ def import_device(fabricname, prjxray_root, metadata_root):
         if sitetype not in site_type_cache:
             sd = SiteData(sitetype)
             sp = metadata_root + "/site_type_" + sitetype + ".json"
+            if not os.path.exists(sp):
+                # A site type one family's meta lacks is the same in another 7-series family's (the XADC: virtex7 has
+                # none, artix7's is the same site, its MONITOR_BOT tile the same pips and segbits)
+                fam = os.path.basename(os.path.normpath(metadata_root))
+                for other in ("artix7", "kintex7", "zynq7", "virtex7", "spartan7"):
+                    alt = os.path.join(os.path.dirname(os.path.normpath(metadata_root)), other, "site_type_" + sitetype + ".json")
+                    if other != fam and sitetype == "XADC" and os.path.exists(alt):
+                        sp = alt
+                        break
             if os.path.exists(sp):
                 with open(sp, "r") as jf:
                     sj = json.load(jf)

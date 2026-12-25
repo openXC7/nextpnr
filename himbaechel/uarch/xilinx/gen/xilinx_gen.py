@@ -199,6 +199,7 @@ def cal_node_class(wires):
 # them.  See PIP_CFG_NO_BITS in extra_data.h.
 PIP_CFG_ROUTETHRU = 0x1
 PIP_CFG_NO_BITS = 0x80000000
+PIP_CFG_IMPORT_ONLY = 0x40000000
 
 xraydb_root_for_bits = None
 _bits_cache = {}
@@ -391,20 +392,48 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                                 (site_pin_timing(ch, [s.pin(f"{swn[0]}{j}")]) if site_pins_timed else
                                 (f"LUTPIN{j}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
-                    # Add LUT route-through pseudo-pip
+                    # Add LUT route-through pseudo-pip: the input straight to the
+                    # 6LUT's O6 site wire, from which the site's own pips reach
+                    # the output pin (a fabric buffer) and the flip-flop mux (how
+                    # a fabric signal reaches the main FF of a position whose
+                    # bypass pin the 5FF already uses: Vivado's route-through).
+                    # Ending at the O6 wire rather than at the output pin keeps
+                    # the two uses on one resource, so one LUT never carries two
+                    # route-throughs, whose INITs could not coexist.  Bit 0 of
+                    # the config marks this form for the uarch.
                     rt_config = ("ABCDEFGH".index(swn[0]) << 8)
                     if s.rel_xy()[0] == 1:
                         rt_config |= (4 << 8)
                     rt_config |= ((i - 1) << 1)
-                    add_pip(pin.tile_wire().name(), s.pin(f"{swn[0]}").tile_wire().name(),
+                    o6 = None
+                    for b in s.bels():
+                        if b.name() == f"{swn[0]}6LUT":
+                            for bp in b.pins():
+                                if bp.name == "O6":
+                                    o6 = bp.site_wire()
+                    assert o6 is not None, f"no O6 on {swn[0]}6LUT"
+                    add_pip(pin.tile_wire().name(), lookup_site_wire(o6),
                             pip_class=PipClass.LUT_ROUTETHRU,
-                            pip_config=rt_config,
+                            pip_config=rt_config | 1,
                             site_key=(s.index << 8),
                             # with --timing-cal a route-through on physical pin i costs a stage on that pin (LUTRT<i>)
-                            timing=site_timing.route_through(swn[0], i) if site_timing else
+                            timing=site_timing.route_through(swn[0], i, out=False) if site_timing else
                                 (site_pin_timing(ch, [pin, s.pin(f"{swn[0]}")], lut_stub_arc(ch)) if site_pins_timed else
                                 (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
+                    # A constant from an idle LUT (INIT all 0 or all 1, no input), into the same O6 wire: Vivado
+                    # ties off this way from any free position, its GLOBAL_LOGIC0/1 starting at a slice output. One
+                    # constant pseudo-pip per position and value, from a tile wire the router takes as the
+                    # constant (const_value); bit 0 of the config is the value.
+                    if i == 1:
+                        for val, cname in ((0, "CLB_LUT_GND"), (1, "CLB_LUT_VCC")):
+                            if not tt.has_wire(cname):
+                                cw = tt.create_wire(cname, "GND" if val == 0 else "VCC",
+                                                    const_value="GND" if val == 0 else "VCC")
+                                cw.flags = -1 # a tile wire, not a site wire
+                            add_pip(cname, lookup_site_wire(o6), pip_class=PipClass.CONST_DRIVER,
+                                    pip_config=(rt_config & ~0xFF) | val, site_key=(s.index << 8),
+                                    timing="SITE_NULL")
 
                     return
 
@@ -483,10 +512,10 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                     continue # ignore site LUT route-throughs
                 bel_name = site_pip.bel().name()
                 bel_pin = site_pip.bel_input()
-                if (bel_name == "ADI1MUX" and bel_pin == "BDI1") or \
-                    (bel_name == "BDI1MUX" and bel_pin == "DI") or \
-                    (bel_name == "CDI1MUX" and bel_pin == "DI") or \
-                    (bel_name.startswith("TFBUSED")) or \
+                # (the LUTRAM write-data legs of the DI1 muxes, ADI1MUX <- BDI1, BDI1MUX <- DI and
+                # CDI1MUX <- DI, are imported: is_pip_unavail lets a net use one only into a LUTRAM,
+                # since the same config bit selects the SRL MC31 cascade)
+                if (bel_name.startswith("TFBUSED")) or \
                     (bel_name == "OMUX") or \
                     (bel_name == "IDELMUXE3"):
 
@@ -552,12 +581,13 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
         # segbits/ppips test like any other pip: is_pip_unavail keeps the
         # flagged ones the table knows and rejects the rest.
         fwd_nb = 0 if pip_has_bits(tile_type, dst, src) else PIP_CFG_NO_BITS
+        io = PIP_CFG_IMPORT_ONLY if filters.import_only_pip(tile.tile_type(), pip) else 0
         add_pip(src, dst, pip_class=PipClass.TILE_ROUTING, timing=forward,
-            pip_config=rt | fwd_nb)
+            pip_config=rt | fwd_nb | io)
         if pip.is_bidi():
             rev_nb = 0 if pip_has_bits(tile_type, src, dst) else PIP_CFG_NO_BITS
             add_pip(dst, src, pip_class=PipClass.TILE_ROUTING, timing=backward,
-                pip_config=rt | rev_nb)
+                pip_config=rt | rev_nb | io)
 
 def import_sdf_timings(variant, sdfcell):
     # TODO: anything other than comb

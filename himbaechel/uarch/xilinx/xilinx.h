@@ -158,6 +158,8 @@ struct XilinxImpl : HimbaechelAPI
     // already programs that bit). Report the falling edge for that clock port
     // so a path between opposite edges gets half a period.
     TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const override;
+    // A flip-flop route-through (-o ff-routethru-ref) is a transparent latch: a wire from D to Q for timing
+    TimingPortClass getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const override;
     bool clock_on_falling_edge(const CellInfo *cell, IdString clock_port) const;
     bool bram_clock_on_falling_edge(const CellInfo *cell, IdString clock_port) const;
     bool cell_param_is_one(const CellInfo *cell, const char *name) const;
@@ -173,6 +175,20 @@ struct XilinxImpl : HimbaechelAPI
     void explain_invalid_logic_tile(BelId bel) const;
     // A tile is explained once: the final check of the placer asks every bel of it in turn
     mutable pool<int> explained_tiles;
+    bool ff_o5_pass = false;                            // -o ff-o5-pass (on with preplaced-share)
+    mutable bool o5_pass_record = false;
+    mutable std::vector<CellInfo *> o5_pass_wanted;
+    void insert_ff_o5_passes();
+    // -o lut-routethru-ref: the LUT bel and pin the reference feeds a flip-flop or a carry input through
+    void read_lut_routethru_ref();
+    bool lut_routethru_ref_read = false;
+    // the LUTs apply_lut_pins gave Vivado's pins; fit_packer_lut_pins fits the others around them
+    pool<IdString> vivado_pinned_luts;
+    void fit_packer_lut_pins(); // vivado_routes.cc
+    bool preplaced_why = false; // -o preplaced-why=<file>
+    // the xilinx_place.cc rule that last made a tile invalid: its line and what it says (-o preplaced-why)
+    mutable int last_invalid_line = 0;
+    mutable const char *last_invalid_reason = "?";
 
     // Clusters: a RAMB36E1 cascade chain is placed bel by bel along the
     // chipdb's CASCADEOUT -> CASCADEIN wires; with carry_chains_in_both_slices(),
@@ -242,6 +258,12 @@ struct XilinxImpl : HimbaechelAPI
     bool checkWireAvail(WireId wire) const override { return prw_reserved_wires.empty() || !prw_reserved_wires.count(wire); }
     void pr_window_constrain_cells();
     void pr_window_report();
+    bool ff_x_share_5ff = false; // -o ff-x-share-5ff=on: a main FF on the bypass pin may share its position with a 5FF
+    // The chipdb has LUT route-through pips into the flip-flop mux (bit 0 of
+    // pip_config), so a main FF can be fed through an idle LUT; older
+    // databases only route through to the slice output pin.
+    bool ff_routethru_pips = false;
+    void init_ff_routethru_pips();
 
     // Flow management
     void parse_xdc(const std::string &filename);
@@ -265,7 +287,7 @@ struct XilinxImpl : HimbaechelAPI
     void apply_clock_exceptions();
     void pack() override;
     void apply_loc_constraints(const pool<IdString> &only_types = {});
-    std::string bel_name_from_site_form(const CellInfo *ci, const std::string &name) const;
+    std::string bel_name_from_site_form(const CellInfo *ci, const std::string &name, bool absent_is_error = true) const;
     void resolve_user_bels();
     void check_user_bels() const;
     // cell -> (its BEL attribute as written, the himbaechel bel name), recorded before packing
@@ -273,8 +295,13 @@ struct XilinxImpl : HimbaechelAPI
     void prePlace() override;
     void preRoute() override;
     void apply_prerouted();
+    void apply_vivado_routes(); // vivado_routes.cc
+    void apply_lut_pins();      // vivado_routes.cc
     void apply_preplaced(bool verbose = true);
     void apply_holdbufs();
+    void apply_ff_routethrus();
+    // the attribute marking a flip-flop route-through, made at init (a constid would shift the chipdb's string table)
+    IdString id_x_ff_routethru;
     void close_routed_tiles();
     pool<int> frozen_tiles; // tiles holding -o preplaced cells: no other cell may go there
     void postPlace() override;

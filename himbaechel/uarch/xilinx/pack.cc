@@ -19,7 +19,9 @@
 
 #include "pack.h"
 #include <algorithm>
+#include <boost/algorithm/string.hpp>
 #include <boost/optional.hpp>
+#include <fstream>
 #include <iterator>
 #include <queue>
 #include <unordered_map>
@@ -136,6 +138,15 @@ CellInfo *XilinxPacker::feed_through_lut(NetInfo *net, const std::vector<PortRef
     CellInfo *lut = create_lut(stringf("%s$LUT$%s$%s", net->name.c_str(ctx), first.cell->name.c_str(ctx),
                                        first.port.c_str(ctx)),
                                {net}, feedthru_net, Property(2));
+    // A constant needs no pin: the LUT is its INIT (00 or 11) with the input left open, as Vivado makes a constant
+    // of an O5 (CARRY4 DI from the 5LUT beside a 6LUT whose pins are all taken).  Fed from the GND/VCC net, it
+    // would count as a sixth distinct input of its position.
+    const bool net_is_constant = net->name == ctx->id("$PACKER_GND_NET") || net->name == ctx->id("$PACKER_VCC_NET");
+    if (net_is_constant) {
+        const bool high = net->name == ctx->id("$PACKER_VCC_NET");
+        lut->disconnectPort(id_I0);
+        lut->params[id_INIT] = Property(high ? 3 : 0, 2);
+    }
 
     for (auto &usr : feed_users) {
         usr.cell->disconnectPort(usr.port);
@@ -159,6 +170,18 @@ CellInfo *XilinxPacker::feed_through_muxf(NetInfo *net, IdString type, const std
     for (auto &usr : feed_users) {
         usr.cell->disconnectPort(usr.port);
         usr.cell->connectPort(usr.port, feedthru_net);
+    }
+    // A constant comes from a constant LUT on I0 (the select is 0), the LUT on I1 left free, as Vivado makes it;
+    // otherwise the GND/VCC driver itself would be taken into the mux tree as its I0 leaf
+    const bool net_is_constant = net->name == ctx->id("$PACKER_GND_NET") || net->name == ctx->id("$PACKER_VCC_NET");
+    if (net_is_constant) {
+        PortRef pr;
+        pr.cell = mux;
+        pr.port = id_I0;
+        if (type == id_MUXF7)
+            feed_through_lut(net, {pr});
+        else
+            feed_through_muxf(net, id_MUXF7, {pr});
     }
 
     return mux;
@@ -493,6 +516,17 @@ void XilinxPacker::pack_lutffs()
             continue; // an undriven D (yosys's 'x') is not a pairing
         if (d->driver.cell->type == id_SLICE_LUTX && d->driver.port == id_O6) {
             CellInfo *lut = d->driver.cell;
+            // Both already have a place (a placement taken from another tool) and it is not the LUT's own
+            // flip-flop position: the flip-flop is fed through the bypass pin, as it was there
+            if (ci->attrs.count(id_BEL) && lut->attrs.count(id_BEL)) {
+                BelId fb = ctx->getBelByNameStr(ci->attrs.at(id_BEL).as_string());
+                BelId lb = ctx->getBelByNameStr(lut->attrs.at(id_BEL).as_string());
+                if (fb != BelId() && lb != BelId()) {
+                    Loc fl = ctx->getBelLocation(fb), ll = ctx->getBelLocation(lb);
+                    if (fl.x != ll.x || fl.y != ll.y || fl.z != ll.z + (BEL_FF - BEL_6LUT))
+                        continue;
+                }
+            }
             if (lut->cluster != ClusterId() || !lut->constr_children.empty()) {
                 if (d->users.entries() != 1)
                     continue; // fanout might not be packable
@@ -552,6 +586,28 @@ void XilinxPacker::pack_lutffs()
 
 bool XilinxPacker::is_constrained(const CellInfo *cell) { return cell->cluster != ClusterId(); }
 
+// -o lut-routethru-ref: the MUXF7 inputs the reference feeds through a LUT of the F7's own slice, "<muxf7>$<port>"
+// (its "<cell>\tI0|I1\t<site>/<bel>\t<pin>" lines).  The LUT that drives such an input sits in another slice.
+static const pool<std::string> &muxf7_routethru_ref(Context *ctx)
+{
+    static pool<std::string> inputs;
+    static bool read = false;
+    if (read)
+        return inputs;
+    read = true;
+    if (!ctx->args.options.count("lut-routethru-ref"))
+        return inputs;
+    std::ifstream in(ctx->args.options.at("lut-routethru-ref").as<std::string>());
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        boost::split(f, line, boost::is_any_of("\t"));
+        if (f.size() >= 4 && (f[1] == "I0" || f[1] == "I1"))
+            inputs.insert(f[0] + "$" + f[1]);
+    }
+    return inputs;
+}
+
 void XilinxPacker::legalise_muxf_tree(CellInfo *curr, std::vector<CellInfo *> &mux_roots, pool<IdString> &seen_leaves)
 {
     if (curr->type.str(ctx).substr(0, 3) == "LUT")
@@ -561,8 +617,9 @@ void XilinxPacker::legalise_muxf_tree(CellInfo *curr, std::vector<CellInfo *> &m
         if (pn == nullptr || pn->driver.cell == nullptr)
             continue;
         if (curr->type == id_MUXF7) {
+            const bool ref_feeds_through = muxf7_routethru_ref(ctx).count(curr->name.str(ctx) + "$" + p.str(ctx)) > 0;
             if (pn->driver.cell->type.str(ctx).substr(0, 3) != "LUT" || is_constrained(pn->driver.cell) ||
-                seen_leaves.count(pn->driver.cell->name)) {
+                seen_leaves.count(pn->driver.cell->name) || ref_feeds_through) {
                 PortRef pr;
                 pr.cell = curr;
                 pr.port = p;
@@ -596,6 +653,8 @@ void XilinxPacker::constrain_muxf_tree(CellInfo *curr, CellInfo *base, int zoffs
 {
     if (curr->type == id_SLICE_LUTX && (curr->constr_abs_z || curr->cluster != ClusterId()))
         return;
+    if (curr->isPseudo() || curr->type.in(id_PSEUDO_GND, id_PSEUDO_VCC))
+        return; // a constant's driver is no leaf of a mux tree
 
     int base_z = 0;
     if (base->type == id_MUXF7)
@@ -653,9 +712,19 @@ void XilinxPacker::pack_muxfs()
                 is_constrained((*o->users.begin()).cell) || (*o->users.begin()).port == id_S)
                 mux_roots.push_back(ci);
         } else if (ci->type == id_MUXF7) {
+            // A MUXF7 belongs to the tree of the one MUXF8 it feeds (on I0/I1), whatever else it feeds: the F7
+            // output reaches the F8 inside the slice and leaves by the position's output mux for the other loads,
+            // as Vivado packs it.  Feeding two F8s, or none, it is a root of its own.
             NetInfo *o = ci->getPort(id_O);
-            if (o == nullptr || o->users.entries() != 1 || (*o->users.begin()).cell->type != id_MUXF8 ||
-                is_constrained((*o->users.begin()).cell) || (*o->users.begin()).port == id_S)
+            int f8_data_users = 0;
+            bool f8_constrained = false;
+            if (o != nullptr)
+                for (auto &usr : o->users)
+                    if (usr.cell->type == id_MUXF8 && usr.port != id_S) {
+                        ++f8_data_users;
+                        f8_constrained |= is_constrained(usr.cell);
+                    }
+            if (f8_data_users != 1 || f8_constrained)
                 mux_roots.push_back(ci);
         }
     }
@@ -752,6 +821,18 @@ void XilinxPacker::pack_srls()
                 ci->ports[tp].type = PORT_IN;
                 ci->connectPort(tp, ctx->nets[ctx->id("$PACKER_VCC_NET")].get());
             }
+        }
+        // An SRL16 the reference places in a 5LUT (Vivado packs two in a LUT, the address on A2-A5 shared, A6
+        // high): the 5LUT has no A6, and takes D on DI1 (from the I pin) and gives Q on O5; its 6LUT partner keeps
+        // D on DI2 (the X pin)
+        auto ref = ci->attrs.find(id_BEL);
+        const bool ref_5lut = ref != ci->attrs.end() && boost::ends_with(ref->second.as_string(), "5LUT");
+        const bool q15_used = ci->getPort(id_MC31) != nullptr && !ci->getPort(id_MC31)->users.empty();
+        if (is_srl16 && ref_5lut && !q15_used) {
+            ci->disconnectPort(id_A6);
+            ci->ports.erase(id_A6);
+            ci->renamePort(id_DI2, id_DI1);
+            ci->renamePort(id_O6, id_O5);
         }
         const bool is_srl32 = orig_type == "SRLC32E";
         if (is_srl32) {
@@ -1830,6 +1911,12 @@ void XilinxImpl::pack()
     if (sweep != "off" && sweep != "0")
         sweep_unread_logic(ctx);
     resolve_user_bels();
+    // IDELAYE2_FINEDELAY (Xilinx's DDR3 PHY reads DQ through it) is an IDELAYE2 with the fine-delay inputs IFDLY[2:0]:
+    // the high-performance banks' delay site is that one site type, so it packs and places as an IDELAYE2, its IFDLY
+    // pins routed to the site's.  fasm.cc says when the fine delay itself cannot be written.
+    for (auto &cell : ctx->cells)
+        if (cell.second->type == ctx->id("IDELAYE2_FINEDELAY"))
+            cell.second->type = id_IDELAYE2;
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site
     // primitives leave a pinned cell's site alone.

@@ -77,10 +77,6 @@ def include_pip(tile_type, p):
         return False
     if p.is_route_thru() and "TFB" in p.dst_wire().name():
         return False
-    if p.src_wire().name().startswith("CLK_BUFG_R_FBG_OUT"):
-        return False
-    if "CLK_HROW_CK_INT" in p.src_wire().name():
-        return False
     # if tile_type.startswith("HCLK_CMT") and "FREQ_REF" in p.dst_wire().name():
     #     return False
     if tile_type.startswith("HCLK_IOI"):
@@ -112,11 +108,23 @@ def include_pip(tile_type, p):
     # RAMs in series, 15 ns.  A cascaded pair's address pins are on one net and
     # reachable through the interconnect like any other, so these pips are not
     # needed.
-    if tile_type in ("BRAM_L", "BRAM_R"):
-        src = p.src_wire().name()
-        if "CASCINBOT_ADDR" in src or "CASCINTOP_ADDR" in src:
-            return False
     return True
+
+def import_only_pip(tile_type, p):
+    """A pip the router must not take, which an imported route (-o vivado-routes) may: Vivado uses it, it has bits.
+
+    - The block RAM address cascade (BRAM_CASCINBOT_ADDR* / BRAM_CASCINTOP_ADDR*): to the router it is an ordinary
+      pip, and a high-fanout address net then chains through the column's block RAMs, since reusing the net's own
+      wires costs nothing (on vc707-litex-romlinux one address bit ran through 29 block RAMs in series, 15 ns).
+      Vivado takes it for an address shared by neighbouring block RAMs.
+    - A BUFG's output fed back into another BUFGCTRL of the column (CLK_BUFG_R_FBG_OUT*), and a fabric signal into
+      the horizontal clock row (CLK_HROW_CK_INT*): the router would thread general nets through the clock network."""
+    src = p.src_wire().name()
+    if tile_type in ("BRAM_L", "BRAM_R") and ("CASCINBOT_ADDR" in src or "CASCINTOP_ADDR" in src):
+        return True
+    if src.startswith("CLK_BUFG_R_FBG_OUT") or "CLK_HROW_CK_INT" in src:
+        return True
+    return False
 
 def is_global_bel(bel):
     bt = bel.bel_type()
