@@ -45,6 +45,9 @@ bool XC7Packer::has_illegal_fanout(NetInfo *carry)
         return true;
     CellInfo *muxcy = nullptr, *xorcy = nullptr;
     for (auto &usr : carry->users) {
+        // the carry-in of another chain, through its CYINIT: a fabric load (pack_carries leaves it on CO)
+        if (usr.cell->attrs.count(ctx->id("X_CARRY_CYINIT_ROOT")))
+            continue;
         // with carry_co_out a carry's load on another stage's DI, S or LI is a fabric load (out by the CO pin)
         const bool chain_port = usr.port == id_CI;
         if (usr.cell->type == id_MUXCY && (chain_port || !carry_co_out)) {
@@ -103,10 +106,38 @@ void XilinxPacker::split_carry4s()
             continue;
         carry4s.push_back(ci);
     }
+    // With a reference placement (-o preplaced), a stage above a CARRY4's highest used output (O[k] or CO[k] read)
+    // whose 6LUT the reference gives to another cell is left open (S and DI), as Vivado leaves it: nothing reads the
+    // stage, and the constants a netlist ties it to would otherwise want that LUT.  (Elsewhere Vivado ties an unused
+    // stage as the netlist does, so it stays tied.)
+    const bool open_unused_stages = ctx->args.options.count("preplaced") > 0;
+    pool<std::string> lut_bels_taken;
+    if (open_unused_stages)
+        for (auto &cell : ctx->cells) {
+            auto fb = cell.second->attrs.find(id_BEL);
+            if (fb != cell.second->attrs.end() && cell.second->type.str(ctx).substr(0, 3) == "LUT")
+                lut_bels_taken.insert(fb->second.as_string());
+        }
+    int stages_opened = 0;
     for (CellInfo *ci : carry4s) {
+        int top_used = 3;
+        if (open_unused_stages) {
+            auto read = [&](IdString port) {
+                const NetInfo *n = ci->getPort(port);
+                return n != nullptr && n->users.entries() > 0;
+            };
+            top_used = -1;
+            for (int i = 0; i < 4; i++)
+                if (read(ctx->idf("O[%d]", i)) || read(ctx->idf("CO[%d]", i)))
+                    top_used = i;
+        }
         NetInfo *cin = ci->getPort(id_CI);
+        // A carry-in on CYINIT enters by the AX pin, from the fabric: the CARRY4 starts a chain of its own even
+        // when that net is another carry's CO3 (Vivado routes it out and back in), so it is no chain link
+        bool from_cyinit = false;
         if (cin == nullptr || cin->name == ctx->id("$PACKER_GND_NET")) {
             cin = ci->getPort(id_CYINIT);
+            from_cyinit = cin != nullptr && cin->driver.cell != nullptr && cin->driver.cell->type == id_CARRY4;
         }
         ci->disconnectPort(id_CI);
         ci->disconnectPort(id_CYINIT);
@@ -127,6 +158,23 @@ void XilinxPacker::split_carry4s()
                 muxcy->attrs[ctx->id("X_CARRY_DI_REF")] = std::string(1, fnd_di->second[i]);
             muxcy->connectPort(id_CI, cin);
             xorcy->connectPort(id_CI, cin);
+            if (i == 0 && from_cyinit) {
+                muxcy->attrs[ctx->id("X_CARRY_CYINIT_ROOT")] = Property(1);
+                xorcy->attrs[ctx->id("X_CARRY_CYINIT_ROOT")] = Property(1);
+            }
+            auto fref = muxcy->attrs.find(ctx->id("X_CARRY_REF"));
+            const bool lut_given_away = fref != muxcy->attrs.end() && lut_bels_taken.count(fref->second.as_string());
+            if (i > top_used && lut_given_away) {
+                // nothing reads this stage: S and DI stay open (tie_open_carry_inputs leaves them; a constant DI would
+                // take the 5LUT beside the reference's cell) and it has no sum, so no XORCY
+                ci->disconnectPort(ctx->idf("S[%d]", i));
+                ci->disconnectPort(ctx->idf("DI[%d]", i));
+                ci->disconnectPort(ctx->idf("O[%d]", i));
+                muxcy->attrs[ctx->id("X_CARRY_STAGE_UNUSED")] = Property(1);
+                xorcy->disconnectPort(id_CI);
+                packed_cells.insert(xorcy->name);
+                ++stages_opened;
+            }
             ci->movePortTo(ctx->idf("DI[%d]", i), muxcy, id_DI);
             muxcy->connectPort(id_S, ci->getPort(ctx->id("S[" + std::to_string(i) + "]")));
             ci->movePortTo(ctx->idf("S[%d]", i), xorcy, id_LI);
@@ -143,6 +191,10 @@ void XilinxPacker::split_carry4s()
         }
         packed_cells.insert(ci->name);
     }
+    if (stages_opened > 0)
+        log_info("   %d carry stages above their CARRY4's last used output, whose LUT the reference gives to another "
+                 "cell, left open.\n",
+                 stages_opened);
     flush_cells();
 }
 
@@ -165,11 +217,14 @@ void XC7Packer::tie_open_carry_inputs()
     };
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
+        const bool stage_unused = ci->attrs.count(ctx->id("X_CARRY_STAGE_UNUSED")) > 0;
         const bool is_muxcy = ci->type == id_MUXCY;
         const bool is_xorcy = ci->type == id_XORCY;
         if (is_muxcy) {
-            tie_if_open(ci, id_DI);
-            tie_if_open(ci, id_S);
+            if (!stage_unused) {
+                tie_if_open(ci, id_DI);
+                tie_if_open(ci, id_S);
+            }
         } else if (is_xorcy) {
             tie_if_open(ci, id_LI);
         }
@@ -319,7 +374,8 @@ void XC7Packer::pack_carries()
         if (ci->type != id_MUXCY)
             continue;
         NetInfo *ci_net = ci->getPort(id_CI);
-        if (!ci_net || !ci_net->driver.cell || ci_net->driver.cell->type != id_MUXCY || has_illegal_fanout(ci_net)) {
+        if (!ci_net || !ci_net->driver.cell || ci_net->driver.cell->type != id_MUXCY || has_illegal_fanout(ci_net) ||
+            ci->attrs.count(ctx->id("X_CARRY_CYINIT_ROOT"))) {
             root_muxcys.push_back(ci);
         }
     }
@@ -376,7 +432,8 @@ void XC7Packer::pack_carries()
                 break;
             muxcy = nullptr;
             for (auto &user : mux_ci->users) {
-                if (user.cell->type == id_MUXCY && user.port == id_CI) { // the chain, not a fabric load on DI/S
+                if (user.cell->type == id_MUXCY && user.port == id_CI &&
+                    !user.cell->attrs.count(ctx->id("X_CARRY_CYINIT_ROOT"))) { // the chain, not a fabric load
                     muxcy = user.cell;
                     break;
                 }
@@ -403,7 +460,8 @@ void XC7Packer::pack_carries()
                             // a loop, not std::any_of: indexed_store's iterator has no iterator_category, which
                             // GCC 13's std::any_of needs
                             for (auto &usr : mux_ci->users)
-                                if (!((usr.cell->type == id_MUXCY || usr.cell->type == id_XORCY) && usr.port == id_CI))
+                                if (!((usr.cell->type == id_MUXCY || usr.cell->type == id_XORCY) && usr.port == id_CI) ||
+                                    usr.cell->attrs.count(ctx->id("X_CARRY_CYINIT_ROOT")))
                                     return true;
                             return false;
                         }())) {
@@ -611,7 +669,18 @@ void XC7Packer::pack_carries()
                     if (s_ref_elsewhere)
                         ++ref_elsewhere;
                 }
-                if (s_driven_by_lut && s_is_only_load && !s_ref_elsewhere) {
+                // A reference placement that put an S LUT with other loads in this stage's 6LUT (Vivado's O6 feeds
+                // S and leaves by the position's output pin for the rest): it comes into the carry as it is there.
+                bool s_ref_here = false;
+                if (s_driven_by_lut && !s_is_only_load) {
+                    const CellInfo *drv = c4_s->driver.cell;
+                    auto fh = muxcy->attrs.find(ctx->id("X_CARRY_REF"));
+                    auto fl = drv->attrs.find(id_BEL);
+                    s_ref_here = fh != muxcy->attrs.end() && fl != drv->attrs.end() &&
+                                 fl->second.as_string() == fh->second.as_string() && drv->cluster == ClusterId() &&
+                                 !drv->constr_abs_z;
+                }
+                if (s_driven_by_lut && (s_is_only_load || s_ref_here) && !s_ref_elsewhere) {
                     s_lut = c4_s->driver.cell;
                     for (int j = 0; j < 6; j++) {
                         NetInfo *ix = s_lut->getPort(ctx->idf("I%d", j));

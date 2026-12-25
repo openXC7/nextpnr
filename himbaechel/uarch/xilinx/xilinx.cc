@@ -768,10 +768,12 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
                 return true; // Ground driver only available if lowest 5LUT and 6LUT not used
         }
     } else if (pip_type == PIP_CONST_DRIVER) {
-        WireId dst = ctx->getPipDstWire(pip);
-        const auto &lts = tile_status[dst.tile].lts;
-        if (lts && (lts->cells[BEL_5LUT] != nullptr || lts->cells[BEL_6LUT] != nullptr))
-            return true; // Ground driver only available if lowest 5LUT and 6LUT not used
+        // a LUT tie-off (gen: CLB_LUT_GND/VCC into a position's O6 wire, INIT all 0 or all 1): only from a position
+        // whose 6LUT and 5LUT are both free.  A route-through ends on the same O6 wire, so the two exclude each other.
+        const int eight = (extra_data.pip_config >> 8) & 0xF;
+        const auto &lts = tile_status[pip.tile].lts;
+        if (lts && (lts->cells[(eight << 4) | BEL_5LUT] != nullptr || lts->cells[(eight << 4) | BEL_6LUT] != nullptr))
+            return true;
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;

@@ -177,7 +177,7 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
 
     // IBUFDISABLE and DCITERMDISABLE tied low are the site's own default.
     // Vivado does not route such a pin and leaves its .I feature off.
-    const bool has_dcien = xil_iob->type.in(id_IOBUF_DCIEN, id_IOBUFDS_DCIEN);
+    const bool has_dcien = xil_iob->type.in(id_IOBUF_DCIEN, id_IOBUFDS_DCIEN, id_IOBUFDS_DIFF_OUT_DCIEN);
     const bool has_disable_pins = has_dcien || xil_iob->type == id_IBUF_IBUFDISABLE;
     if (has_disable_pins) {
         for (IdString port : {id_IBUFDISABLE, id_DCITERMDISABLE}) {
@@ -258,7 +258,11 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
     // and the flow used to exit 0 with no input buffer in the bitstream.
     const bool is_diff_out_ibuf =
             xil_iob->type.in(id_IBUFDS_DIFF_OUT, id_IBUFDS_DIFF_OUT_IBUFDISABLE, id_IBUFDS_DIFF_OUT_INTERMDISABLE);
-    bool is_diff_iobuf = xil_iob->type.in(id_IOBUFDS, id_IOBUFDS_DCIEN);
+    // IOBUFDS_DIFF_OUT*: an IOBUFDS whose N-side receiver drives OB, with a tristate for each half (TM, TS).
+    // Vivado's MIG uses it for DQS.
+    const bool is_diff_out_iobuf =
+            xil_iob->type.in(id_IOBUFDS_DIFF_OUT, id_IOBUFDS_DIFF_OUT_DCIEN, id_IOBUFDS_DIFF_OUT_INTERMDISABLE);
+    bool is_diff_iobuf = xil_iob->type.in(id_IOBUFDS, id_IOBUFDS_DCIEN) || is_diff_out_iobuf;
     bool is_diff_obuf = xil_iob->type.in(id_OBUFDS, id_OBUFTDS);
 
     const bool packs_diff_input = is_diff_ibuf || is_diff_out_ibuf || is_diff_iobuf;
@@ -316,11 +320,12 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         // IOBUFDS_DCIEN has the same two receivers, with nothing on OB, and
         // its IBUFDISABLE goes to both.
         const bool dcien_disables_input = has_dcien && xil_iob->getPort(id_IBUFDISABLE) != nullptr;
-        const bool has_complement = is_diff_out_ibuf || dcien_disables_input;
+        const bool has_complement = is_diff_out_ibuf || is_diff_out_iobuf || dcien_disables_input;
         if (has_complement) {
             // IOB18 INBUF_DCIEN has IBUFDISABLE and no INTERMDISABLE port.
             // Dropping the port would build a buffer that ignores it.
-            const bool hp_interm_unsupported = is_iob18 && xil_iob->type == id_IBUFDS_DIFF_OUT_INTERMDISABLE;
+            const bool hp_interm_unsupported =
+                    is_iob18 && xil_iob->type.in(id_IBUFDS_DIFF_OUT_INTERMDISABLE, id_IOBUFDS_DIFF_OUT_INTERMDISABLE);
             if (hp_interm_unsupported)
                 log_error("%s '%s' has no packer on a high-performance bank: the IOB18 input buffer has no "
                           "INTERMDISABLE port.\n",
@@ -462,12 +467,15 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
             inv->attrs[id_X_IOB_SITE_TYPE] = std::string("IOB33S");
         }
 
-        bool has_dci = xil_iob->type.in(id_IOBUFDS_DCIEN, id_IOBUFDSE3);
+        bool has_dci = xil_iob->type.in(id_IOBUFDS_DCIEN, id_IOBUFDS_DIFF_OUT_DCIEN, id_IOBUFDSE3);
+        // the tristate of each half: one T, or a DIFF_OUT's TM (P) and TS (N)
+        NetInfo *t_p = is_diff_out_iobuf ? xil_iob->getPort(ctx->id("TM")) : xil_iob->getPort(id_T);
+        NetInfo *t_n = is_diff_out_iobuf ? xil_iob->getPort(ctx->id("TS")) : xil_iob->getPort(id_T);
 
         CellInfo *obuf_p = insert_obuf(
                 int_name(xil_iob->name, is_diff_obuf ? "P" : "OBUFTDS$subcell$P"),
                 (is_diff_iobuf || (xil_iob->type == id_OBUFTDS)) ? (has_dci ? id_OBUFT_DCIEN : id_OBUFT) : id_OBUF,
-                xil_iob->getPort(id_I), pad_p_net, xil_iob->getPort(id_T));
+                xil_iob->getPort(id_I), pad_p_net, t_p);
 
         if (is_iob18) {
             ctx->bindBel(uarch->get_site_bel(site_p, ctx->id("IOB18M.OUTBUF_DCIEN")), obuf_p, STRENGTH_LOCKED);
@@ -481,7 +489,7 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         CellInfo *obuf_n = insert_obuf(
                 int_name(xil_iob->name, is_diff_obuf ? "N" : "OBUFTDS$subcell$N"),
                 (is_diff_iobuf || (xil_iob->type == id_OBUFTDS)) ? (has_dci ? id_OBUFT_DCIEN : id_OBUFT) : id_OBUF,
-                inv_i, pad_n_net, xil_iob->getPort(id_T));
+                inv_i, pad_n_net, t_n);
 
         if (is_iob18) {
             ctx->bindBel(uarch->get_site_bel(site_n, ctx->id("IOB18S.OUTBUF_DCIEN")), obuf_n, STRENGTH_LOCKED);
@@ -539,9 +547,24 @@ void XC7Packer::pack_io()
             npnr_io.push_back(ci);
     }
     std::vector<std::pair<CellInfo *, PortRef>> pad_and_buf;
+    int unread_inputs = 0;
     for (auto ci : npnr_io) {
+        // An input bit nothing reads, with no buffer: Vivado removes the IBUF of an unused input bit (a netlist it
+        // writes from its checkpoint has the bus port, and buffers on the bits it uses only), and the pin is not
+        // in the bitstream.  Yosys gives every bit a buffer, so this is new only for such netlists.
+        NetInfo *o = ci->type == ctx->id("$nextpnr_ibuf") ? ci->getPort(id_O) : nullptr;
+        const bool unread_input = ci->type == ctx->id("$nextpnr_ibuf") && (o == nullptr || o->users.empty());
+        if (unread_input) {
+            log_info("    IO port '%s' reads nothing and has no buffer: left out\n", ctx->nameOf(ci));
+            ci->disconnectPort(id_O);
+            packed_cells.insert(ci->name);
+            ++unread_inputs;
+            continue;
+        }
         pad_and_buf.push_back(insert_pad_and_buf(ci));
     }
+    if (unread_inputs)
+        log_info("   %d input port(s) left out: nothing reads them\n", unread_inputs);
     flush_cells();
     pool<BelId> used_io_bels;
     dict<std::string, std::string> io_bel_owner; // bel name -> IO cell name
@@ -1475,6 +1498,27 @@ void XC7Packer::pack_iologic()
     log_info("Packing IOLOGIC...\n");
     pack_iob_ffs();
     dict<IdString, BelId> iodelay_to_io;
+    // The I/O logic's flip-flop has one set/reset pin, SR, which both an IDDR's or ODDR's S and R become: one of them
+    // tied low is no set or reset at all (Xilinx's DDR3 PHY ties S of its DQS phase detector so) and is dropped, so
+    // the other is the one SR carries.  Both driven is a cell the site cannot be.
+    {
+        const IdString gnd = ctx->id("$PACKER_GND_NET");
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (!ci->type.in(id_IDDR, id_ODDR))
+                continue;
+            NetInfo *set = ci->getPort(id_S), *reset = ci->getPort(id_R);
+            if (set == nullptr || reset == nullptr)
+                continue;
+            const bool set_idle = set->name == gnd, reset_idle = reset->name == gnd;
+            if (!set_idle && !reset_idle)
+                log_error("%s '%s' drives both S and R; its site's flip-flop has one set/reset pin.\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci));
+            const IdString drop = set_idle ? id_S : id_R;
+            ci->disconnectPort(drop);
+            ci->ports.erase(drop);
+        }
+    }
     dict<IdString, XFormRule> iologic_rules;
 
     // IDDR
@@ -1662,6 +1706,19 @@ void XC7Packer::pack_iologic()
                 bool q_disconnected = !q || q->users.empty();
                 bool ofb_disconnected = !ofb || ofb->users.empty();
                 if (q_disconnected && ofb_disconnected) {
+                    // Only the byte group's tristate (TBYTEOUT, read by the other OLOGICs' TBYTEIN): Xilinx's DDR3
+                    // PHY makes one such OSERDES per byte lane, in the lane's TBYTESRC OLOGIC.  No pad anchors it;
+                    // with a reference placement (-o preplaced) it goes where the reference has it.
+                    NetInfo *tbyteout = ci->getPort(ctx->id("TBYTEOUT"));
+                    const bool drives_tbyte = tbyteout != nullptr && !tbyteout->users.empty();
+                    auto ref = ci->attrs.find(id_BEL);
+                    BelId ref_bel = ref == ci->attrs.end() ? BelId() : ctx->getBelByNameStr(ref->second.as_string());
+                    if (drives_tbyte && ref_bel != BelId() && ctx->checkBelAvail(ref_bel)) {
+                        log_info("   binding tristate-byte output SERDES cell '%s' to bel '%s'\n", ctx->nameOf(ci),
+                                 ctx->nameOfBel(ref_bel));
+                        ctx->bindBel(ref_bel, ci, STRENGTH_LOCKED);
+                        continue;
+                    }
                     log_error("%s '%s' has disconnected OQ/OFB output ports\n", ci->type.c_str(ctx), ctx->nameOf(ci));
                 }
                 BelId io_bel;

@@ -424,6 +424,19 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                                 (site_pin_timing(ch, [pin, s.pin(f"{swn[0]}")], lut_stub_arc(ch)) if site_pins_timed else
                                 (f"LUTRT{i}" if TIMING_CAL is not None and "lut_pin" in TIMING_CAL else "SITE_NULL"))
                         )
+                    # A constant from an idle LUT (INIT all 0 or all 1, no input), into the same O6 wire: Vivado
+                    # ties off this way from any free position, its GLOBAL_LOGIC0/1 starting at a slice output. One
+                    # constant pseudo-pip per position and value, from a tile wire the router takes as the
+                    # constant (const_value); bit 0 of the config is the value.
+                    if i == 1:
+                        for val, cname in ((0, "CLB_LUT_GND"), (1, "CLB_LUT_VCC")):
+                            if not tt.has_wire(cname):
+                                cw = tt.create_wire(cname, "GND" if val == 0 else "VCC",
+                                                    const_value="GND" if val == 0 else "VCC")
+                                cw.flags = -1 # a tile wire, not a site wire
+                            add_pip(cname, lookup_site_wire(o6), pip_class=PipClass.CONST_DRIVER,
+                                    pip_config=(rt_config & ~0xFF) | val, site_key=(s.index << 8),
+                                    timing="SITE_NULL")
 
                     return
 

@@ -31,6 +31,9 @@ with open(sys.argv[3],"w") as o:
         # a plain flip-flop in the I/O logic (IOB=TRUE, here or on the port): the packer puts it in the pad's site
         if t in ("FDRE","FDCE","FDSE","FDPE") and re.match(r"(OLOGIC_X\d+Y\d+/OUTFF|ILOGIC_X\d+Y\d+/IFF)$",b):
             o.write(l); n+=1; kept[t+" in I/O logic"]+=1; continue
+        # an OSERDES that drives only its byte group's tristate (TBYTEOUT): no pad gives the packer its site
+        if t=="OSERDESE2" and b.endswith("/OSERDESE2") and not any(cells[c]["connections"].get(p) for p in ("OQ","OFB","TQ")):
+            o.write(l); n+=1; kept[t+" (TBYTEOUT only)"]+=1; continue
         if not re.match(r"(SLICE|RAMB36|RAMB18|DSP48|BUFGCTRL|MMCME2_ADV|PLLE2_ADV)_X",b): bad["site "+b.split("_X")[0]]+=1; continue
         if not ok(t,b.split("/")[1]): bad[t+" on "+re.sub("^[A-D]","",b.split("/")[1])]+=1; continue
         if t in CLOCK_BEL:

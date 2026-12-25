@@ -402,6 +402,73 @@ void XilinxPacker::pack_dram()
                 z--;
                 packed_cells.insert(cell->name);
             }
+        } else if (cs.memtype == id_RAM32X1S) {
+            // A 32-deep single-port memory: one LUT each, A6 held.  With a reference placement (-o preplaced) each
+            // goes to the LUT the reference names, as the RAMS32 Vivado makes of it (the 6LUT or 5LUT of any
+            // position, data on DI2 or DI1); otherwise as a RAM64X1S with A6 low, four to a slice.
+            auto ref_lut = [&](const CellInfo *c) -> std::tuple<std::string, int, bool> {
+                auto f = c->attrs.find(id_BEL);
+                if (f == c->attrs.end())
+                    return {"", -1, false};
+                std::string b = f->second.as_string();
+                auto dot = b.rfind('.');
+                if (dot == std::string::npos || b.size() < dot + 6 || b.compare(b.size() - 3, 3, "LUT") != 0)
+                    return {"", -1, false};
+                return {b.substr(0, dot), b[dot + 1] - 'A', b[dot + 2] == '5'};
+            };
+            bool ref = !group.second.empty();
+            for (auto cell : group.second)
+                ref &= std::get<0>(ref_lut(cell)) != "";
+            std::vector<NetInfo *> waddr(cs.wa.begin(), cs.wa.begin() + std::min<size_t>(cs.wa.size(), 5));
+            if (ref) {
+                std::stable_sort(group.second.begin(), group.second.end(), [&](const CellInfo *a, const CellInfo *b) {
+                    auto ra = ref_lut(a), rb = ref_lut(b);
+                    if (std::get<0>(ra) != std::get<0>(rb))
+                        return std::get<0>(ra) < std::get<0>(rb);
+                    if (std::get<1>(ra) != std::get<1>(rb))
+                        return std::get<1>(ra) > std::get<1>(rb);
+                    return std::get<2>(ra) < std::get<2>(rb);
+                });
+                std::string cur_site;
+                CellInfo *base = nullptr;
+                for (auto cell : group.second) {
+                    auto [site, letter, o5] = ref_lut(cell);
+                    if (site != cur_site) {
+                        cur_site = site;
+                        base = nullptr;
+                    }
+                    NetInfo *o = cell->getPort(id_O);
+                    cell->disconnectPort(id_O);
+                    CellInfo *sp = create_dram32_lut(cell->name.str(ctx) + "/SP", base, cs, waddr, cell->getPort(id_D),
+                                                     o, o5, letter, cell);
+                    if (cell->params.count(id_INIT))
+                        sp->params[id_INIT] = cell->params[id_INIT];
+                    if (base == nullptr)
+                        base = sp;
+                    packed_cells.insert(cell->name);
+                }
+                continue;
+            }
+            int z = height - 1;
+            CellInfo *base = nullptr;
+            std::vector<NetInfo *> address = waddr;
+            address.push_back(ctx->nets[ctx->id("$PACKER_GND_NET")].get());
+            for (auto cell : group.second) {
+                if (z < 0) {
+                    z = height - 1;
+                    base = nullptr;
+                }
+                NetInfo *o = cell->getPort(id_O);
+                cell->disconnectPort(id_O);
+                CellInfo *ram = create_dram_lut(cell->name.str(ctx) + "/SP", base, cs, address, cell->getPort(id_D), o,
+                                                z, cell);
+                if (cell->params.count(id_INIT))
+                    ram->params[id_INIT] = cell->params[id_INIT];
+                if (base == nullptr)
+                    base = ram;
+                z--;
+                packed_cells.insert(cell->name);
+            }
         } else if (cs.memtype == id_RAM32X1D) {
             int z = (height - 1);
             CellInfo *base = nullptr;

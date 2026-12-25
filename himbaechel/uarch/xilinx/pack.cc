@@ -19,7 +19,9 @@
 
 #include "pack.h"
 #include <algorithm>
+#include <boost/algorithm/string.hpp>
 #include <boost/optional.hpp>
+#include <fstream>
 #include <iterator>
 #include <queue>
 #include <unordered_map>
@@ -699,6 +701,28 @@ void XilinxPacker::pair_luts()
 
 bool XilinxPacker::is_constrained(const CellInfo *cell) { return cell->cluster != ClusterId(); }
 
+// -o lut-routethru-ref: the MUXF7 inputs the reference feeds through a LUT of the F7's own slice, "<muxf7>$<port>"
+// (its "<cell>\tI0|I1\t<site>/<bel>\t<pin>" lines).  The LUT that drives such an input sits in another slice.
+static const pool<std::string> &muxf7_routethru_ref(Context *ctx)
+{
+    static pool<std::string> inputs;
+    static bool read = false;
+    if (read)
+        return inputs;
+    read = true;
+    if (!ctx->args.options.count("lut-routethru-ref"))
+        return inputs;
+    std::ifstream in(ctx->args.options.at("lut-routethru-ref").as<std::string>());
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        boost::split(f, line, boost::is_any_of("\t"));
+        if (f.size() >= 4 && (f[1] == "I0" || f[1] == "I1"))
+            inputs.insert(f[0] + "$" + f[1]);
+    }
+    return inputs;
+}
+
 void XilinxPacker::legalise_muxf_tree(CellInfo *curr, std::vector<CellInfo *> &mux_roots, pool<IdString> &seen_leaves)
 {
     if (curr->type.str(ctx).substr(0, 3) == "LUT")
@@ -708,8 +732,9 @@ void XilinxPacker::legalise_muxf_tree(CellInfo *curr, std::vector<CellInfo *> &m
         if (pn == nullptr || pn->driver.cell == nullptr)
             continue;
         if (curr->type == id_MUXF7) {
+            const bool ref_feeds_through = muxf7_routethru_ref(ctx).count(curr->name.str(ctx) + "$" + p.str(ctx)) > 0;
             if (pn->driver.cell->type.str(ctx).substr(0, 3) != "LUT" || is_constrained(pn->driver.cell) ||
-                seen_leaves.count(pn->driver.cell->name)) {
+                seen_leaves.count(pn->driver.cell->name) || ref_feeds_through) {
                 PortRef pr;
                 pr.cell = curr;
                 pr.port = p;
@@ -2017,6 +2042,12 @@ void XilinxImpl::pack()
                 ctx->settings[key] = Property(std::string("1.0"));
         }
     }
+    // IDELAYE2_FINEDELAY (Xilinx's DDR3 PHY reads DQ through it) is an IDELAYE2 with the fine-delay inputs IFDLY[2:0]:
+    // the high-performance banks' delay site is that one site type, so it packs and places as an IDELAYE2, its IFDLY
+    // pins routed to the site's.  fasm.cc says when the fine delay itself cannot be written.
+    for (auto &cell : ctx->cells)
+        if (cell.second->type == ctx->id("IDELAYE2_FINEDELAY"))
+            cell.second->type = id_IDELAYE2;
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site
     // primitives leave a pinned cell's site alone.

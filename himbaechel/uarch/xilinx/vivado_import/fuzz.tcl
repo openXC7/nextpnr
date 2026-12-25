@@ -1,4 +1,4 @@
-# Differential fuzz on Vivado's own route of the Lumiere GPU system, for the pips prjxray has no bits for.
+# Differential fuzz on Vivado's own route of a design, for the pips prjxray has no bits for.
 # Each step re-routes one net by editing its ROUTE string and writes a bitstream; consecutive bitstreams differ
 # in that net's changed pips only.
 #   steps 1..19: a GTX TXDATA net without its IMUX_DELAY node (the direct IMUX -> IMUX_OUT leg)

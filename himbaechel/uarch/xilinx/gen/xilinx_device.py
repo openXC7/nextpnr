@@ -369,6 +369,15 @@ def import_device(fabricname, prjxray_root, metadata_root):
         if sitetype not in site_type_cache:
             sd = SiteData(sitetype)
             sp = metadata_root + "/site_type_" + sitetype + ".json"
+            if not os.path.exists(sp):
+                # A site type one family's meta lacks is the same in another 7-series family's (the XADC: virtex7 has
+                # none, artix7's is the same site, its MONITOR_BOT tile the same pips and segbits)
+                fam = os.path.basename(os.path.normpath(metadata_root))
+                for other in ("artix7", "kintex7", "zynq7", "virtex7", "spartan7"):
+                    alt = os.path.join(os.path.dirname(os.path.normpath(metadata_root)), other, "site_type_" + sitetype + ".json")
+                    if other != fam and sitetype == "XADC" and os.path.exists(alt):
+                        sp = alt
+                        break
             if os.path.exists(sp):
                 with open(sp, "r") as jf:
                     sj = json.load(jf)

@@ -438,6 +438,58 @@ TEST_F(XilinxFasmVirtex7Test, lvcmos18_at_12_ma_writes_only_rows_its_bank_has)
     EXPECT_EQ(fasm.find("RIOB18_X312Y8.IOB_Y0.LVCMOS18.DRIVE.I12_I8"), std::string::npos) << fasm;
 }
 
+// A DSP48E1 on the first DSP bel of the device
+static CellInfo *add_dsp(Context *ctx)
+{
+    CellInfo *dsp = ctx->createCell(ctx->id("dsp"), id_DSP48E1_DSP48E1);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_dsp = ctx->getBelType(bel) == id_DSP48E1_DSP48E1;
+        if (is_dsp) {
+            ctx->bindBel(bel, dsp, STRENGTH_LOCKED);
+            break;
+        }
+    }
+    NPNR_ASSERT(dsp->bel != BelId());
+    return dsp;
+}
+
+// The AREG_<n> and BREG_<n> features of the FASM, in the order it has them
+static std::vector<std::string> written_input_registers(const std::string &fasm)
+{
+    std::vector<std::string> features;
+    std::stringstream lines(fasm);
+    for (std::string line; std::getline(lines, line);) {
+        const std::string feature = line.substr(line.rfind('.') + 1);
+        const bool is_input_register = feature.rfind("AREG_", 0) == 0 || feature.rfind("BREG_", 0) == 0;
+        if (is_input_register)
+            features.push_back(feature);
+    }
+    return features;
+}
+
+// One register on A or B, the default, wrote no feature at all. Vivado sets a bit for it.
+TEST_F(XilinxFasmTest, a_dsp_with_one_input_register_writes_areg_1_and_breg_1)
+{
+    CellInfo *dsp = add_dsp(ctx);
+    EXPECT_EQ(written_input_registers(write_fasm()), (std::vector<std::string>{"AREG_1", "BREG_1"}));
+    for (int n : {0, 1, 2}) {
+        dsp->params[ctx->id("AREG")] = Property(n, 32);
+        dsp->params[ctx->id("BREG")] = Property(2 - n, 32);
+        EXPECT_EQ(written_input_registers(write_fasm()),
+                  (std::vector<std::string>{"AREG_" + std::to_string(n), "BREG_" + std::to_string(2 - n)}));
+    }
+}
+
+// The Virtex-7 database has rows for 0 and 2 only.
+TEST_F(XilinxFasmVirtex7Test, a_dsp_writes_only_the_input_register_rows_its_database_has)
+{
+    CellInfo *dsp = add_dsp(ctx);
+    EXPECT_EQ(written_input_registers(write_fasm()), std::vector<std::string>{});
+    dsp->params[ctx->id("AREG")] = Property(0, 32);
+    dsp->params[ctx->id("BREG")] = Property(2, 32);
+    EXPECT_EQ(written_input_registers(write_fasm()), (std::vector<std::string>{"AREG_0", "BREG_2"}));
+}
+
 // LVCMOS15 outputs of a Virtex-7, one pin of each kind of HP tile: at 12 mA each writes its own drive row, and at
 // another strength the grouped one.
 class XilinxFasmVirtex7Lvcmos15Test : public XilinxFasmTest
@@ -1090,4 +1142,69 @@ TEST_F(XilinxFasmStepdownTest, every_pad_of_a_low_voltage_bank_is_stepped_down)
     EXPECT_NE(fasm.find(bank_15), std::string::npos) << fasm;
     EXPECT_NE(fasm.find(b13), std::string::npos) << fasm;
     EXPECT_NE(fasm.find(a11), std::string::npos) << fasm;
+}
+
+// A GTXE2_COMMON on an xc7k160t, with the parameters each test gives it.
+class XilinxFasmKintex7GtxTest : public XilinxFasmTest
+{
+  protected:
+    void SetUp() override
+    {
+        init_share_dirname();
+        chipArgs.device = "xc7k160tffg676-2";
+        ctx = new Context(chipArgs);
+        ctx->uarch->init(ctx);
+        ctx->late_init();
+        xil = reinterpret_cast<XilinxImpl *>(ctx->uarch.get());
+    }
+
+    CellInfo *add_common()
+    {
+        CellInfo *common = ctx->createCell(ctx->id("common"), id_GTXE2_COMMON);
+        for (BelId bel : ctx->getBels()) {
+            const bool is_common = ctx->getBelType(bel) == id_GTXE2_COMMON;
+            if (is_common) {
+                ctx->bindBel(bel, common, STRENGTH_LOCKED);
+                break;
+            }
+        }
+        NPNR_ASSERT(common->bel != BelId());
+        return common;
+    }
+
+    // What the FASM gives a feature of the GTXE2_COMMON: its bits, "1" for a single bit that is set, "" for no line
+    std::string written(const std::string &feature) const
+    {
+        const std::string fasm = write_fasm(), key = ".GTXE2_COMMON." + feature;
+        const size_t at = fasm.find(key);
+        if (at == std::string::npos)
+            return "";
+        const std::string rest = fasm.substr(at + key.size(), fasm.find('\n', at) - at - key.size());
+        const size_t bits_at = rest.find("'b");
+        return bits_at == std::string::npos ? "1" : rest.substr(bits_at + 2);
+    }
+};
+
+// The parameters an instance leaves out got a lower band QPLL_CFG and dividers of 1; Vivado writes the defaults of the
+// unisim primitive.
+TEST_F(XilinxFasmKintex7GtxTest, an_omitted_qpll_parameter_gets_the_default_of_the_primitive)
+{
+    add_common();
+    EXPECT_EQ(written("QPLL_CFG[26:0]"), "000011010000000000110000001");
+    EXPECT_EQ(written("QPLL_REFCLK_DIV[4:0]"), "00000");
+    EXPECT_EQ(written("QPLL_FBDIV[9:0]"), "0000000000");
+    EXPECT_EQ(written("QPLL_FBDIV_RATIO[0]"), "");
+}
+
+TEST_F(XilinxFasmKintex7GtxTest, a_qpll_parameter_that_is_given_is_written)
+{
+    CellInfo *common = add_common();
+    common->params[ctx->id("QPLL_CFG")] = Property(0x06801C1, 27);
+    common->params[ctx->id("QPLL_REFCLK_DIV")] = Property(1, 32);
+    common->params[ctx->id("QPLL_FBDIV")] = Property(0b0101110000, 10);
+    common->params[ctx->id("QPLL_FBDIV_RATIO")] = Property(1, 1);
+    EXPECT_EQ(written("QPLL_CFG[26:0]"), "000011010000000000111000001");
+    EXPECT_EQ(written("QPLL_REFCLK_DIV[4:0]"), "10000");
+    EXPECT_EQ(written("QPLL_FBDIV[9:0]"), "0101110000");
+    EXPECT_EQ(written("QPLL_FBDIV_RATIO[0]"), "1");
 }

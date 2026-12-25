@@ -670,7 +670,8 @@ void XilinxImpl::apply_vivado_routes()
                     WireId u = ctx->getPipSrcWire(p);
                     if (u == WireId() || came.count(u))
                         continue;
-                    if (site_only && ctx->getBoundWireNet(u) != ni && !is_site_wire(u))
+                    // (a tile's own constant wire is a source for a constant net, a LUT tie-off's)
+                    if (site_only && ctx->getBoundWireNet(u) != ni && !is_site_wire(u) && !is_const_source(u))
                         continue;
                     if (!ctx->checkPipAvailForNet(p, ni))
                         continue;

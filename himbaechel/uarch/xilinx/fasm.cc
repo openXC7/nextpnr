@@ -304,6 +304,8 @@ struct FasmBackend
     }
 
     dict<std::pair<int, int>, unsigned> lut_route_throughs;
+    // LUT tie-offs (PIP_CONST_DRIVER): the position's constant, 0 or 1
+    dict<std::pair<int, int>, unsigned> lut_consts;
 
     dict<IdString, pool<IdString>> invertible_pins;
 
@@ -986,6 +988,21 @@ struct FasmBackend
                 write_vector("INIT[63:0]", rt_init);
                 pop();
             }
+            // a tie-off: INIT all 1 for VCC; all 0 for GND, the unprogrammed LUT, writes nothing
+            auto found_const = lut_consts.find(std::make_pair(tile, half * 4 + i));
+            if (found_const != lut_consts.end()) {
+                std::string lutname = stringf("%cLUT", "ABCD"[i]);
+                const bool lut_has_cell = lts && (lts->cells[(half << 6) | (i << 4) | BEL_6LUT] != nullptr ||
+                                                  lts->cells[(half << 6) | (i << 4) | BEL_5LUT] != nullptr);
+                if (lut_has_cell || found_rt != lut_route_throughs.end())
+                    log_error("%s.%s.%s is a constant driver and holds a cell or a route-through.\n", tname.c_str(),
+                              get_half_name(half, is_mtile).c_str(), lutname.c_str());
+                if (found_const->second) {
+                    push(lutname);
+                    write_vector("INIT[63:0]", std::vector<bool>(64, true));
+                    pop();
+                }
+            }
         }
         const bool tile_has_no_cells = !lts;
         if (tile_has_no_cells) {
@@ -1109,6 +1126,12 @@ struct FasmBackend
                 const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
                 const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
                 unsigned pip_type = pip_data.flags;
+                if (pip_type == PIP_CONST_DRIVER) {
+                    lut_consts[std::make_pair(pip.tile, int((extra_data.pip_config >> 8) & 0xF))] =
+                            extra_data.pip_config & 1;
+                    used_logic_tiles.insert(pip.tile);
+                    continue;
+                }
                 if (pip_type != PIP_LUT_ROUTETHRU)
                     continue;
                 unsigned lut_idx = (extra_data.pip_config >> 8);
@@ -2381,6 +2404,12 @@ struct FasmBackend
             write_int_vector("ZIDELAY_VALUE[4:0]", int_or_default(ci->params, id_IDELAY_VALUE, 0), 5, true);
             write_bit("IS_DATAIN_INVERTED", bool_or_default(ci->params, id_IS_DATAIN_INVERTED, false));
             write_bit("IS_IDATAIN_INVERTED", bool_or_default(ci->params, id_IS_IDATAIN_INVERTED, false));
+            // an IDELAYE2_FINEDELAY's FINEDELAY: prjxray has no bit for ADD_DLY, so the fine delay (IFDLY) is left out
+            const std::string finedelay = str_or_default(ci->params, ctx->id("FINEDELAY"), "BYPASS");
+            if (finedelay != "BYPASS")
+                log_warning("%s: FINEDELAY=%s has no bit in prjxray's database; written as BYPASS, the IFDLY fine "
+                            "delay is not in the bitstream.\n",
+                            ctx->nameOf(ci), finedelay.c_str());
         } else if (ci->type == id_ODELAYE2_ODELAYE2) {
             write_bit("IN_USE");
             write_bit("CINVCTRL_SEL", boolstr_or_default(ci->params, id_CINVCTRL_SEL, false));
@@ -3655,22 +3684,23 @@ struct FasmBackend
             write_vector(stringf("ZIS_%s_INVERTED[%d:0]", name.c_str(), width - 1), zinv);
         };
 
-        // value 1 is equivalent to 2, according to UG479
-        // but in real life, Vivado sets AREG_0 is 0,
-        // no bit is 1, and AREG_2 is 2
+        // Vivado sets a bit for each value, 1 included.  The Virtex-7 database
+        // has no AREG_1 or BREG_1 row, and fasm2frames refuses a line it does
+        // not have.
+        const bool one_has_a_row = !device_is_virtex7();
         auto areg = int_or_default(ci->params, ctx->id("AREG"), 1);
-        if (areg == 0 || areg == 2)
+        const bool areg_has_a_row = areg == 0 || areg == 2 || (areg == 1 && one_has_a_row);
+        if (areg_has_a_row)
             write_bit("AREG_" + std::to_string(areg));
 
         auto ainput = str_or_default(ci->params, ctx->id("A_INPUT"), "DIRECT");
         if (ainput == "CASCADE")
             write_bit("A_INPUT[0]");
 
-        // value 1 is equivalent to 2, according to UG479
-        // but in real life, Vivado sets AREG_0 is 0,
-        // no bit is 1, and AREG_2 is 2
+        // As AREG
         auto breg = int_or_default(ci->params, ctx->id("BREG"), 1);
-        if (breg == 0 || breg == 2)
+        const bool breg_has_a_row = breg == 0 || breg == 2 || (breg == 1 && one_has_a_row);
+        if (breg_has_a_row)
             write_bit("BREG_" + std::to_string(breg));
 
         auto binput = str_or_default(ci->params, ctx->id("B_INPUT"), "DIRECT");
@@ -4857,41 +4887,47 @@ struct FasmBackend
         auto common_cfg = int_or_default(ci->params, ctx->id("COMMON_CFG"), 0);
         write_int_vector("COMMON_CFG[31:0]", common_cfg, 32);
 
-        // according to ug476, these attributes contain magic undocumented and reserved wizard values
-        // TODO: check values
-        write_int_vector("QPLL_CFG[26:0]", 0b11010000000000111000001, 27);
-        write_int_vector("QPLL_CLKOUT_CFG[3:0]", 0, 4);
-        write_int_vector("QPLL_COARSE_FREQ_OVRD[5:0]", 0b10000, 6);
+        // The defaults are the primitive's own (unisim GTXE2_COMMON), which is what
+        // Vivado writes for a parameter the instance does not name.
+        auto qpll_cfg = int_or_default(ci->params, ctx->id("QPLL_CFG"), 0x0680181);
+        write_int_vector("QPLL_CFG[26:0]", qpll_cfg, 27);
+        auto qpll_clkout_cfg = int_or_default(ci->params, ctx->id("QPLL_CLKOUT_CFG"), 0);
+        write_int_vector("QPLL_CLKOUT_CFG[3:0]", qpll_clkout_cfg, 4);
+        auto qpll_coarse_freq_ovrd = int_or_default(ci->params, ctx->id("QPLL_COARSE_FREQ_OVRD"), 0b10000);
+        write_int_vector("QPLL_COARSE_FREQ_OVRD[5:0]", qpll_coarse_freq_ovrd, 6);
         auto coarse_freq_ovrd_en = int_or_default(ci->params, ctx->id("QPLL_COARSE_FREQ_OVRD_EN"), 0);
         if (coarse_freq_ovrd_en > 0)
             log_warning("According to UG476, the QPLL_COARSE_FREQ_OVRD_EN attribute must be 0, but it is not. Be sure you know what you are doing.\n");
         write_bit("QPLL_COARSE_FREQ_OVRD_EN[0]", coarse_freq_ovrd_en >= 1);
-        write_int_vector("QPLL_INIT_CFG[23:0]", 0b110, 24);
-        write_int_vector("QPLL_LOCK_CFG[15:0]", 0b10000111101000, 16);
-        write_int_vector("QPLL_LPF[3:0]", 0b1111, 4);
-        write_int_vector("QPLL_CP[9:0]", 0b11111, 10);
+        auto qpll_init_cfg = int_or_default(ci->params, ctx->id("QPLL_INIT_CFG"), 0x000006);
+        write_int_vector("QPLL_INIT_CFG[23:0]", qpll_init_cfg, 24);
+        auto qpll_lock_cfg = int_or_default(ci->params, ctx->id("QPLL_LOCK_CFG"), 0x21E8);
+        write_int_vector("QPLL_LOCK_CFG[15:0]", qpll_lock_cfg, 16);
+        auto qpll_lpf = int_or_default(ci->params, ctx->id("QPLL_LPF"), 0b1111);
+        write_int_vector("QPLL_LPF[3:0]", qpll_lpf, 4);
+        auto qpll_cp = int_or_default(ci->params, ctx->id("QPLL_CP"), 0b11111);
+        write_int_vector("QPLL_CP[9:0]", qpll_cp, 10);
         auto cp_monitor_en = int_or_default(ci->params, ctx->id("QPLL_CP_MONITOR_EN"), 0);
         if (cp_monitor_en > 0)
             log_warning("According to UG476, the QPLL_CP_MONITOR_EN attribute must be 0, but it is not. Be sure you know what you are doing.\n");
         write_bit("QPLL_CP_MONITOR_EN[0]", cp_monitor_en >= 1);
-        write_bit("QPLL_DMONITOR_SEL[0]", 0); // TODO: find real vivado default value
 
-        auto qpll_refclk_div = int_or_default(ci->params, ctx->id("QPLL_REFCLK_DIV"), 1);
+        auto qpll_refclk_div = int_or_default(ci->params, ctx->id("QPLL_REFCLK_DIV"), 2);
         bool invalid_qpll_refclk_div = qpll_refclk_div < 1 || qpll_refclk_div > 4;
         if (invalid_qpll_refclk_div)
             log_error("QPLL_REFCLK_DIV can only range from 1 to 4, but is: %d\n", qpll_refclk_div);
         auto real_qpll_refclk_div = qpll_refclk_div == 1 ? 16 : qpll_refclk_div - 2;
         write_int_vector("QPLL_REFCLK_DIV[4:0]", real_qpll_refclk_div, 5);
 
-        auto qpll_fbdiv = int_or_default(ci->params, ctx->id("QPLL_FBDIV"), 1);
+        auto qpll_fbdiv = int_or_default(ci->params, ctx->id("QPLL_FBDIV"), 0);
         write_int_vector("QPLL_FBDIV[9:0]", qpll_fbdiv, 10);
 
-        auto fbdiv_monitor_en = int_or_default(ci->params, ctx->id("FBDIV_MONITOR_EN"), 0);
+        auto fbdiv_monitor_en = int_or_default(ci->params, ctx->id("QPLL_FBDIV_MONITOR_EN"), 0);
         if (fbdiv_monitor_en > 0)
             log_warning("According to UG476, the QPLL_FBDIV_MONITOR_EN attribute must be 0, but it is 1. Be sure you know what you are doing.\n");
         write_bit("QPLL_FBDIV_MONITOR_EN[0]", fbdiv_monitor_en >= 1);
 
-        auto qpll_fbdiv_ratio = int_or_default(ci->params, ctx->id("QPLL_FBDIV_RATIO"), 1);
+        auto qpll_fbdiv_ratio = int_or_default(ci->params, ctx->id("QPLL_FBDIV_RATIO"), 0);
         if (qpll_fbdiv_ratio > 1)
             log_error("QPLL_FBDIV_ratio can only be 0 or 1, but is: %d\n", qpll_fbdiv_ratio);
         write_bit("QPLL_FBDIV_RATIO[0]", qpll_fbdiv_ratio == 1);

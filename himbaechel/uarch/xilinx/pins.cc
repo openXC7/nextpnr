@@ -377,19 +377,20 @@ void get_tied_pins(Context *ctx, dict<IdString, dict<IdString, bool>> &tied_pins
 
     tied_pins[id_DSP48E1][id_CARRYIN] = false;
 
+    // Vivado ties an open CEAD, CED or CEP to VCC, and the other enables to GND
     tied_pins[id_DSP48E1][id_CEA1] = false;
     tied_pins[id_DSP48E1][id_CEA2] = false;
-    tied_pins[id_DSP48E1][id_CEAD] = false;
+    tied_pins[id_DSP48E1][id_CEAD] = true;
     tied_pins[id_DSP48E1][id_CEALUMODE] = false;
     tied_pins[id_DSP48E1][id_CEB1] = false;
     tied_pins[id_DSP48E1][id_CEB2] = false;
     tied_pins[id_DSP48E1][id_CEC] = false;
     tied_pins[id_DSP48E1][id_CECARRYIN] = false;
     tied_pins[id_DSP48E1][id_CECTRL] = false;
-    tied_pins[id_DSP48E1][id_CED] = false;
+    tied_pins[id_DSP48E1][id_CED] = true;
     tied_pins[id_DSP48E1][id_CEINMODE] = false;
     tied_pins[id_DSP48E1][id_CEM] = false;
-    tied_pins[id_DSP48E1][id_CEP] = false;
+    tied_pins[id_DSP48E1][id_CEP] = true;
     for (int i = 0; i < 30; i++)
         tied_pins[id_DSP48E1][ctx->id("A[" + std::to_string(i) + "]")] = false;
     for (int i = 0; i < 18; i++)

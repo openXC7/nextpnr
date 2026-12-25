@@ -1,51 +1,49 @@
 # Importing Vivado's placement and routing into nextpnr-himbaechel
 
-These tools take Vivado's placement and routing of a netlist from synthgui's mapper and load them into
-nextpnr-himbaechel (xilinx uarch). The result is a baseline that the open placer and router can be measured
-against, and a way to find the cases where nextpnr refuses a placement or route that Vivado finds legal.
+These tools load Vivado's placement and routing of a netlist into nextpnr-himbaechel (xilinx uarch). The result is
+a baseline that the open placer and router can be measured against, and a way to find the cases where nextpnr
+refuses a placement or route that Vivado finds legal. With the routes locked, nextpnr's FASM can be compared bit
+for bit with Vivado's bitstream.
 
 You need:
-- nextpnr-himbaechel with the xilinx uarch from this tree. It provides `-o preplaced`, `-o vivado-routes`, `-o lut-pins`,
-  `-o carry-di-ref` and `-o lut-routethru-ref`, and a chipdb generated from this tree (for the import-only pips).
-- json_drc-portable (jrrk2/json_drc-portable), for the RapidWright jars `rapidwright_dcp2xml.jar` and
-  `rapidwright_dcp2routes.jar` and for `tools/run_vivado_timing_late.sh`.
-- Vivado 2021.1, which is only used to place, to route, and to time.
-- prjxray-db `virtex7/xc7vx485t/tilegrid.json`.
+- nextpnr-himbaechel with the xilinx uarch from this tree, and a chipdb generated from this tree (it marks the
+  import-only pips).
+- RapidWright, to read Vivado's checkpoints: a placement dump (`dcp2xml`: each site's cells, bels and pin
+  assignments, as XML) and a route dump (`dcp2routes`: `<net> TILE/src->TILE/dst`, one pip per line). The
+  scripts below take those two formats.
+- Vivado, to place and route, and to write the EDIF and the bitstream of the routed checkpoint.
+- prjxray-db, for `tilegrid.json` and for decoding bitstreams.
 
-The steps below use the example names of `legend64_tip75`. `B` is `build/synthgui/legend64_tip75` and
-`V` is `$B/vivado_place`.
+The netlist given to nextpnr must be the one Vivado placed, as yosys JSON, so that cells can be matched by name:
+either the JSON that was turned into the EDIF Vivado read (Vivado then runs no opt_design or phys_opt, and every
+cell keeps its name), or a conversion of the EDIF that Vivado writes from its routed checkpoint (`write_edif`),
+after which `constbits.py` gives the constant nets the form yosys uses.
+
+Below, `design.json` is that netlist, `route.dcp` Vivado's routed checkpoint, and `route.xml` / `route.routes` its
+two RapidWright dumps.
 
 ## 1. Place and route with Vivado
 
-```
-vivado -mode batch -source <synthgui>/scripts/vivado_place.tcl -tclargs $B/legend64_vc707.edf synthgui/legend64_tip75_open.xdc $V
-cd $V && vivado -mode batch -source /dev/stdin <<< 'open_checkpoint place.dcp; route_design; write_checkpoint -force route.dcp'
-```
+Any flow that ends in a routed checkpoint will do. Keep cell names stable: with the netlist's own JSON, skip
+opt_design and phys_opt_design; with an EDIF written back from the checkpoint, any flow is fine.
 
-`vivado_place.tcl` runs neither opt_design nor physical synthesis, so every cell keeps its mapper name.
+## 2. Convert the checkpoint
 
-## 2. Convert the checkpoints
-
-Run these with `RAPIDWRIGHT_PATH=<json_drc-portable>/data`.
-
-```
-java -jar lib/rapidwright_dcp2xml.jar    $V/place.dcp $V/place.xml          # also writes place.edif
-java -jar lib/rapidwright_dcp2routes.jar $V/route.dcp $V/route.routes       # "<net> TILE/src->TILE/dst" per pip
-```
+Dump `route.dcp` with RapidWright to `route.xml` (sites, cells, bels, pins) and `route.routes` (the pips of each net).
 
 ## 3. Make nextpnr's input files
 
 ```
-match.py       $V/route.xml $B/legend64_vc707.json $V/route.match.preplaced $B/legend64_vc707.edf
-mkpre.py       $V/route.match.preplaced $B/legend64_vc707.json $V/route.preplaced
-vivroutes2nx.py $V/route.routes tilegrid.json $V/route.vroutes
-ffroutethru.py $V/route.xml $V/route.ffroutethru     # from dcp2xml of route.dcp
+match.py        route.xml design.json route.match.preplaced [design.edf]
+mkpre.py        route.match.preplaced design.json route.preplaced
+vivroutes2nx.py route.routes tilegrid.json route.vroutes
+ffroutethru.py  route.xml route.ffroutethru
 ```
 
 - `match.py` matches Vivado's cells to the netlist's cells by name, allowing for the renaming of registers,
   LUTRAM halves and phys_opt suffixes. Given the EDIF that Vivado read, it first matches registers by the loads
-  they drive. The mapper's EDIF renames a slice of a wide register to `<name>_reg[<n>]` with its own numbering, and
-  a guess from the name alone pinned some registers to a neighbour's bel. Use `route.xml` (from route.dcp), not
+  they drive: an EDIF writer may rename a slice of a wide register to `<name>_reg[<n>]` with its own numbering,
+  and a guess from the name alone pinned some registers to a neighbour's bel. Use `route.xml` (from route.dcp), not
   `place.xml`: Vivado's router reassigns LUT pins, and `lut-pins` needs the final assignment. It writes:
   - `<out>`: one `<cell>\t<site>/<bel>` line per matched cell.
   - `<out base>.routethru`: the LUT route-throughs, `<cell>\t<D|S[k]|DI[k]>\t<site>/<bel>\t<pin>`: a flip-flop's D
@@ -67,15 +65,15 @@ ffroutethru.py $V/route.xml $V/route.ffroutethru     # from dcp2xml of route.dcp
 
 ## 4. Place and route with nextpnr, from Vivado's result
 
-Add these options to the usual nextpnr command line (see `$B/vviv3/nextpnr.sh`), and leave out the hold fix
-(Vivado's route is already free of hold violations):
+Add these options to the usual nextpnr command line, and leave out the hold fix (Vivado's route is already free
+of hold violations):
 
 ```
--o preplaced=$V/route.preplaced -o preplaced-share=1 -o preplaced-why=why.txt -o ff-x-share-5ff=on
--o ff-routethru-ref=$V/route.ffroutethru
--o vivado-routes=$V/route.vroutes -o vivado-routes-why=vr_why.txt
--o lut-pins=$V/route.match.lutpins -o carry-di-ref=$V/route.match.carrydi
--o lut-routethru-ref=$V/route.match.routethru
+-o preplaced=route.preplaced -o preplaced-share=1 -o preplaced-why=why.txt -o ff-x-share-5ff=on
+-o ff-routethru-ref=route.ffroutethru
+-o vivado-routes=route.vroutes -o vivado-routes-why=vr_why.txt
+-o lut-pins=route.match.lutpins -o carry-di-ref=route.match.carrydi
+-o lut-routethru-ref=route.match.routethru
 ```
 
 - `ff-routethru-ref` puts a route-through cell (a transparent latch, timed as a wire from D to Q) on each of
@@ -111,15 +109,6 @@ Add these options to the usual nextpnr command line (see `$B/vviv3/nextpnr.sh`),
 - `vivado-routes-why` lists the routes that matched no net, with their roots, the drivers found for them and
   those drivers' load votes. Setting the environment variable `NPNR_VR_DBG=<net>` dumps the wires around one net.
 
-## What is still not imported (Lumiere GPU system, VC707)
-
-Of 2,084,216 sinks, 512,624 are on Vivado's route and 1,571,564 are joined by the short search. 28 are left to the
-router. 13,477 of Vivado's 6,755,009 pips have no counterpart:
-- the CLB `xMUX <- x` and `DMUX <- COUT` pseudo-pips: prjxray's hints, covered by the site routing.
-- GTX `IMUX_DELAY -> IMUX_OUT` (the TXDATA input delay) and `HCLK_CMT_MUX_CLK -> CK_IN` (a GTX clock into the
-  HROW): prjxray had no bits for either, so they were unavailable. The differential fuzz below found them.
-- 7 slice LUT input sinks.
-
 ## Checking the import against Vivado's bitstream
 
 Run nextpnr with `-o vivado-routes-strength=locked`, so the router only finishes what the import left. Then compare
@@ -128,7 +117,7 @@ its FASM with Vivado's bitstream, decoded by prjxray:
 ```
 vivado -mode batch -source /dev/stdin <<< 'open_checkpoint route.dcp; set_property BITSTREAM.GENERAL.COMPRESS FALSE [current_design]; write_bitstream -force vivado.bit'
 bit2fasm.py --db-root prjxray-db/virtex7 --part xc7vx485tffg1761-2 --bitread bitread --canonical vivado.bit > vivado.fasm
-fasmdiff.py vivado.fasm chip_top.fasm diff.txt
+fasmdiff.py vivado.fasm nextpnr.fasm diff.txt
 ```
 
 `fasmdiff.py` expands both into single-bit features and counts the differences by tile type and feature kind.
@@ -153,25 +142,30 @@ Check the result by decoding Vivado's bitstream again with the new database: the
 unknown. This is how the GTX interface delay legs and the HCLK_CMT_L `CK_IN <- MUX_CLK` pips were added to
 prjxray-db.
 
-## 5. Time the result with Vivado
+## Status
 
-```
-source /opt/Xilinx/Vivado/2021.1/settings64.sh
-TILEGRID=tilegrid.json bash <json_drc-portable>/tools/run_vivado_timing_late.sh \
-    $B/vviv3/legend64_vc707_routed.json $B/vviv3/legend64_vc707.fasm $B/legend64_vc707.json legend64_vc707 \
-    synthgui/legend64_tip75_timing.xdc $B/vtime/vviv3
-```
+Tested on xc7vx485t (VC707) with routed checkpoints from Vivado 2020.1–2021.1, the routes locked:
 
-The core clock is the line `CLOCK u_litedram.main_clkout1` (clk_sys). The `_late` script runs
-report_route_status last: on these checkpoints it can crash Vivado after the timing has been written.
+| Design | Refused placements | Sinks left to the router | Result |
+|---|---|---|---|
+| Lumiere SoC, 90 MHz | 0 | 0 of 2.25 M | boots Linux on the board, with HDMI |
+| HDMI test card | 0 | 0 of 9,122 | picture on the board |
+| z86 PC (two builds) | 0 | 3 and 9 | FASM written |
+| sigil | 0 | 1 | FASM written |
+| Sargantana (two builds) | 0 | 2 and 0 | FASM written |
 
-## Results so far (legend64_tip75, clk_sys, 75 MHz target)
+nextpnr's bitstream of the 90 MHz Lumiere design differs from Vivado's in 16,623 of 19.8 M bits (11,974 set only by
+Vivado, 4,649 only by nextpnr). Most are bits prjxray cannot name (LUTRAM and block RAM configuration); none of them stopped the design working.
 
-| route | nextpnr Fmax | Vivado's timing of the same route |
-|---|---|---|
-| Vivado alone | - | 76.9 MHz |
-| Vivado placement, nextpnr route (vimpjc) | 58.05 MHz | 61.9 MHz |
-| Vivado placement and routes, strong (vviv) | 52.03 MHz | 59.1 MHz |
+What is not supported yet:
 
-Before lut-pins, the import bound 60,804 nets and 1.07 M pips. 5,094 routes found no net, and 15,269 of 293,279
-sinks were left to the router. In the final vviv route, 68% of the pips were Vivado's.
+- Designs with Xilinx's DDR3 memory interface (MIG): its hard PHY (PHASER_IN/OUT_PHY, PHASER_REF, PHY_CONTROL,
+  IN_FIFO, OUT_FIFO) has no bits in prjxray and no packer in nextpnr, so they are not in the tests above.
+- `IDELAYE2_FINEDELAY` places as an IDELAYE2, but prjxray has no bit for `FINEDELAY=ADD_DLY`; nextpnr warns and
+  writes it as BYPASS.
+- A checkpoint with IEEE 1735 encrypted IP: Vivado will not write its netlist.
+- The router still finishes the few sinks the import leaves, so they are routed differently from Vivado.
+
+This needs prjxray-db additions for virtex7, which are not in the upstream database yet: the GTX interface delay legs
+and the HCLK_CMT_L `CK_IN` pips (from the fuzz above), the GTX_COMMON `IBUFDS_GTE2_Y0.IN_USE` bit, and the
+MONITOR_BOT (XADC) segbits, copied from artix7 and checked against two Vivado bitstreams.

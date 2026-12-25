@@ -191,8 +191,9 @@ struct XilinxImpl : HimbaechelAPI
     pool<IdString> vivado_pinned_luts;
     void fit_packer_lut_pins(); // vivado_routes.cc
     bool preplaced_why = false; // -o preplaced-why=<file>
+    // the xilinx_place.cc rule that last made a tile invalid: its line and what it says (-o preplaced-why)
     mutable int last_invalid_line = 0;
-    mutable const char *last_invalid_reason = "?"; // and what it says // xilinx_place.cc line of the rule that last made a tile invalid
+    mutable const char *last_invalid_reason = "?";
 
     // Clusters: a RAMB36E1 cascade chain is placed bel by bel along the
     // chipdb's CASCADEOUT -> CASCADEIN wires; with carry_chains_in_both_slices(),

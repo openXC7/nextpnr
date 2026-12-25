@@ -1159,6 +1159,48 @@ TEST_F(XilinxPackTest, open_carry_inputs_are_tied_low)
     EXPECT_TRUE(reads_ground("m$PACKED_CARRY4$", "DI0"));
 }
 
+// An enable that a DSP48E1 leaves open takes the constant Vivado gives it: VCC for CEAD, CED and CEP, so that ADREG,
+// DREG and PREG load, and GND for the others.  An enable the netlist ties low stays low.
+TEST_F(XilinxPackTest, open_dsp_enables_take_the_constant_vivado_gives_them)
+{
+    CellInfo *open = ctx->createCell(ctx->id("open"), id_DSP48E1);
+    CellInfo *tied_low = ctx->createCell(ctx->id("tied_low"), id_DSP48E1);
+    CellInfo *gnd = ctx->createCell(ctx->id("gnd"), id_GND);
+    gnd->addOutput(id_G);
+    NetInfo *low = ctx->createNet(ctx->id("low"));
+    gnd->connectPort(id_G, low);
+    const std::vector<IdString> high_when_open = {id_CEAD, id_CED, id_CEP};
+    for (IdString ce : high_when_open) {
+        tied_low->addInput(ce);
+        tied_low->connectPort(ce, low);
+    }
+
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_dsps();
+
+    // The constant of a pin: the net it is routed from, or the list of pins tied inside the tile that names it
+    auto constant = [&](CellInfo *ci, IdString pin) -> std::string {
+        NetInfo *net = ci->getPort(pin);
+        if (net != nullptr)
+            return net->name == ctx->id("$PACKER_VCC_NET") ? "VCC" : "GND";
+        const std::string name = " " + pin.str(ctx) + " ";
+        for (std::string c : {"VCC", "GND"}) {
+            const std::string pins = str_or_default(ci->attrs, ctx->id("DSP_" + c + "_PINS"), "") + " ";
+            if (pins.find(name) != std::string::npos)
+                return c;
+        }
+        return "none";
+    };
+    for (IdString ce : high_when_open) {
+        EXPECT_EQ(constant(open, ce), "VCC") << ce.str(ctx);
+        EXPECT_EQ(constant(tied_low, ce), "GND") << ce.str(ctx);
+    }
+    for (IdString ce : {id_CEA1, id_CEA2, id_CEALUMODE, id_CEB1, id_CEB2, id_CEC, id_CECARRYIN, id_CECTRL, id_CEINMODE,
+                        id_CEM})
+        EXPECT_EQ(constant(open, ce), "GND") << ce.str(ctx);
+}
+
 // Two chained CARRY4s, as a netlist instantiates them: c0's CO[3] drives c1's CI.
 static void make_carry4_chain(Context *ctx, XC7Packer &p, int length = 2)
 {

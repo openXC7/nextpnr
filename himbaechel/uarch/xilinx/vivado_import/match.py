@@ -106,9 +106,10 @@ with open(out,"w") as o:
         elif t.startswith("<cell "):
             a=dict(re.findall(r'(\w+)="([^"]*)"',t))
             if "routethru" in a:
-                # a flip-flop or a carry input fed through a LUT (Vivado's route-through):
-                # "<cell>\t<pin>\t<site>/<bel>\t<lut pin>" (the pin D, or the carry's S[k] / DI[k])
-                if (a["type"].startswith("FD") or a["type"]=="CARRY4") and a["bel"].endswith("LUT"):
+                # a flip-flop, a carry input or a MUXF7 input fed through a LUT (Vivado's route-through):
+                # "<cell>\t<pin>\t<site>/<bel>\t<lut pin>" (the pin D, the carry's S[k] / DI[k], or the F7's I0 / I1,
+                # whose LUT is then in another slice)
+                if (a["type"].startswith("FD") or a["type"] in ("CARRY4","MUXF7")) and a["bel"].endswith("LUT"):
                     pm=re.search(r'<pin bel="(A\d)" log="([^"]+)"/>', rt_next(ln))
                     for c in cands(a["name"]):
                         if c in cells:
@@ -148,8 +149,9 @@ with open(out,"w") as o:
                 else:
                     miss[a["type"]]+=1
                 continue
-            # a LUTRAM macro's halves (RAMD64E .../DP, .../SP): nextpnr's packer names them "<macro>/DP", "<macro>/SP"
-            if a["type"].startswith("RAMD") and a["name"].rsplit("/",1)[-1] in ("DP","SP"):
+            # a LUTRAM macro's halves (RAMD64E .../DP, .../SP; a single-port RAM32X1S or RAM64X1S is RAMS32 or
+            # RAMS64E .../SP): nextpnr's packer names them "<macro>/DP", "<macro>/SP"
+            if a["type"].startswith(("RAMD","RAMS")) and a["name"].rsplit("/",1)[-1] in ("DP","SP"):
                 half=a["name"].rsplit("/",1)[-1]
                 for c in cands(a["name"].rsplit("/",1)[0]):
                     if c in cells:
