@@ -67,15 +67,33 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
     // later as an unroutable "Pin 'DI1'/'WE' of bel ... has no associated
     // wire".  A cheap O(16) scan here closes that hole for both the 6LUT
     // and 5LUT bels.  (Port of nextpnr-xilinx arch_place.cc.)
-    if (!is_slicem) {
-        for (int i = 0; i < 8; i++) {
-            auto l6 = get_tags(lts.cells[(i << 4) | BEL_6LUT]);
-            auto l5 = get_tags(lts.cells[(i << 4) | BEL_5LUT]);
-            bool l6_needs_slicem = l6 != nullptr && (l6->lut.is_memory || l6->lut.is_srl);
-            bool l5_needs_slicem = l5 != nullptr && (l5->lut.is_memory || l5->lut.is_srl);
-            if (l6_needs_slicem || l5_needs_slicem)
-                return (last_invalid_line = __LINE__, last_invalid_reason = "memory/SRL LUT in a SLICEL", false);
-        }
+    //  Whether a position is in a SLICEM is a question about its slice, not its tile: a CLBLM tile has one SLICEM, its
+    // first slice (eighths 0-3), and one SLICEL, its second (eighths 4-7).  Asked of the tile, the guard let an SRL or
+    // a LUT-RAM onto a 5LUT of a CLBLM's SLICEL (the 6LUT has its own "upper half" rule below; the 5LUT had none), and
+    // the router then found no wire for its CLK pin.
+    for (int i = 0; i < 8; i++) {
+        const bool in_slicem = is_slicem && i < 4;
+        if (in_slicem)
+            continue;
+        auto l6 = get_tags(lts.cells[(i << 4) | BEL_6LUT]);
+        auto l5 = get_tags(lts.cells[(i << 4) | BEL_5LUT]);
+        bool l6_needs_slicem = l6 != nullptr && (l6->lut.is_memory || l6->lut.is_srl);
+        bool l5_needs_slicem = l5 != nullptr && (l5->lut.is_memory || l5->lut.is_srl);
+        if (l6_needs_slicem || l5_needs_slicem)
+            return (last_invalid_line = __LINE__, last_invalid_reason = "memory/SRL LUT in a SLICEL", false);
+    }
+    // An SRL's pins are named for the LUT it was packed for: one the reference puts in a 5LUT gives Q on O5 and takes
+    // D on DI1 with no A6 (pack_dram), one for a 6LUT gives Q on O6.  Neither may move to the other size: a 6LUT has
+    // no O5 pin for it ("No wire found for port O5"), a 5LUT no O6.  Run unconditionally, as the SLICEM guard is.
+    for (int i = 0; i < 8; i++) {
+        const CellInfo *c6 = lts.cells[(i << 4) | BEL_6LUT];
+        const CellInfo *c5 = lts.cells[(i << 4) | BEL_5LUT];
+        auto t6 = get_tags(c6);
+        auto t5 = get_tags(c5);
+        if (t6 != nullptr && t6->lut.is_srl && c6->getPort(id_O5) != nullptr && c6->getPort(id_O6) == nullptr)
+            return (last_invalid_line = __LINE__, last_invalid_reason = "5LUT-shaped SRL on a 6LUT", false);
+        if (t5 != nullptr && t5->lut.is_srl && c5->getPort(id_O6) != nullptr)
+            return (last_invalid_line = __LINE__, last_invalid_reason = "6LUT-shaped SRL on a 5LUT", false);
     }
     // A 5LUT bel has neither an A6 input nor a second output; a cell there
     // must not use either.  Enforce UNCONDITIONALLY -- the dirty-gated loop
