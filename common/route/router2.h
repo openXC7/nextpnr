@@ -73,6 +73,17 @@ struct Router2Cfg
     // Order the route queue by worst absolute slack rather than by criticality.
     bool slack_order;
 
+    // Critical-arc join rule: delay weight charged when starting from an existing
+    // wire of the net (0 disables the rule), and overuse safeguard patience in
+    // iterations without a new low before dropping the rule (0 disables fallback).
+    float seed_delay_weight = 0.0f;
+    int join_rule_patience = 10;
+
+    // Automatic bounded timing-driven ripup iterations once routing is legal
+    // when timing_driven is active and any arc has slack below the positive
+    // target margin (max(2 * delay_epsilon, 0.25 ns)) (0 disables unless --tmg-ripup).
+    int auto_tmg_ripup_iters = 0;
+
     // Bound on bounding-box growth for congested nets; 0 = unbounded (the
     // historical behaviour).
     int bb_expand_max;

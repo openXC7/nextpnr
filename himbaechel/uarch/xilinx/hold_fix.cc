@@ -1031,11 +1031,14 @@ void XilinxImpl::fixup_hold()
                 ctx->settings[tmg_ripup_key] = Property(0);
                 log_info("Hold-fix: timing ripup off for this repair route.\n");
             }
+            const int saved_auto_tmg_ripup = rcfg.auto_tmg_ripup_iters;
+            rcfg.auto_tmg_ripup_iters = 0;
             pr_window_index_nets(); // the buffers moved sinks to new nets
             {
                 ContextUnlocked unlocked(ctx);
                 router2(ctx, rcfg);
             }
+            rcfg.auto_tmg_ripup_iters = saved_auto_tmg_ripup;
             const bool restore_tmg_ripup = tmg_ripup_is_on;
             if (restore_tmg_ripup)
                 ctx->settings[tmg_ripup_key] = saved_tmg_ripup;

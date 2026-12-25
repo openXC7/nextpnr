@@ -390,6 +390,9 @@ struct Router2
         // Used to add existing routing to the heap
         dict<WireId, float> in_wire_by_loc; // wire->cost
         dict<std::pair<int, int>, pool<WireId>> wire_by_loc;
+        // Per-net memoized delay from src_wire to each already-bound wire (cleared per route_net)
+        dict<WireId, float> wire_delay_cache;
+        std::vector<std::pair<WireId, float>> delay_walk_stack;
     };
 
     bool thread_test_wire(ThreadContext &t, PerWireData &w)
@@ -519,7 +522,7 @@ struct Router2
     }
 
     float score_wire_for_arc(NetInfo *net, store_index<PortRef> user, size_t phys_pin, WireId wire, PipId pip,
-                             float crit_weight)
+                             float crit_weight, bool no_share_discount = false)
     {
         auto &wd = wire_data(wire);
         auto &nd = nets.at(net->udata);
@@ -532,7 +535,8 @@ struct Router2
         int source_uses = 0;
         if (nd.wires.count(wire)) {
             overuse -= 1;
-            source_uses = nd.wires.at(wire).second;
+            if (!no_share_discount)
+                source_uses = nd.wires.at(wire).second;
         }
         float present_cost = 1.0f + overuse * curr_cong_weight * crit_weight;
         if (pip != PipId()) {
@@ -865,9 +869,11 @@ struct Router2
             return;
         std::vector<std::pair<WireId, PipId>> routed_path;
         while (cursor != nd.src_wire) {
-            auto &entry = nd.wires.at(cursor);
-            routed_path.emplace_back(cursor, entry.first);
-            cursor = ctx->getPipSrcWire(entry.first);
+            auto it = nd.wires.find(cursor);
+            if (it == nd.wires.end() || it->second.first == PipId())
+                break;
+            routed_path.emplace_back(cursor, it->second.first);
+            cursor = ctx->getPipSrcWire(it->second.first);
         }
         std::reverse(routed_path.begin(), routed_path.end());
         float cost = 0;
@@ -919,11 +925,22 @@ struct Router2
 
     bool is_tmg_ripup_iter = false, is_tmg_fix_mode = false;
     int tmg_iters = 0;
+    pool<std::pair<int, int>> tmg_ripup_arcs;
 
     bool arc_failed_slack(NetInfo *net, store_index<PortRef> usr_idx)
     {
-        return is_tmg_ripup_iter &&
-               (tmg.get_setup_slack(CellPortKey(net->users.at(usr_idx))) < (2 * ctx->getDelayEpsilon()));
+        if (!is_tmg_ripup_iter)
+            return false;
+        if (is_dedi_const_net(net) || driven_by_clock_resource(net))
+            return false;
+        auto &nd = nets.at(net->udata);
+        const auto &arcs = nd.arcs.at(usr_idx.idx());
+        bool all_pre = !arcs.empty();
+        for (const auto &a : arcs)
+            all_pre &= a.pre_routed;
+        if (all_pre)
+            return false;
+        return tmg_ripup_arcs.count(std::make_pair(net->udata, usr_idx.idx())) != 0;
     }
 
     ArcRouteResult route_arc(ThreadContext &t, NetInfo *net, store_index<PortRef> i, size_t phys_pin, bool is_mt,
@@ -959,8 +976,10 @@ struct Router2
         // We have two modes:
         //     0. starting within a small range of existing routing
         //     1. expanding from all routing
+        const bool fix_arc = is_tmg_fix_mode && arc_failed_slack(net, i);
         int mode = 0;
-        if (is_tmg_fix_mode || net->users.entries() < 4 || nd.wires.empty() || (crit > 0.95) || curr_cong_weight >= 100)
+        if (fix_arc || net->users.entries() < 4 || nd.wires.empty() ||
+            (crit > 0.95f && net->users.entries() <= 128) || curr_cong_weight >= 100)
             mode = 1;
 
         // This records the point where forwards and backwards routing met
@@ -978,30 +997,91 @@ struct Router2
                 std::priority_queue<QueuedWire, std::vector<QueuedWire>, QueuedWire::Greater> new_queue;
                 t.bwd_queue.swap(new_queue);
             }
-            // Unvisit any previously visited wires
+            // Unvisit any previously visited wires and clear stale branch delays
+            // from any earlier arc that modified nd.wires.
             reset_wires(t);
+            if (cfg.seed_delay_weight > 0.0f)
+                t.wire_delay_cache.clear();
 
             ROUTE_LOG_DBG("src_wire = %s -> dst_wire = %s\n", ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire));
 
+            // Critical-arc join rule: starting from an existing wire of a high-fanout
+            // net is charged for the delay already spent reaching that wire from
+            // src_wire during early iterations, steering critical arcs away from
+            // long serpentine branches without ever hard-blocking valid pips in A*.
+            const float seed_weight = (cfg.seed_delay_weight > 0.0f && !const_mode && crit > 0.80f &&
+                                       curr_cong_weight < 8.0f && net->users.entries() <= 512)
+                                              ? cfg.seed_delay_weight * crit * crit
+                                              : 0.0f;
+            auto delay_to = [&](WireId wire) -> float {
+                if (wire == src_wire)
+                    return 0.0f;
+                auto cit = t.wire_delay_cache.find(wire);
+                if (cit != t.wire_delay_cache.end())
+                    return cit->second;
+                t.delay_walk_stack.clear();
+                WireId cursor = wire;
+                float base_d = 0.0f;
+                bool truncated = false;
+                for (int guard = 0; cursor != src_wire; guard++) {
+                    auto it = t.wire_delay_cache.find(cursor);
+                    if (it != t.wire_delay_cache.end()) {
+                        base_d = it->second;
+                        if (base_d < 0.0f)
+                            truncated = true;
+                        break;
+                    }
+                    if (guard >= 1000) {
+                        truncated = true;
+                        break;
+                    }
+                    auto fnd = nd.wires.find(cursor);
+                    if (fnd == nd.wires.end() || fnd->second.first == PipId())
+                        break;
+                    PipId pip = fnd->second.first;
+                    float step = ctx->getDelayNS(ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(cursor).maxDelay());
+                    t.delay_walk_stack.emplace_back(cursor, step);
+                    cursor = ctx->getPipSrcWire(pip);
+                }
+                if (truncated) {
+                    for (auto it2 = t.delay_walk_stack.rbegin(); it2 != t.delay_walk_stack.rend(); ++it2)
+                        t.wire_delay_cache[it2->first] = -1.0f;
+                    return -1.0f;
+                }
+                float acc = base_d;
+                for (auto it2 = t.delay_walk_stack.rbegin(); it2 != t.delay_walk_stack.rend(); ++it2) {
+                    acc += it2->second;
+                    t.wire_delay_cache[it2->first] = acc;
+                }
+                return acc;
+            };
             // Add 'forward' direction startpoints to queue
             auto seed_queue_fwd = [&](WireId wire, float cost = 0) {
                 WireScore base_score;
                 base_score.cost = cost;
+                if (seed_weight > 0.0f && wire != src_wire) {
+                    float d = delay_to(wire);
+                    if (d > 0.0f)
+                        base_score.cost += seed_weight * d;
+                }
                 int wire_idx = wire_index(wire);
                 base_score.togo_cost = get_togo_cost(net, i, wire_idx, dst_wire, false, crit_weight);
                 t.fwd_queue.push(QueuedWire(wire_idx, base_score));
-                set_visited_fwd(t, wire_idx, PipId(), cost);
+                set_visited_fwd(t, wire_idx, PipId(), base_score.cost);
             };
             auto &dst_data = flat_wires.at(dst_wire_idx);
             // Look for nearby existing routing
-            if (!is_tmg_fix_mode) {
+            if (!fix_arc) {
                 for (int dy = -cfg.bb_margin_y; dy <= cfg.bb_margin_y; dy++)
                     for (int dx = -cfg.bb_margin_x; dx <= cfg.bb_margin_x; dx++) {
                         auto fnd = t.wire_by_loc.find(std::make_pair(dst_data.x + dx, dst_data.y + dy));
                         if (fnd == t.wire_by_loc.end())
                             continue;
                         for (WireId wire : fnd->second) {
-                            ROUTE_LOG_DBG("   seeding with %s (cost=%.2f)\n", ctx->nameOfWire(wire), t.in_wire_by_loc.at(wire));
+                            if (!nd.wires.count(wire))
+                                continue;
+                            ROUTE_LOG_DBG("   seeding with %s (cost=%.2f)\n", ctx->nameOfWire(wire),
+                                          t.in_wire_by_loc.at(wire));
                             seed_queue_fwd(wire, t.in_wire_by_loc.at(wire));
                         }
                     }
@@ -1040,11 +1120,11 @@ struct Router2
             while ((backwards_only ? !t.bwd_queue.empty() : (!t.fwd_queue.empty() && !t.bwd_queue.empty())) &&
                    ((!is_bb && midpoint_wire == -1) || iter < toexplore)) {
                 ++iter;
-                const bool time_to_report_progress = (iter % 5000000) == 0;
-                if (time_to_report_progress)
-                    log_warning("route_arc: net %s, %s -> %s: %d iterations (fwd %zu, bwd %zu, bb %d)\n", ctx->nameOf(net),
-                                ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire), iter, t.fwd_queue.size(),
-                                t.bwd_queue.size(), int(is_bb));
+                if ((iter % 5000000) == 0) {
+                    log_warning("route_arc: net %s, %s -> %s: %d iterations (fwd %zu, bwd %zu, bb %d)\n",
+                                ctx->nameOf(net), ctx->nameOfWire(src_wire), ctx->nameOfWire(dst_wire), iter,
+                                t.fwd_queue.size(), t.bwd_queue.size(), int(is_bb));
+                }
                 if (!t.fwd_queue.empty() && !const_mode) {
                     // Explore forwards
                     auto curr = t.fwd_queue.top();
@@ -1071,7 +1151,8 @@ struct Router2
                             WireId next = ctx->getPipDstWire(dh);
                             int next_idx = wire_index(next);
                             WireScore next_score;
-                            next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight);
+                            next_score.cost = curr.score.cost +
+                                              score_wire_for_arc(net, i, phys_pin, next, dh, crit_weight, fix_arc);
                             next_score.togo_cost =
                                     cfg.estimate_weight * get_togo_cost(net, i, next_idx, dst_wire, false, crit_weight);
                             if (was_visited_fwd(next_idx, next_score.cost)) {
@@ -1151,7 +1232,8 @@ struct Router2
                             WireId next = ctx->getPipSrcWire(uh);
                             int next_idx = wire_index(next);
                             WireScore next_score;
-                            next_score.cost = curr.score.cost + score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight);
+                            next_score.cost = curr.score.cost +
+                                              score_wire_for_arc(net, i, phys_pin, next, uh, crit_weight, fix_arc);
                             next_score.togo_cost = const_mode
                                                            ? 0
                                                            : cfg.estimate_weight * get_togo_cost(net, i, next_idx, src_wire,
@@ -1302,15 +1384,25 @@ struct Router2
         t.route_arcs.clear();
         t.wire_by_loc.clear();
         t.in_wire_by_loc.clear();
+        t.wire_delay_cache.clear();
         auto &nd = nets.at(net->udata);
+        bool whole_net_tmg_ripup = false;
+        if (is_tmg_ripup_iter && net->users.entries() <= 64) {
+            for (auto usr : net->users.enumerate()) {
+                if (arc_failed_slack(net, usr.index)) {
+                    whole_net_tmg_ripup = true;
+                    break;
+                }
+            }
+        }
         for (auto usr : net->users.enumerate()) {
             auto &ad = nd.arcs.at(usr.index.idx());
-            bool failed_slack = arc_failed_slack(net, usr.index);
+            bool failed_slack = whole_net_tmg_ripup || arc_failed_slack(net, usr.index);
             for (size_t j = 0; j < ad.size(); j++) {
-                // Ripup failed arcs to start with, but keep a locked binding
+                // Ripup failed arcs to start with, but keep a locked or pre-routed binding
                 // that still reaches the source: it cannot be routed again.
                 // Check if arc is already legally routed
-                const bool locked_to_source = arc_is_locked_to_source(net, usr.index, j);
+                const bool locked_to_source = ad.at(j).pre_routed || arc_is_locked_to_source(net, usr.index, j);
                 const bool keep_existing_route =
                         locked_to_source || (!failed_slack && check_arc_routing(net, usr.index, j));
                 if (keep_existing_route) {
@@ -1367,7 +1459,7 @@ struct Router2
         if (cfg.perf_profile) {
             auto rend = std::chrono::high_resolution_clock::now();
             nets.at(net->udata).total_route_us +=
-                    (std::chrono::duration_cast<std::chrono::microseconds>(rend - rstart).count());
+                    std::chrono::duration_cast<std::chrono::microseconds>(rend - rstart).count();
         }
         return !have_failures;
     }
@@ -1928,22 +2020,28 @@ struct Router2
         return delay;
     }
 
+    void update_net_route_delay(int net)
+    {
+        NetInfo *ni = nets_by_udata.at(net);
+        if (ni == nullptr)
+            return;
+#ifdef ARCH_ECP5
+        if (ni->is_global)
+            return;
+#endif
+        auto &nd = nets.at(net);
+        for (auto usr : ni->users.enumerate()) {
+            delay_t arc_delay = 0;
+            for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
+                arc_delay = std::max(arc_delay, get_route_delay(net, usr.index, j));
+            tmg.set_route_delay(CellPortKey(usr.value), DelayPair(arc_delay));
+        }
+    }
+
     void update_route_delays()
     {
-        for (int net : route_queue) {
-            NetInfo *ni = nets_by_udata.at(net);
-#ifdef ARCH_ECP5
-            if (ni->is_global)
-                continue;
-#endif
-            auto &nd = nets.at(net);
-            for (auto usr : ni->users.enumerate()) {
-                delay_t arc_delay = 0;
-                for (int j = 0; j < int(nd.arcs.at(usr.index.idx()).size()); j++)
-                    arc_delay = std::max(arc_delay, get_route_delay(net, usr.index, j));
-                tmg.set_route_delay(CellPortKey(usr.value), DelayPair(arc_delay));
-            }
-        }
+        for (int net : route_queue)
+            update_net_route_delay(net);
     }
 
     // ---- congestion smoothing ---------------------------------------------
@@ -2022,17 +2120,19 @@ struct Router2
     void restore_net(NetInfo *net, const NetRouteSnapshot &s)
     {
         auto &nd = nets.at(net->udata);
-        // Unwind whatever is bound now.  Ripping the arcs walks each route tree
-        // back to the source; draining any residue afterwards keeps the
-        // per-wire congestion and the per-resource counts falling together,
-        // which is what unbind_pip_internal() exists to do.
-        for (auto usr : net->users.enumerate())
-            for (size_t j = 0; j < nd.arcs.at(usr.index.idx()).size(); j++)
-                ripup_arc(net, usr.index, j);
-        while (!nd.wires.empty()) {
-            WireId w = nd.wires.begin()->first;
-            unbind_pip_internal(nd, store_index<PortRef>(), w);
+        // Unwind whatever is bound now. Drain each wire directly without re-scanning
+        // the hash table via nd.wires.begin() on every reference count decrement.
+        std::vector<std::pair<WireId, int>> cur_wires;
+        cur_wires.reserve(nd.wires.size());
+        for (const auto &w : nd.wires)
+            cur_wires.emplace_back(w.first, w.second.second);
+        for (const auto &wc : cur_wires) {
+            for (int k = 0; k < wc.second; k++)
+                unbind_pip_internal(nd, store_index<PortRef>(), wc.first);
         }
+        for (auto &vec : nd.arcs)
+            for (auto &ad : vec)
+                ad.routed = false;
         // Re-bind exactly the pips that were there, each as many times as it
         // had arcs sharing it, so curr_cong and the resource counts come back
         // to the values the snapshot was taken at.
@@ -2091,8 +2191,31 @@ struct Router2
 
     void restore_all(const dict<int, NetRouteSnapshot> &s)
     {
-        for (auto &kv : s)
-            restore_net(nets_by_udata.at(kv.first), kv.second);
+        for (auto &kv : s) {
+            NetInfo *net = nets_by_udata.at(kv.first);
+            if (net == nullptr)
+                continue;
+            const auto &nd = nets.at(net->udata);
+            if (nd.wires == kv.second.wires) {
+                bool same_arcs = (nd.arcs.size() == kv.second.arcs.size());
+                for (size_t u = 0; same_arcs && u < nd.arcs.size(); u++) {
+                    if (nd.arcs[u].size() != kv.second.arcs[u].size()) {
+                        same_arcs = false;
+                        break;
+                    }
+                    for (size_t j = 0; j < nd.arcs[u].size(); j++)
+                        if (nd.arcs[u][j].routed != kv.second.arcs[u][j].first ||
+                            nd.arcs[u][j].pre_routed != kv.second.arcs[u][j].second) {
+                            same_arcs = false;
+                            break;
+                        }
+                }
+                if (same_arcs)
+                    continue;
+            }
+            restore_net(net, kv.second);
+            update_net_route_delay(kv.first);
+        }
     }
 
     // Release the Arch-level binding.  bind_and_check_all() runs inside the main
@@ -2405,6 +2528,12 @@ struct Router2
         hist_cong_weight = cfg.hist_cong_weight;
         ThreadContext st;
         int iter = 1;
+        int join_best_overuse = std::numeric_limits<int>::max(), join_best_iter = 0;
+        bool has_best_legal = false;
+        float best_legal_wns = -1e9f;
+        float best_legal_tns = -1e9f;
+        dict<int, NetRouteSnapshot> best_legal_snap;
+        int tmg_stall = 0;
 
         std::unique_lock<Context> lock{*ctx};
 
@@ -2412,10 +2541,13 @@ struct Router2
             route_queue.push_back(i);
 
         timing_driven = ctx->setting<bool>("timing_driven");
-        if (ctx->settings.count(ctx->id("router/tmg_ripup")))
+        const bool tmg_ripup_explicit = ctx->settings.count(ctx->id("router/tmg_ripup")) != 0;
+        if (tmg_ripup_explicit)
             timing_driven_ripup = timing_driven && ctx->setting<bool>("router/tmg_ripup");
         else
             timing_driven_ripup = false;
+        const int max_tmg_iters =
+                timing_driven_ripup ? 10 : ((timing_driven && !tmg_ripup_explicit) ? cfg.auto_tmg_ripup_iters : 0);
         log_info("Running main router loop...\n");
         if (timing_driven)
             tmg.run(true);
@@ -2509,22 +2641,178 @@ struct Router2
             if (timing_driven)
                 tmg.run(false);
             is_tmg_ripup_iter = false;
-            if (timing_driven_ripup && tmg_iters < 10 && overused_wires == 0 && overused_resources == 0) {
+            is_tmg_fix_mode = false;
+            tmg_ripup_arcs.clear();
+            if (max_tmg_iters > 0 && overused_wires == 0 && overused_resources == 0) {
+                delay_t min_slack = std::numeric_limits<delay_t>::max();
+                int neg_arcs = 0;
+                // Account for the ~0.15-0.25 ns Elmore RC delay added when fast_pip_delays is disabled
+                // at final timing analysis: polish any arc with fast-delay slack < +0.25 ns.
+                const delay_t target_margin = std::max(2 * ctx->getDelayEpsilon(), ctx->getDelayFromNS(0.25));
+                const float max_valid = 0.5f * float(std::numeric_limits<delay_t>::max());
                 for (size_t i = 0; i < nets_by_udata.size(); i++) {
                     NetInfo *ni = nets_by_udata.at(i);
+                    if (is_dedi_const_net(ni) || driven_by_clock_resource(ni))
+                        continue;
+                    const auto &nd = nets.at(i);
                     for (auto usr : ni->users.enumerate()) {
-                        auto slack = tmg.get_setup_slack(CellPortKey(ni->users.at(usr.index)));
-                        if (slack < 2 * ctx->getDelayEpsilon()) {
-                            failed_nets.insert(i);
+                        const auto &arcs = nd.arcs.at(usr.index.idx());
+                        bool all_pre = !arcs.empty();
+                        for (const auto &a : arcs)
+                            all_pre &= a.pre_routed;
+                        if (all_pre)
+                            continue;
+                        const float slack_f = tmg.get_setup_slack(CellPortKey(ni->users.at(usr.index)));
+                        if (slack_f >= max_valid || slack_f <= -max_valid)
+                            continue;
+                        const delay_t slack = delay_t(slack_f);
+                        if (slack < target_margin) {
+                            min_slack = std::min(min_slack, slack);
                             tns += std::min(ctx->getDelayNS(slack), 0.f);
-                            wns = std::min(wns, ctx->getDelayNS(slack));
-                            ++tmgfail;
+                            ++neg_arcs;
                         }
                     }
                 }
-                ++tmg_iters;
-                is_tmg_ripup_iter = true;
-                is_tmg_fix_mode = true;
+                wns = (neg_arcs > 0) ? ctx->getDelayNS(min_slack) : ctx->getDelayNS(target_margin);
+                const bool better_wns =
+                        !has_best_legal || (wns > best_legal_wns + 0.002f && tns >= best_legal_tns - 0.5f);
+                const bool better_tns =
+                        has_best_legal && wns >= best_legal_wns - 0.002f && tns > best_legal_tns + 0.5f;
+                if (better_wns || better_tns) {
+                    best_legal_wns = wns;
+                    best_legal_tns = tns;
+                    if (neg_arcs > 0 && tmg_iters < max_tmg_iters)
+                        best_legal_snap = snapshot_all();
+                    else
+                        best_legal_snap.clear();
+                    has_best_legal = true;
+                    tmg_stall = 0;
+                } else {
+                    ++tmg_stall;
+                }
+
+                const bool regressed_from_best =
+                        has_best_legal && (wns < best_legal_wns - 0.002f ||
+                                           (wns <= best_legal_wns + 0.002f && tns < best_legal_tns - 0.5f));
+
+                if (neg_arcs > 0 && tmg_iters < max_tmg_iters && tmg_stall < 3) {
+                    // If the previous ripup failed to improve WNS/TNS, restore the best legal
+                    // routing (if regressed) and retry with a smaller targeted ripup batch
+                    // (hill-climber backoff: full -> <=24 -> surgical <=8).
+                    const bool backed_off = (tmg_stall > 0);
+                    const bool surgical = (tmg_stall >= 2);
+                    if (tmg_stall > 0 && regressed_from_best && !best_legal_snap.empty()) {
+                        log_info("        timing-driven ripup backing off to best legal routing (WNS=%.02fns "
+                                 "TNS=%.02fns vs WNS=%.02fns TNS=%.02fns)\n",
+                                 best_legal_wns, best_legal_tns, wns, tns);
+                        restore_all(best_legal_snap);
+                        update_route_delays();
+                        update_congestion();
+                        tmg.run(false);
+                        min_slack = std::numeric_limits<delay_t>::max();
+                        tns = 0.f;
+                        neg_arcs = 0;
+                        for (size_t i = 0; i < nets_by_udata.size(); i++) {
+                            NetInfo *ni = nets_by_udata.at(i);
+                            if (is_dedi_const_net(ni) || driven_by_clock_resource(ni))
+                                continue;
+                            const auto &nd = nets.at(i);
+                            for (auto usr : ni->users.enumerate()) {
+                                const auto &arcs = nd.arcs.at(usr.index.idx());
+                                bool all_pre = !arcs.empty();
+                                for (const auto &a : arcs)
+                                    all_pre &= a.pre_routed;
+                                if (all_pre)
+                                    continue;
+                                const float slack_f = tmg.get_setup_slack(CellPortKey(ni->users.at(usr.index)));
+                                if (slack_f >= max_valid || slack_f <= -max_valid)
+                                    continue;
+                                const delay_t slack = delay_t(slack_f);
+                                if (slack < target_margin) {
+                                    min_slack = std::min(min_slack, slack);
+                                    tns += std::min(ctx->getDelayNS(slack), 0.f);
+                                    ++neg_arcs;
+                                }
+                            }
+                        }
+                        wns = (neg_arcs > 0) ? ctx->getDelayNS(min_slack) : ctx->getDelayNS(target_margin);
+                    }
+                    // Focus ripup on the worst critical arcs. When negative-slack arcs remain,
+                    // avoid ripping up dozens of already-passing RC-margin arcs that would
+                    // disturb congestion and regress WNS.
+                    struct CandArc
+                    {
+                        delay_t slack;
+                        int net_idx;
+                        int usr_idx;
+                        bool operator<(const CandArc &o) const
+                        {
+                            if (slack != o.slack)
+                                return slack < o.slack;
+                            if (net_idx != o.net_idx)
+                                return net_idx < o.net_idx;
+                            return usr_idx < o.usr_idx;
+                        }
+                    };
+                    std::vector<CandArc> cand_arcs;
+                    int in_window = 0;
+                    const bool near_passing = (min_slack >= -ctx->getDelayFromNS(0.15));
+                    const delay_t win_span = ctx->getDelayFromNS(
+                            surgical ? 0.08 : (backed_off ? 0.12 : (near_passing ? 0.12 : 0.25)));
+                    const delay_t neg_window =
+                            (min_slack < 0) ? std::min<delay_t>(target_margin, min_slack + win_span) : target_margin;
+                    for (size_t i = 0; i < nets_by_udata.size(); i++) {
+                        NetInfo *ni = nets_by_udata.at(i);
+                        if (is_dedi_const_net(ni) || driven_by_clock_resource(ni))
+                            continue;
+                        const auto &nd = nets.at(i);
+                        for (auto usr : ni->users.enumerate()) {
+                            const auto &arcs = nd.arcs.at(usr.index.idx());
+                            bool all_pre = !arcs.empty();
+                            for (const auto &a : arcs)
+                                all_pre &= a.pre_routed;
+                            if (all_pre)
+                                continue;
+                            const float slack_f = tmg.get_setup_slack(CellPortKey(ni->users.at(usr.index)));
+                            if (slack_f >= max_valid || slack_f <= -max_valid)
+                                continue;
+                            const delay_t slack = delay_t(slack_f);
+                            if (slack < neg_window)
+                                ++in_window;
+                            if (slack < target_margin)
+                                cand_arcs.push_back(CandArc{slack, int(i), usr.index.idx()});
+                        }
+                    }
+                    std::sort(cand_arcs.begin(), cand_arcs.end());
+                    size_t max_cap = (min_slack < 0)
+                                             ? (near_passing
+                                                        ? std::min<size_t>(48, std::max<size_t>(12, size_t(in_window)))
+                                                        : std::min<size_t>(80, std::max<size_t>(24, size_t(in_window))))
+                                             : 32;
+                    if (surgical)
+                        max_cap = std::min<size_t>(max_cap, 8);
+                    else if (backed_off)
+                        max_cap = std::min<size_t>(max_cap, 24);
+                    const size_t cap = std::min<size_t>(cand_arcs.size(), max_cap);
+                    for (size_t k = 0; k < cap; k++) {
+                        tmg_ripup_arcs.insert(std::make_pair(cand_arcs[k].net_idx, cand_arcs[k].usr_idx));
+                        failed_nets.insert(cand_arcs[k].net_idx);
+                        ++tmgfail;
+                    }
+                    if (tmgfail > 0) {
+                        ++tmg_iters;
+                        is_tmg_ripup_iter = true;
+                        is_tmg_fix_mode = true;
+                    }
+                } else if (regressed_from_best && !best_legal_snap.empty()) {
+                    log_info("        timing-driven ripup restoring best legal routing (WNS=%.02fns TNS=%.02fns vs "
+                             "WNS=%.02fns TNS=%.02fns)\n",
+                             best_legal_wns, best_legal_tns, wns, tns);
+                    restore_all(best_legal_snap);
+                    update_route_delays();
+                    update_congestion();
+                    tmg.run(false);
+                }
             }
             if (overused_wires == 0 && overused_resources == 0 && tmgfail == 0) {
                 // Try and actually bind nextpnr Arch API wires
@@ -2539,11 +2827,28 @@ struct Router2
             log_info("    iter=%d wires=%d overused=%d overuse=%d %sarchfail=%s\n", iter, total_wire_use,
                          overused_wires, total_wire_overuse, resource_str.c_str(),
                          (overused_wires > 0 || tmgfail > 0) ? "NA" : std::to_string(arch_fail).c_str());
-            if (is_tmg_ripup_iter)
+            if (is_tmg_ripup_iter) {
                 log_info("        timing-driven ripup ripped up %d arcs, TNS=%.02fns, WNS=%.02fns\n", tmgfail, tns, wns);
+                join_best_overuse = std::numeric_limits<int>::max();
+                join_best_iter = iter;
+            }
+            if (cfg.seed_delay_weight > 0.0f && cfg.join_rule_patience > 0 && !is_tmg_ripup_iter) {
+                const int overuse = total_wire_overuse + total_resource_overuse;
+                if (overuse == 0) {
+                    join_best_overuse = std::numeric_limits<int>::max();
+                    join_best_iter = iter;
+                } else if (overuse < join_best_overuse) {
+                    join_best_overuse = overuse;
+                    join_best_iter = iter;
+                } else if (iter - join_best_iter >= cfg.join_rule_patience) {
+                    log_info("    overuse has not fallen below %d since iteration %d: disabling join rule\n",
+                             join_best_overuse, join_best_iter);
+                    cfg.seed_delay_weight = 0.0f;
+                }
+            }
             ++iter;
             if (is_tmg_ripup_iter)
-                curr_cong_weight = cfg.init_curr_cong_weight;
+                curr_cong_weight = std::max(cfg.init_curr_cong_weight, 2.0f);
             else if (curr_cong_weight < 1e9)
                 curr_cong_weight += cfg.curr_cong_mult;
         } while (!failed_nets.empty());
@@ -2628,6 +2933,22 @@ Router2Cfg::Router2Cfg(Context *ctx)
         // Order the route queue by worst absolute slack instead of by
         // criticality.  See the comment at the sort site.
         slack_order = ctx->setting<bool>("router2/slackOrder", false);
+    }
+    // Critical-arc join rule (read without interning new IdStrings when unset).
+    seed_delay_weight = getenv("NPNR_SEED_DELAY") ? float(atof(getenv("NPNR_SEED_DELAY"))) : 0.0f;
+    for (auto &s : ctx->settings)
+        if (s.first.str(ctx) == "router2/seedDelayWeight")
+            seed_delay_weight = s.second.is_string ? std::stof(s.second.as_string()) : float(s.second.as_int64());
+    join_rule_patience = getenv("NPNR_JOIN_PATIENCE") ? atoi(getenv("NPNR_JOIN_PATIENCE")) : 10;
+    auto_tmg_ripup_iters = 0;
+    if (const char *env_ripup = getenv("NPNR_AUTO_TMG_RIPUP")) {
+        char *end = nullptr;
+        errno = 0;
+        long val = std::strtol(env_ripup, &end, 10);
+        if (end == env_ripup || *end != '\0' || errno == ERANGE || val < 0 ||
+            val > std::numeric_limits<int>::max())
+            log_error("Invalid NPNR_AUTO_TMG_RIPUP value '%s': expected non-negative integer.\n", env_ripup);
+        auto_tmg_ripup_iters = int(val);
     }
     // Smoothing is opt-in: --router2-smooth-iters N, or router2/smoothIters.
     smooth_iters = ctx->setting<int>("router2/smoothIters", 0);
