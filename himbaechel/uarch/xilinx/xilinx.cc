@@ -92,6 +92,17 @@ po::options_description XilinxImpl::getUArchOptions()
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
     specific.add_options()("carry-both-slices", po::value<std::string>(),
                            "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
+    specific.add_options()("timing-move", po::value<std::string>(),
+                           "on (default when timing-driven), off/0, or R[,N]: post-place critical-path cell/cluster "
+                           "mover searching radius R tiles for up to N rounds");
+    specific.add_options()("timing-move-margin", po::value<std::string>(),
+                           "slack margin above WNS in ns for cells considered by -o timing-move (default 1.0)");
+    specific.add_options()("replicate-critical", po::value<std::string>(),
+                           "on (default when timing-driven)/off: replicate high-fanout critical LUT/FF drivers "
+                           "whose sinks are spatially spread apart");
+    specific.add_options()("lut-collapse", po::value<std::string>(),
+                           "on (default when timing-driven)/off: absorb/bypass critical predecessor LUTs and unfold "
+                           "critical FF CE muxes via exact truth-table transformations");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -141,8 +152,8 @@ po::options_description XilinxImpl::getUArchOptions()
                            "on: before packing, remove the flip-flops, LUTs and carry chains whose outputs nothing reads "
                            "(off by default)");
     specific.add_options()("sparse-refine", po::value<std::string>(),
-                           "on: after placing, move DSP and block RAM cells to the free site of their type, within 80 tiles, "
-                           "that shortens their nets most (off by default)");
+                           "on (default when timing-driven)/off: timing-driven post-placement refinement and pairwise "
+                           "swapping of DSP and block RAM cells");
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
@@ -1239,7 +1250,24 @@ void XilinxImpl::postPlace()
             timing_opt(ctx, cfg);
         }
     }
-    refine_sparse_bels();
+    refine_sparse_bels(1500);
+    const bool large_design = (ctx->cells.size() > 25000);
+    const bool huge_design = (ctx->cells.size() > 150000);
+    const int wave1_dup_budget = huge_design ? 1024 : std::max(640, int(ctx->cells.size() / 60));
+    collapse_critical_luts(huge_design ? 10 : 16, wave1_dup_budget);
+    timing_move();
+    if (replicate_critical_drivers() > 0) {
+        collapse_critical_luts(4, large_design ? 64 : 128);
+        refine_sparse_bels(500);
+        timing_move();
+        // Lightweight second replication wave catches 2nd-level high-fanout LUTs whose inputs
+        // were split in pass 1 (and thus skipped via created_nets during pass 1).
+        const int wave2_max = std::max(48, int(ctx->cells.size() / 240));
+        if (replicate_critical_drivers(wave2_max) > 0) {
+            collapse_critical_luts(3, large_design ? 64 : 128);
+            timing_move();
+        }
+    }
     replicate_merged_ffs();
     fixup_placement();
     ctx->assignArchInfo();

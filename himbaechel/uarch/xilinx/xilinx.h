@@ -423,8 +423,11 @@ struct XilinxImpl : HimbaechelAPI
     bool is_movable_bram(const CellInfo *ci) const;
     bool place_brams_by_group();
     void replace_around_brams();
-    void replicate_merged_ffs(); // replicate.cc
-    void refine_sparse_bels(); // sparse_refine.cc
+    void replicate_merged_ffs();      // replicate.cc
+    int replicate_critical_drivers(int max_drivers = 0); // replicate.cc
+    void refine_sparse_bels(delay_t target_slack = 1500); // sparse_refine.cc
+    int collapse_critical_luts(int max_rounds = 10, int max_dup_merges = 640);     // lut_collapse.cc
+    void timing_move();               // timing_move.cc
 
     delay_t predictDelay(Loc src_loc, IdString src_pin, Loc dst_loc, IdString dst_pin) const override;
     delay_t estimateDelay(WireId src, WireId dst) const override;

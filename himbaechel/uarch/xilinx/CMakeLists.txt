@@ -7,6 +7,7 @@ set(SOURCES
     extra_data.h
     fasm.cc
     hold_fix.cc
+    lut_collapse.cc
     pr_window.cc
     mmcm_tables.cc
     pack_carry.cc
@@ -22,6 +23,7 @@ set(SOURCES
     pins.h
     replicate.cc
     sparse_refine.cc
+    timing_move.cc
     xdc.cc
     xilinx.cc
     xilinx.h
@@ -42,6 +44,7 @@ set(TEST_SOURCES
     tests/pip_delay_test.cc
     tests/predict_delay_test.cc
     tests/site_pin_delay_test.cc
+    tests/timing_opt_passes_test.cc
     tests/xdc_test.cc
 )
 
