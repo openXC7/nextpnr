@@ -185,6 +185,7 @@ struct XC7Packer : public XilinxPacker
     XC7Packer(Context *ctx, XilinxImpl *uarch) : XilinxPacker(ctx, uarch) {};
 
     // Carries
+    bool carry_co_out = true;
     bool has_illegal_fanout(NetInfo *carry);
     void tie_open_carry_inputs();
     void pack_carries();
