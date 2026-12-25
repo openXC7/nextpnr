@@ -189,6 +189,15 @@ struct XilinxImpl : HimbaechelAPI
     bool lut_routethru_ref_read = false;
     // the LUTs apply_lut_pins gave Vivado's pins; fit_packer_lut_pins fits the others around them
     pool<IdString> vivado_pinned_luts;
+    // -o slice-cluster: the roots of the clusters pack_slice_clusters() made, each to be placed in one slice
+    pool<IdString> slice_cluster_roots;
+    // the INT tiles and their tracks, for the Steiner congestion estimate (routing_util.cc)
+    std::shared_ptr<struct SteinerGrid> steiner_grid_;
+    bool congestion_estimate_written = false;
+    const struct SteinerGrid &steiner_grid();
+    bool getPlacementCongestion(const std::function<bool(const CellInfo *, Loc &)> &loc_of,
+                                std::vector<std::vector<float>> &congestion,
+                                std::vector<std::vector<float>> *horizontal) const override;
     void fit_packer_lut_pins(); // vivado_routes.cc
     bool preplaced_why = false; // -o preplaced-why=<file>
     // the xilinx_place.cc rule that last made a tile invalid: its line and what it says (-o preplaced-why)
@@ -370,6 +379,9 @@ struct XilinxImpl : HimbaechelAPI
     int hclk_for_ioi(int tile) const;
 
     std::string tile_name(int tile) const;
+    // -o routing-utilization (routing_util.cc): track use of the INT tiles after routing, as Vivado's router reports it
+    void write_congestion_estimate(const std::string &path);
+    void write_routing_utilization(const std::string &path);
     // The die whose chipdb is loaded (xc7a35t is "xc7a50t", and so on)
     std::string chipdb_die;
 

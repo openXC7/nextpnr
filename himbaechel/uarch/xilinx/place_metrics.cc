@@ -39,6 +39,7 @@
  */
 
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -350,6 +351,29 @@ void XilinxImpl::place_metrics()
     std::fprintf(out, "# nextpnr place-metrics: placement figure of merit (no routing; predicted delays)\n");
     std::fprintf(out, "clock %s period %.3f ns; worst setup slack %.3f ns; estimated Fmax %.2f MHz\n",
                  clock_name.c_str(), period_ns, worst_ns, 1000.0 / (period_ns - worst_ns));
+    {
+        // every clock's own figure, so runs whose worst clock differs can still be set side by side
+        std::map<std::string, std::pair<double, double>> by_clock; // name -> (period, worst slack), ns
+        for (auto &e : eps) {
+            int clocks = 0;
+            ctx->getPortTimingClass(e.cell, e.port, clocks);
+            if (clocks <= 0)
+                continue;
+            TimingClockingInfo info = ctx->getPortClockingInfo(e.cell, e.port, 0);
+            const NetInfo *clk = e.cell->getPort(info.clock_port);
+            if (clk == nullptr || !clk->clkconstr)
+                continue;
+            auto it = by_clock.find(clk->name.str(ctx));
+            const double sl = ctx->getDelayNS(e.slack);
+            if (it == by_clock.end())
+                by_clock[clk->name.str(ctx)] = {ctx->getDelayNS(clk->clkconstr->period.minDelay()), sl};
+            else
+                it->second.second = std::min(it->second.second, sl);
+        }
+        for (auto &c : by_clock)
+            std::fprintf(out, "  per clock: %s period %.3f ns; worst setup slack %.3f ns; estimated Fmax %.2f MHz\n",
+                         c.first.c_str(), c.second.first, c.second.second, 1000.0 / (c.second.first - c.second.second));
+    }
     std::fprintf(out, "timed connections %d; timed endpoints %d; paths analysed %d\n", int(conns.size()),
                  int(eps.size()), int(paths.size()));
 

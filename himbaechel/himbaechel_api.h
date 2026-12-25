@@ -126,6 +126,12 @@ struct HimbaechelAPI
     virtual BoundingBox getClusterBounds(ClusterId cluster) const;
     virtual Loc getClusterOffset(const CellInfo *cell) const;
     virtual bool isClusterStrict(const CellInfo *cell) const;
+    virtual bool getPlacementCongestion(const std::function<bool(const CellInfo *, Loc &)> &loc_of,
+                                        std::vector<std::vector<float>> &congestion,
+                                std::vector<std::vector<float>> *horizontal) const
+    {
+        return false;
+    }
     virtual bool getClusterPlacement(ClusterId cluster, BelId root_bel,
                                      std::vector<std::pair<CellInfo *, BelId>> &placement) const;
 

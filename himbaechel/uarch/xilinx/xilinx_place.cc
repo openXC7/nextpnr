@@ -189,6 +189,20 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     }
                 }
             }
+            // a wide mux's output leaves the slice by an output mux as well: F7AMUX's by AMUX (position A), F8MUX's
+            // by BMUX, F7BMUX's by CMUX (and the same in the second slice).  Uncounted, a 5LUT's O5 could be given
+            // the same position (a 5LUT feeding an F7 select must leave by its OUTMUX and come back on CX): found
+            // as "Failed to route arc ... C5LUT_O5 to ... CX" once slice logic was clustered.
+            {
+                CellInfo *wide = nullptr;
+                if (k == 0 || k == 2)
+                    wide = lts.cells[(eighth << 4) | BEL_F7MUX];
+                else if (k == 1)
+                    wide = lts.cells[((eighth - 1) << 4) | BEL_F8MUX];
+                auto wide_tags = get_tags(wide);
+                if (wide_tags != nullptr && has_external_user(wide_tags->mux.out))
+                    claims++;
+            }
             // 5FF Q has no dedicated pin: fabric consumers go through OUTMUX
             if (ff2c != nullptr) {
                 NetInfo *q2 = ff2c->getPort(id_Q);
@@ -992,6 +1006,23 @@ bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
             }
             return true;
         }
+    }
+    // -o slice-cluster: the group's units sit at positions 0, 1, ... from the root, all in the root's slice (a CLB
+    // tile's eighths 0-3 or 4-7), and the root on the bel of its own kind (a LUT on a 6LUT, a flip-flop on an FF)
+    if (slice_cluster_roots.count(root->name)) {
+        const Loc rl = ctx->getBelLocation(root_bel);
+        const int root_kind = root->type == id_SLICE_FFX ? int(BEL_FF) : int(BEL_6LUT);
+        if ((rl.z & 0xF) != root_kind)
+            return false;
+        if (!HimbaechelAPI::getClusterPlacement(cluster, root_bel, placement))
+            return false;
+        const int slice = (rl.z >> 4) >> 2;
+        for (auto &p : placement) {
+            const Loc l = ctx->getBelLocation(p.second);
+            if (l.x != rl.x || l.y != rl.y || ((l.z >> 4) >> 2) != slice)
+                return false;
+        }
+        return true;
     }
     if (!is_a_bram_cascade)
         return HimbaechelAPI::getClusterPlacement(cluster, root_bel, placement);

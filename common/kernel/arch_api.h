@@ -22,6 +22,7 @@
 #define ARCH_API_H
 
 #include <algorithm>
+#include <functional>
 
 #include "basectx.h"
 #include "idstring.h"
@@ -154,6 +155,15 @@ template <typename R> struct ArchAPI : BaseCtx
     virtual bool isClusterStrict(const CellInfo *cell) const = 0;
     virtual bool getClusterPlacement(ClusterId cluster, BelId root_bel,
                                      std::vector<std::pair<CellInfo *, BelId>> &placement) const = 0;
+    // Placement congestion (optional): for cells at the locations loc_of gives, routing demand over capacity per grid
+    // tile, congestion[x][y], 1.0 full: the more used axis, or, given horizontal, the vertical axis there and the
+    // horizontal in *horizontal.  False if the architecture has no such estimate.
+    virtual bool getPlacementCongestion(const std::function<bool(const CellInfo *, Loc &)> &loc_of,
+                                        std::vector<std::vector<float>> &congestion,
+                                std::vector<std::vector<float>> *horizontal) const
+    {
+        return false;
+    }
     // Routing methods
     virtual void expandBoundingBox(BoundingBox &bb) const = 0;
     // Resource methods

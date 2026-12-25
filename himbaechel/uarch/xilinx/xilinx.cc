@@ -172,10 +172,50 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("ff-routethru-ref", po::value<std::string>(),
                            "with preplaced=: the main flip-flops the reference uses as route-throughs (vivado_import/"
                            "ffroutethru.py), \"<site>/<bel>\\t<O5|XOR>\" per line: each gets a transparent latch there");
+    specific.add_options()("congestion-model", po::value<std::string>(),
+                           "with --placer-heap-congestion-spread: steiner uses routing_util.cc's estimate; otherwise the map -o heap-congestion chooses (absolute by default)");
+    specific.add_options()("congestion-target", po::value<std::string>(),
+                           "congestion-model=steiner: the utilisation above which the spreader pushes cells out (0.8)");
+    specific.add_options()("sa-congestion", po::value<std::string>(),
+                           "the annealer's congestion surcharge: weight per tile of wire through a tile at full "
+                           "pressure (0: off)");
+    specific.add_options()("sa-congestion-target", po::value<std::string>(),
+                           "sa-congestion: the estimated utilisation above which wire pays it (0.6)");
+    specific.add_options()("congestion-stall", po::value<std::string>(),
+                           "congestion-model=steiner: iterations without wirelength gain before the map spreads (5)");
+    specific.add_options()("congestion-scale-v", po::value<std::string>(), "Steiner estimate: vertical scale (1.2)");
+    specific.add_options()("congestion-scale-h", po::value<std::string>(), "Steiner estimate: horizontal scale (1.3)");
+    specific.add_options()("congestion-smooth", po::value<std::string>(), "Steiner estimate: window radius (2)");
+    specific.add_options()("slice-cluster", po::value<std::string>(),
+                           "group slice logic by connectivity before placement (prototype; pack_cluster.cc)");
+    specific.add_options()("slice-cluster-fanout", po::value<std::string>(), "slice-cluster: largest net counted (16)");
+    specific.add_options()("slice-cluster-min-gain", po::value<std::string>(),
+                           "slice-cluster: least attraction for a unit to join (0.5)");
+    specific.add_options()("slice-cluster-size", po::value<std::string>(), "slice-cluster: most units in a group (4)");
+    specific.add_options()("drop-constant-ctrl", po::value<std::string>()->implicit_value("1"),
+                           "disconnect flip-flop CE tied high and SR tied low after packing, as Vivado leaves them "
+                           "(the FASM is unchanged; the router no longer routes them)");
+    specific.add_options()("preplaced-refine", po::value<std::string>(),
+                           "with preplaced=: place as for the reference, then let the logic cells go and anneal them "
+                           "from there by nextpnr's own objective (placer_heap's placerHeap/refineReference)");
+    specific.add_options()("preplaced-movable", po::value<std::string>(),
+                           "with preplaced=: start the cells on the reference's bels but leave them movable, for a "
+                           "placer to refine from there (--placer sa --starttemp 1e-7)");
     specific.add_options()("preplaced-share", po::value<std::string>(),
                            "with preplaced=: cells the file does not name may share tiles with those it does");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
+    specific.add_options()("routing-utilization", po::value<std::string>(),
+                           "after routing, write the INT tiles' track use to this file: global vertical and horizontal "
+                           "routing utilisation and the most congested windows by direction, as Vivado reports them "
+                           "(routing_util.cc)");
+    specific.add_options()("routing-utilization-tiles", po::value<std::string>(),
+                           "with -o routing-utilization: also write each INT tile's capacity and use by wire segment");
+    specific.add_options()("congestion-estimate", po::value<std::string>(),
+                           "after placement: estimate routing congestion from the placement alone (RUDY by direction, "
+                           "against the INT tiles' tracks), in the form of -o routing-utilization");
+    specific.add_options()("congestion-estimate-tiles", po::value<std::string>(),
+                           "with -o congestion-estimate: also write each INT tile's capacity and estimate terms");
     specific.add_options()("place-metrics", po::value<std::string>(),
                            "after placing, write a figure of merit for the placement to this file: detour ratio of "
                            "the worst paths, critical wire length, long hops (place_metrics.cc); with -o arc-delays, "
@@ -1456,6 +1496,51 @@ void XilinxImpl::prePlace()
         if (ci->bel != BelId())
             notifyBelChange(ci->bel, ci);
     }
+    if (ctx->args.options.count("preplaced-refine"))
+        ctx->settings[ctx->id("placerHeap/refineReference")] = std::string("1");
+    // -o congestion-model=steiner (with --placer-heap-congestion-spread): the spreader uses the Steiner estimate
+    if (ctx->args.options.count("congestion-model"))
+        ctx->settings[ctx->id("placerHeap/congestionModel")] = ctx->args.options.at("congestion-model").as<std::string>();
+    // -o sa-congestion=<weight>: the annealer's surcharge on wire through tiles the Steiner estimate reads above
+    // -o sa-congestion-target (0.6)
+    if (ctx->args.options.count("sa-congestion"))
+        ctx->settings[ctx->id("placer1/congestionWeight")] = ctx->args.options.at("sa-congestion").as<std::string>();
+    if (ctx->args.options.count("sa-congestion-target"))
+        ctx->settings[ctx->id("placer1/congestionTarget")] = ctx->args.options.at("sa-congestion-target").as<std::string>();
+    if (ctx->args.options.count("congestion-stall"))
+        ctx->settings[ctx->id("placerHeap/congestionStall")] = ctx->args.options.at("congestion-stall").as<std::string>();
+    if (ctx->args.options.count("congestion-target"))
+        ctx->settings[ctx->id("placerHeap/congestionTarget")] = ctx->args.options.at("congestion-target").as<std::string>();
+    // -o preplaced-movable: the cells -o preplaced names start on the reference's bels but are not pinned there, so a
+    // placer may move them (with --placer sa --starttemp 1e-7, nextpnr's annealer refines the reference placement by
+    // its own objective: whether it leaves it alone says whether that objective agrees with the reference tool's).
+    // The BEL attribute pins a cell (the placers bind it STRENGTH_USER); here it is bound STRENGTH_WEAK instead, the
+    // strength a placer's own choice has.  Cells in a cluster are bound in the same way, root and children alike.
+    if (ctx->args.options.count("preplaced-movable")) {
+        int bound = 0, unbindable = 0;
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            auto a = ci->attrs.find(id_BEL);
+            if (a == ci->attrs.end())
+                continue;
+            if (ci->bel != BelId()) {
+                // bound already (an I/O cell, by its pin): it keeps that binding, and loses the attribute the SA
+                // placer would bind it by a second time
+                ci->attrs.erase(a);
+                continue;
+            }
+            BelId bel = ctx->getBelByNameStr(a->second.as_string());
+            ci->attrs.erase(a);
+            if (bel == BelId() || !ctx->checkBelAvail(bel) || !ctx->isValidBelForCellType(ci->type, bel)) {
+                unbindable++;
+                continue;
+            }
+            ctx->bindBel(bel, ci, STRENGTH_WEAK);
+            bound++;
+        }
+        log_info("preplaced-movable: %d cells start on the reference's bels, movable (%d could not be: left to the "
+                 "placer)\n", bound, unbindable);
+    }
 }
 
 void XilinxImpl::postPlace()
@@ -1506,6 +1591,12 @@ void XilinxImpl::postPlace()
                 ++n;
             }
         log_info("placed-dump: %d cells written\n", n);
+    }
+    // the placement is final: the estimate reads it (here, so a --no-route run has it too; preRoute writes it for a
+    // design loaded already placed)
+    if (ctx->args.options.count("congestion-estimate") && !congestion_estimate_written) {
+        write_congestion_estimate(ctx->args.options.at("congestion-estimate").as<std::string>());
+        congestion_estimate_written = true;
     }
 }
 
@@ -1729,6 +1820,11 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
 
 void XilinxImpl::preRoute()
 {
+    // the placement is final here: the estimate reads it alone, before any route is made or imported
+    if (ctx->args.options.count("congestion-estimate") && !congestion_estimate_written) {
+        write_congestion_estimate(ctx->args.options.at("congestion-estimate").as<std::string>());
+        congestion_estimate_written = true;
+    }
     if (!cell_tags_set) {
         // We loaded a pre-placed design. Need to set tags and update bel-cell map
         assign_cell_tags();
@@ -2147,6 +2243,8 @@ void XilinxImpl::postRoute()
     if (args.options.count("placement")) {
         write_placement(args.options["placement"].as<std::string>());
     }
+    if (args.options.count("routing-utilization"))
+        write_routing_utilization(args.options["routing-utilization"].as<std::string>());
     if (args.options.count("arc-delays")) {
         // "<driver cell>\t<driver bel>\t<sink cell>\t<sink port>\t<sink bel>\t<routed delay, ns>\t<setup slack, ns>"
         // per connection (slack empty where the pin has none)

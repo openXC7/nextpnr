@@ -59,6 +59,10 @@ struct PlacerHeapCfg
     // nets left out of the map: those driven by these cell types (the global clock network) or so named (the
     // constants), which have wire of their own
     pool<IdString> congestionIgnoreDrivers, congestionIgnoreNets;
+    // placerHeap/congestionModel: "rudy" (the median-normalised RUDY map) or "steiner" (the architecture's estimate
+    // of demand over capacity, Arch::getPlacementCongestion), the spreader shrinking a tile above congestionTarget
+    std::string congestionModel; // (congestionTarget, above, serves the absolute map and this one)
+    int congestionStall; // steiner: wirelength-only iterations without improvement before the map spreads
     float solverTolerance;
     bool placeAllAtOnce;
     // --placer-heap-seed FILE: lines "cell\tx\ty", the solver's starting

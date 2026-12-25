@@ -2084,6 +2084,34 @@ void XilinxImpl::pack()
     packer.pack_lutffs();
     packer.pair_luts();
 
+    // A flip-flop's constant CE (VCC) or SR (GND) is the slice's own: the FASM writer programs it as the unused
+    // CEUSEDMUX / SRUSEDMUX (CEUSEDVCC, SRUSEDGND), exactly as an unconnected pin, and Vivado leaves such pins
+    // unrouted.  Left connected, every one was routed from the constant network through an INT control input for
+    // nothing, and the slice's control-set rule (SR and CE must agree within a half-slice) kept a flip-flop tied this
+    // way out of a half-slice whose flip-flops have no reset or enable.  Off by default (an experiment):
+    // -o drop-constant-ctrl turns it on.
+    if (args.options.count("drop-constant-ctrl")) {
+        int ce_freed = 0, sr_freed = 0;
+        const IdString vcc_net = ctx->id("$PACKER_VCC_NET"), gnd_net = ctx->id("$PACKER_GND_NET");
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != id_SLICE_FFX)
+                continue;
+            NetInfo *ce = ci->getPort(id_CE), *sr = ci->getPort(id_SR);
+            if (ce != nullptr && ce->name == vcc_net) {
+                ci->disconnectPort(id_CE);
+                ce_freed++;
+            }
+            if (sr != nullptr && sr->name == gnd_net) {
+                ci->disconnectPort(id_SR);
+                sr_freed++;
+            }
+        }
+        log_info("Constant flip-flop controls: %d CE tied high and %d SR tied low left to the slice's own constant "
+                 "legs, unrouted.\n", ce_freed, sr_freed);
+    }
+    packer.pack_slice_clusters();
+
     // Now that LUT-FF clusters exist, keep the sinks of every placed regional
     // buffer (BUFIO/BUFR/BUFHCE) inside the clock region that buffer drives.  The
     // placer positions a cluster by its root, so the region must land on the

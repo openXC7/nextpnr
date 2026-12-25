@@ -26,6 +26,8 @@ set(SOURCES
     place_metrics.cc
     pins.h
     replicate.cc
+    routing_util.cc
+    pack_cluster.cc
     sparse_refine.cc
     vivado_routes.cc
     xdc.cc
