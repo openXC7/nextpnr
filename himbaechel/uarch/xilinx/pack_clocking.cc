@@ -1251,6 +1251,19 @@ void XilinxPacker::generate_constraints()
                 DelayPair(ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->period.min_delay) / ratio));
         log_info("    Derived frequency constraint of %.1f MHz for net %s\n", MHz(to->clkconstr->period.minDelay()),
                  to->name.c_str(ctx));
+        // The same clock behind a buffer has the same set_clock_uncertainty; a divided clock is a clock of its own.
+        const bool is_same_clock = ratio == 1.0;
+        if (is_same_clock) {
+            for (const char *name : {"NEXTPNR_CLK_UNCERTAINTY_SETUP", "NEXTPNR_CLK_UNCERTAINTY_HOLD"}) {
+                auto found = ctx->idstring_str_to_idx->find(name);
+                const bool is_known = found != ctx->idstring_str_to_idx->end();
+                if (!is_known)
+                    continue;
+                auto uncertainty = from->attrs.find(IdString(found->second));
+                if (uncertainty != from->attrs.end())
+                    to->attrs.emplace(uncertainty->first, uncertainty->second);
+            }
+        }
         changed_nets.insert(to->name);
     };
 

@@ -27,6 +27,7 @@
 #include "log.h"
 #include "nextpnr.h"
 #include "timing.h"
+#include "uarch/xilinx/pack.h"
 #include "uarch/xilinx/xilinx.h"
 #define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
 #include "himbaechel_constids.h"
@@ -751,4 +752,197 @@ TEST_F(XilinxClockExceptionTimingTest, an_exception_on_no_register_clock_exclude
     EXPECT_FLOAT_EQ(crit(b), 1.0f);
     EXPECT_FLOAT_EQ(crit(c), 1.0f);
     EXPECT_EQ(ctx->idstring_str_to_idx->count("NEXTPNR_FALSE_PATH_FROM"), size_t(0));
+}
+
+// ---------------------------------------------------------------------------
+// set_clock_uncertainty: the uncertainty of the capture clock takes from the time a path has
+
+class XilinxClockUncertaintyTest : public XilinxClockExceptionTimingTest
+{
+  protected:
+    delay_t setup_slack(CellInfo *ci) { return tmg->get_setup_slack(CellPortKey(ci->name, id_D)); }
+    // the analysis again, on the design as the constraints left it
+    void time_again()
+    {
+        tmg = std::unique_ptr<TimingAnalyser>(new TimingAnalyser(ctx));
+        tmg->setup();
+    }
+    int64_t attr_ps(NetInfo *net, const char *name)
+    {
+        auto found = net->attrs.find(ctx->id(name));
+        return found == net->attrs.end() ? -1 : found->second.as_int64();
+    }
+};
+
+TEST_F(XilinxClockUncertaintyTest, a_setup_uncertainty_takes_its_value_from_the_setup_slack)
+{
+    build();
+    apply_and_time();
+    const delay_t before_d = setup_slack(d);
+    const delay_t before_b = setup_slack(b);
+    parse("set_clock_uncertainty -setup 0.500 [get_nets clk]\n");
+    time_again();
+    EXPECT_EQ(before_d - setup_slack(d), ctx->getDelayFromNS(0.5)); // clk to clk
+    EXPECT_EQ(before_b, setup_slack(b));                              // clk to clk2, captured on clk2
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 500);
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_HOLD"), -1);
+}
+
+TEST_F(XilinxClockUncertaintyTest, without_setup_or_hold_it_is_both)
+{
+    parse("set_clock_uncertainty 0.250 [get_nets clk]\n");
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 250);
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_HOLD"), 250);
+}
+
+TEST_F(XilinxClockUncertaintyTest, a_hold_uncertainty_leaves_the_setup_slack)
+{
+    build();
+    apply_and_time();
+    const delay_t before = setup_slack(d);
+    parse("set_clock_uncertainty -hold 0.300 [get_nets clk]\n");
+    time_again();
+    EXPECT_EQ(before, setup_slack(d));
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_HOLD"), 300);
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), -1);
+}
+
+TEST_F(XilinxClockUncertaintyTest, a_clock_named_by_get_clocks_takes_it)
+{
+    parse("create_clock -name sys -period 10.000 [get_nets clk]\n"
+          "set_clock_uncertainty -setup 0.100 [get_clocks sys]\n");
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 100);
+}
+
+// The inter-clock form is not read: a warning, and the paths stay as they were
+TEST_F(XilinxClockUncertaintyTest, the_inter_clock_form_is_a_warning)
+{
+    add_clk2();
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    parse("set_clock_uncertainty -from [get_clocks clk] -to [get_clocks clk2] 0.400\n");
+    log_streams.pop_back();
+    EXPECT_NE(warnings.str().find("set_clock_uncertainty"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(on line 1)"), std::string::npos) << warnings.str();
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), -1);
+    EXPECT_EQ(attr_ps(clk2, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), -1);
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_HOLD"), -1);
+    EXPECT_EQ(attr_ps(clk2, "NEXTPNR_CLK_UNCERTAINTY_HOLD"), -1);
+}
+
+TEST_F(XilinxClockUncertaintyTest, a_value_that_is_not_a_non_negative_number_is_an_error)
+{
+    EXPECT_THROW(parse("set_clock_uncertainty -setup -0.100 [get_nets clk]\n"), log_execution_error_exception);
+    EXPECT_THROW(parse("set_clock_uncertainty -setup nan [get_nets clk]\n"), log_execution_error_exception);
+    EXPECT_THROW(parse("set_clock_uncertainty -setup abc [get_nets clk]\n"), log_execution_error_exception);
+    EXPECT_THROW(parse("set_clock_uncertainty -setup [get_nets clk]\n"), log_execution_error_exception);
+}
+
+// The generic SDC reader, which --sdc runs, takes the same command
+TEST_F(XilinxClockUncertaintyTest, the_sdc_reader_takes_it_too)
+{
+    std::istringstream sdc("set_clock_uncertainty -setup 0.350 [get_nets clk]\n"
+                           "set_clock_uncertainty -hold 0.050 [get_nets clk]\n");
+    ctx->read_sdc(sdc);
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 350);
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_HOLD"), 50);
+}
+
+TEST_F(XilinxClockUncertaintyTest, the_sdc_reader_refuses_a_value_that_is_not_a_non_negative_number)
+{
+    std::istringstream negative("set_clock_uncertainty -0.1 [get_nets clk]\n");
+    EXPECT_THROW(ctx->read_sdc(negative), log_execution_error_exception);
+    std::istringstream word("set_clock_uncertainty abc [get_nets clk]\n");
+    EXPECT_THROW(ctx->read_sdc(word), log_execution_error_exception);
+}
+
+// A clock that passes through a buffer is the same clock to Vivado: the uncertainty of the clock on the port is the
+// one of the flip-flops behind a BUFG. A divided BUFR makes a clock of its own, which has no uncertainty.
+TEST_F(XilinxClockUncertaintyTest, a_buffer_passes_the_uncertainty_of_its_clock_on)
+{
+    NetInfo *gclk = ctx->createNet(ctx->id("gclk"));
+    NetInfo *rclk = ctx->createNet(ctx->id("rclk"));
+    CellInfo *bufg = ctx->createCell(ctx->id("bufg"), id_BUFGCTRL);
+    for (auto p : {id_I0, id_I1})
+        bufg->addInput(p);
+    bufg->addOutput(id_O);
+    bufg->connectPort(id_I0, clk);
+    bufg->connectPort(id_O, gclk);
+    CellInfo *bufr = ctx->createCell(ctx->id("bufr"), id_BUFR_BUFR);
+    bufr->addInput(id_I);
+    bufr->addOutput(id_O);
+    bufr->params[ctx->id("BUFR_DIVIDE")] = Property("2");
+    bufr->connectPort(id_I, clk);
+    bufr->connectPort(id_O, rclk);
+    parse("create_clock -period 10.000 [get_nets clk]\n"
+          "set_clock_uncertainty -setup 0.300 [get_nets clk]\n");
+    ctx->settings[ctx->id("target_freq")] = std::to_string(100e6);
+    XC7Packer packer(ctx, static_cast<XilinxImpl *>(ctx->uarch.get()));
+    packer.generate_constraints();
+    EXPECT_EQ(attr_ps(gclk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 300);
+    EXPECT_EQ(attr_ps(gclk, "NEXTPNR_CLK_UNCERTAINTY_HOLD"), -1);
+    EXPECT_EQ(attr_ps(rclk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), -1);
+}
+
+TEST_F(XilinxClockUncertaintyTest, get_clocks_without_a_name_takes_every_clock)
+{
+    add_clk2();
+    parse("create_clock -period 10.000 [get_nets clk]\n"
+          "create_clock -period 8.000 [get_nets clk2]\n"
+          "set_clock_uncertainty -setup 0.200 [get_clocks]\n");
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 200);
+    EXPECT_EQ(attr_ps(clk2, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 200);
+}
+
+TEST_F(XilinxClockUncertaintyTest, a_value_too_large_for_the_analysis_is_an_error)
+{
+    EXPECT_THROW(parse("set_clock_uncertainty -setup 1e12 [get_nets clk]\n"), log_execution_error_exception);
+    std::istringstream sdc("set_clock_uncertainty -setup 1e12 [get_nets clk]\n");
+    EXPECT_THROW(ctx->read_sdc(sdc), log_execution_error_exception);
+}
+
+// The forms the generic reader does not take are a warning there too, as in the XDC reader: the paths stay as they were
+TEST_F(XilinxClockUncertaintyTest, the_sdc_reader_warns_on_the_inter_clock_forms)
+{
+    add_clk2();
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    std::istringstream sdc("set_clock_uncertainty 0.400 -from [get_nets clk] -to [get_nets clk2]\n"
+                           "set_clock_uncertainty -rise 0.400 [get_nets clk]\n");
+    ctx->read_sdc(sdc);
+    log_streams.pop_back();
+    EXPECT_NE(warnings.str().find("set_clock_uncertainty"), std::string::npos) << warnings.str();
+    EXPECT_NE(warnings.str().find("(line 2)"), std::string::npos) << warnings.str();
+    for (NetInfo *net : {clk, clk2})
+        for (const char *attr : {"NEXTPNR_CLK_UNCERTAINTY_SETUP", "NEXTPNR_CLK_UNCERTAINTY_HOLD"})
+            EXPECT_EQ(attr_ps(net, attr), -1) << net->name.c_str(ctx) << " " << attr;
+}
+
+// A port with no net has no clock: nothing is written, and the reader goes on
+TEST_F(XilinxClockUncertaintyTest, the_sdc_reader_skips_a_port_without_a_net)
+{
+    PortInfo unconnected;
+    unconnected.name = ctx->id("lonely");
+    unconnected.net = nullptr;
+    unconnected.type = PORT_IN;
+    ctx->ports[unconnected.name] = unconnected;
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    std::istringstream sdc("set_clock_uncertainty -setup 0.100 [get_ports lonely] [get_nets clk]\n");
+    ctx->read_sdc(sdc);
+    log_streams.pop_back();
+    EXPECT_NE(warnings.str().find("lonely"), std::string::npos) << warnings.str();
+    EXPECT_EQ(attr_ps(clk, "NEXTPNR_CLK_UNCERTAINTY_SETUP"), 100);
+}
+
+TEST_F(XilinxClockUncertaintyTest, the_sdc_reader_wants_a_clock)
+{
+    std::istringstream bare("set_clock_uncertainty -setup 0.100 ;\n");
+    EXPECT_THROW(ctx->read_sdc(bare), log_execution_error_exception);
+    std::ostringstream warnings;
+    log_streams.push_back(std::make_pair(&warnings, LogLevel::WARNING_MSG));
+    std::istringstream nothing("set_clock_uncertainty -setup 0.100 [get_nets no_such_net]\n");
+    ctx->read_sdc(nothing);
+    log_streams.pop_back();
+    EXPECT_NE(warnings.str().find("set_clock_uncertainty"), std::string::npos) << warnings.str();
 }
