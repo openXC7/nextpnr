@@ -252,6 +252,53 @@ TEST_F(XilinxClockEdgeTest, a_lut_ram_with_is_wclk_inverted_is_timed_on_the_fall
     }
 }
 
+TEST_F(XilinxClockEdgeTest, ramb36_registered_b_changes_only_b_clock_to_output)
+{
+    CellInfo *plain = yosys_ramb36("plain");
+    CellInfo *registered = yosys_ramb36("registered");
+    auto clock = [&](const char *name) {
+        NetInfo *net = ctx->createNet(ctx->id(name));
+        CellInfo *buf = ctx->createCell(ctx->idf("buf_%s", name), id_BUFG);
+        buf->addInput(id_I);
+        buf->addOutput(id_O);
+        buf->connectPort(id_O, net);
+        return net;
+    };
+    NetInfo *a = clock("a");
+    NetInfo *b = clock("b");
+    for (CellInfo *ram : {plain, registered}) {
+        for (const char *p : {"READ_WIDTH_A", "READ_WIDTH_B", "WRITE_WIDTH_A", "WRITE_WIDTH_B"})
+            ram->params[ctx->id(p)] = Property(18);
+        ram->params[ctx->id("WRITE_MODE_A")] = Property("READ_FIRST");
+        ram->params[ctx->id("WRITE_MODE_B")] = Property("READ_FIRST");
+        ram->params[id_DOB_REG] = Property(ram == registered ? 1 : 0, 1);
+        ram->connectPort(id_CLKARDCLK, a);
+        ram->connectPort(id_CLKBWRCLK, b);
+    }
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_bram();
+    assign_timing();
+    for (const char *pin : {"DOBDO0", "DOPBDOP0", "DOADO0", "DOPADOP0"}) {
+        const bool port_b = std::string(pin) == "DOBDO0" || std::string(pin) == "DOPBDOP0";
+        const auto port = ctx->id(pin);
+        for (CellInfo *ram : {plain, registered}) {
+            int clocks = 0;
+            ASSERT_EQ(ctx->getPortTimingClass(ram, port, clocks), TMG_REGISTER_OUTPUT);
+            ASSERT_EQ(clocks, 1);
+            expect_edge(ram, pin, port_b ? "CLKBWRCLKL" : "CLKARDCLKL", RISING_EDGE);
+        }
+        const auto baseline = ctx->getPortClockingInfo(plain, port, 0).clockToQ.maxDelay();
+        const auto actual = ctx->getPortClockingInfo(registered, port, 0).clockToQ.maxDelay();
+        if (port_b) {
+            EXPECT_GT(actual, 0);
+            EXPECT_LT(actual, baseline);
+        } else {
+            EXPECT_EQ(actual, baseline);
+        }
+    }
+}
+
 TEST_F(XilinxClockEdgeTest, a_block_ram_takes_the_edge_of_each_port_clock)
 {
     // A port and the clock port it is timed on, by its exact name, and whether that is port B's clock. On a
