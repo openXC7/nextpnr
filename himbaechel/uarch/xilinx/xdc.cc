@@ -739,6 +739,97 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 for (auto n : dest)
                     named_nets.push_back(n->name);
             }
+        } else if (cmd == "set_clock_uncertainty") {
+            // set_clock_uncertainty [-setup] [-hold] <ns> <clocks, nets or ports>: the clock's capture edge moves
+            // earlier (setup) or later (hold) by that time in the timing analysis (common/kernel/timing.cc reads
+            // NEXTPNR_CLK_UNCERTAINTY_SETUP and NEXTPNR_CLK_UNCERTAINTY_HOLD, in ps). Without -setup and -hold it is
+            // both. The inter-clock form (-from, -to) is not read: its paths stay as they were.
+            bool want_setup = false, want_hold = false, got_value = false, inter_clock = false;
+            double uncertainty = 0;
+            std::vector<std::string> targets;
+            for (int c = 1; c < int(arguments.size()); c++) {
+                const std::string &a = arguments.at(c);
+                if (a == "-setup") {
+                    want_setup = true;
+                } else if (a == "-hold") {
+                    want_hold = true;
+                } else if (a == "-from" || a == "-to") {
+                    inter_clock = true;
+                    c++;
+                } else if (a == "-rise" || a == "-fall") {
+                    inter_clock = true;
+                } else if (!a.empty() && a.front() == '[') {
+                    targets.push_back(a);
+                } else if (!got_value) {
+                    try {
+                        size_t used = 0;
+                        uncertainty = std::stod(a, &used);
+                        if (used != a.size())
+                            throw std::invalid_argument(a);
+                    } catch (const std::logic_error &) {
+                        log_error("set_clock_uncertainty: '%s' is not a number (on line %d)\n", a.c_str(), lineno);
+                    }
+                    const bool is_usable = std::isfinite(uncertainty) && uncertainty >= 0;
+                    if (!is_usable)
+                        log_error("set_clock_uncertainty: '%s' is not a number of 0 or more (on line %d)\n", a.c_str(),
+                                  lineno);
+                    // the timing analysis adds it to delays of a few ns
+                    const bool is_in_range = uncertainty <= 1000.0;
+                    if (!is_in_range)
+                        log_error("set_clock_uncertainty: '%s' is more than 1000 ns (on line %d)\n", a.c_str(),
+                                  lineno);
+                    got_value = true;
+                } else {
+                    targets.push_back(a);
+                }
+            }
+            if (inter_clock) {
+                log_warning("ignoring set_clock_uncertainty with -from, -to, -rise or -fall: only the uncertainty of "
+                            "one clock is read (on line %d)\n",
+                            lineno);
+                goto nextline;
+            }
+            if (!got_value)
+                log_error("set_clock_uncertainty without a value (on line %d)\n", lineno);
+            if (targets.empty())
+                log_error("set_clock_uncertainty without a clock (on line %d)\n", lineno);
+            if (!want_setup && !want_hold)
+                want_setup = want_hold = true;
+            std::vector<NetInfo *> clock_nets;
+            for (const std::string &target : targets) {
+                const bool is_get_clocks = target.rfind("[get_clocks", 0) == 0;
+                if (is_get_clocks) {
+                    XdcClockSet selected;
+                    std::string unsupported;
+                    const bool is_read = select_clocks(target, selected, unsupported);
+                    if (!is_read) {
+                        log_warning("ignoring set_clock_uncertainty on %s: %s (on line %d)\n", target.c_str(),
+                                    unsupported.c_str(), lineno);
+                        continue;
+                    }
+                    // [get_clocks] alone is every clock, the nets a create_clock has constrained
+                    if (selected.complement) {
+                        for (auto &net : ctx->nets)
+                            if (net.second->clkconstr != nullptr)
+                                clock_nets.push_back(net.second.get());
+                    }
+                    for (IdString name : selected.nets)
+                        clock_nets.push_back(ctx->nets.at(name).get());
+                } else {
+                    std::vector<NetInfo *> found = get_nets(target);
+                    if (found.empty())
+                        log_warning("set_clock_uncertainty: target %s matched nothing (on line %d)\n", target.c_str(),
+                                    lineno);
+                    clock_nets.insert(clock_nets.end(), found.begin(), found.end());
+                }
+            }
+            const int64_t picoseconds = std::llround(uncertainty * 1000.0);
+            for (NetInfo *net : clock_nets) {
+                if (want_setup)
+                    net->attrs[ctx->id("NEXTPNR_CLK_UNCERTAINTY_SETUP")] = Property(picoseconds, 64);
+                if (want_hold)
+                    net->attrs[ctx->id("NEXTPNR_CLK_UNCERTAINTY_HOLD")] = Property(picoseconds, 64);
+            }
         } else if (cmd == "set_clock_groups" || cmd == "set_false_path") {
             // set_clock_groups -asynchronous (or -physically_exclusive, -logically_exclusive) -group <clocks> ...:
             // no path between two groups is timed, either way; one group alone, against every other clock.

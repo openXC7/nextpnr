@@ -23,6 +23,7 @@
 #include "nextpnr.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 
 NEXTPNR_NAMESPACE_BEGIN
@@ -229,6 +230,8 @@ struct SDCParser
             return cmd_get_pins(arguments);
         else if (cmd == "create_clock")
             return cmd_create_clock(arguments);
+        else if (cmd == "set_clock_uncertainty")
+            return cmd_set_clock_uncertainty(arguments);
         else if (cmd == "set_false_path")
             return cmd_set_false_path(arguments);
         else
@@ -366,6 +369,92 @@ struct SDCParser
                     ctx->addClock(net->name, 1000.0f / period);
                 }
             }
+        }
+        return std::string{};
+    }
+
+    // set_clock_uncertainty [-setup] [-hold] <ns> <nets, pins or ports>: the timing analysis reads the attributes
+    // (common/kernel/timing.cc). Without -setup and -hold it is both. The inter-clock form (-from, -to, -rise, -fall)
+    // is a warning and is not read.
+    SdcValue cmd_set_clock_uncertainty(const std::vector<SdcValue> &arguments)
+    {
+        bool want_setup = false, want_hold = false, got_value = false, inter_clock = false, got_target = false;
+        float uncertainty = 0;
+        std::vector<NetInfo *> clocks;
+        for (int i = 1; i < int(arguments.size()); i++) {
+            auto &arg = arguments.at(i);
+            if (arg.is_string) {
+                const std::string &s = arg.str;
+                if (s == "-setup") {
+                    want_setup = true;
+                } else if (s == "-hold") {
+                    want_hold = true;
+                } else if (s == "-from" || s == "-to") {
+                    inter_clock = true;
+                    i++;
+                } else if (s == "-rise" || s == "-fall") {
+                    inter_clock = true;
+                } else if (!got_value) {
+                    size_t used = 0;
+                    try {
+                        uncertainty = std::stof(s, &used);
+                    } catch (std::exception &e) {
+                        used = 0;
+                    }
+                    if (used == 0 || used != s.size())
+                        log_error("invalid argument '%s' to set_clock_uncertainty (line %d)\n", s.c_str(), lineno);
+                    if (!std::isfinite(uncertainty) || uncertainty < 0)
+                        log_error("set_clock_uncertainty needs a value of 0 or more, not '%s' (line %d)\n", s.c_str(),
+                                  lineno);
+                    // the timing analysis adds it to delays of a few ns
+                    if (uncertainty > 1000.0f)
+                        log_error("set_clock_uncertainty of '%s' is more than 1000 ns (line %d)\n", s.c_str(), lineno);
+                    got_value = true;
+                } else {
+                    log_error("unsupported argument '%s' to set_clock_uncertainty (line %d)\n", s.c_str(), lineno);
+                }
+            } else {
+                got_target = true;
+                for (const auto &ety : arg.list) {
+                    NetInfo *net = nullptr;
+                    if (ety.type == SdcEntity::ENTITY_PIN)
+                        net = ety.get_net(ctx);
+                    else if (ety.type == SdcEntity::ENTITY_NET)
+                        net = ctx->nets.at(ety.name).get();
+                    else if (ety.type == SdcEntity::ENTITY_PORT)
+                        net = ctx->ports.at(ety.name).net;
+                    else
+                        log_error("set_clock_uncertainty applies only to nets, pins, or IO ports (line %d)\n",
+                                  lineno);
+                    if (net == nullptr) {
+                        log_warning("set_clock_uncertainty: '%s' has no net, so it has no clock (line %d)\n",
+                                    ety.name.c_str(ctx), lineno);
+                        continue;
+                    }
+                    clocks.push_back(net);
+                }
+            }
+        }
+        if (inter_clock) {
+            log_warning("ignoring set_clock_uncertainty with -from, -to, -rise or -fall: only the uncertainty of one "
+                        "clock is read (line %d)\n",
+                        lineno);
+            return std::string{};
+        }
+        if (!got_value)
+            log_error("set_clock_uncertainty without a value (line %d)\n", lineno);
+        if (!got_target)
+            log_error("set_clock_uncertainty without a clock (line %d)\n", lineno);
+        if (clocks.empty())
+            log_warning("set_clock_uncertainty: no clock found, so nothing is set (line %d)\n", lineno);
+        if (!want_setup && !want_hold)
+            want_setup = want_hold = true;
+        const int64_t picoseconds = std::llround(uncertainty * 1000.0f);
+        for (NetInfo *net : clocks) {
+            if (want_setup)
+                net->attrs[ctx->id("NEXTPNR_CLK_UNCERTAINTY_SETUP")] = Property(picoseconds, 64);
+            if (want_hold)
+                net->attrs[ctx->id("NEXTPNR_CLK_UNCERTAINTY_HOLD")] = Property(picoseconds, 64);
         }
         return std::string{};
     }
