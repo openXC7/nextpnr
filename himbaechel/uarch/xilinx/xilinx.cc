@@ -2147,6 +2147,21 @@ void XilinxImpl::assign_cell_tags()
             IdString variant = ctx->idf("%s_%s_%s_%s_%s", ci->type.c_str(ctx), write_sdp ? "WSDP" : "WTDP",
                                         read_sdp ? "RSDP" : "RTDP", write_mode_a, write_mode_b);
             ci->timing_index = ctx->get_cell_timing_idx(variant);
+            // Registered port B of an x18 read-first TDP buffer. The packer connects both
+            // REGCLKB pins to the port clock. Leave old chipdbs on the original variant.
+            if (ci->type == id_RAMB36E1_RAMB36E1 && !read_sdp && !write_sdp &&
+                int_or_default(ci->params, id_DOB_REG, 0) == 1 && int_or_default(ci->params, id_DOA_REG, 0) == 0 &&
+                int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 18 &&
+                str_or_default(ci->params, ctx->id("RAM_MODE"), "TDP") == "TDP" &&
+                str_or_default(ci->params, ctx->id("EN_ECC_READ"), "FALSE") == "FALSE" &&
+                str_or_default(ci->params, ctx->id("EN_ECC_WRITE"), "FALSE") == "FALSE") {
+                NetInfo *clk = ci->getPort(ctx->id("CLKBWRCLKL"));
+                if (clk && clk == ci->getPort(ctx->id("REGCLKBL")) && clk == ci->getPort(ctx->id("REGCLKBU"))) {
+                    int idx = ctx->get_cell_timing_idx(ctx->idf("%s_DOB1", variant.c_str(ctx)));
+                    if (idx >= 0)
+                        ci->timing_index = idx;
+                }
+            }
         } else if (ci->type == id_DSP48E1_DSP48E1 && chipdb_has_dsp_variants()) {
             // The multiplier or the adder alone, with the product combinational or in the P register (see
             // the chipdb generator: only a chipdb made with --timing-cal and a "dsp48e1" table has them).
