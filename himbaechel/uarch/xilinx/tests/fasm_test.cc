@@ -160,6 +160,61 @@ TEST_F(XilinxFasmTest, route_through_in_a_tile_with_no_cells_writes_its_outmux)
     EXPECT_NE(fasm.find(prefix + "BOUTMUX.O6"), std::string::npos) << fasm;
 }
 
+// A global clock enabled every rebuffer of the clock column. Vivado enables the ones between its BUFG and the clock
+// rows that tap it.
+TEST_F(XilinxFasmTest, a_global_clock_enables_only_the_rebuffers_on_its_way)
+{
+    CellInfo *bufg = ctx->createCell(ctx->id("bufg"), id_BUFGCTRL);
+    for (BelId bel : ctx->getBels()) {
+        const bool is_bufg = ctx->getBelType(bel) == id_BUFGCTRL;
+        if (is_bufg) {
+            ctx->bindBel(bel, bufg, STRENGTH_LOCKED);
+            break;
+        }
+    }
+    ASSERT_NE(bufg->bel, BelId());
+    bufg->addOutput(id_O);
+    NetInfo *net = ctx->createNet(ctx->id("gclk"));
+    bufg->connectPort(id_O, net);
+
+    // Route the BUFG, by hand, to the nearest wire of a clock row that taps a lane.
+    const WireId source = ctx->getBelPinWire(bufg->bel, id_O);
+    dict<WireId, PipId> came_from;
+    std::vector<WireId> queue{source};
+    came_from[source] = PipId();
+    WireId target;
+    for (size_t head = 0; head < queue.size() && target == WireId(); head++) {
+        for (PipId pip : ctx->getPipsDownhill(queue.at(head))) {
+            const WireId dst = ctx->getPipDstWire(pip);
+            const bool skip_pip = came_from.count(dst) || !ctx->checkPipAvail(pip);
+            if (skip_pip)
+                continue;
+            came_from[dst] = pip;
+            queue.push_back(dst);
+            const bool is_row_tap = ctx->get_tile_type(pip.tile).str(ctx).rfind("CLK_HROW", 0) == 0;
+            if (is_row_tap) {
+                target = dst;
+                break;
+            }
+        }
+    }
+    ASSERT_NE(target, WireId());
+    for (WireId w = target; w != source; w = ctx->getPipSrcWire(came_from.at(w)))
+        ctx->bindPip(came_from.at(w), net, STRENGTH_STRONG);
+    ctx->bindWire(source, net, STRENGTH_STRONG);
+
+    int rebuffers = 0;
+    for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++)
+        rebuffers += ctx->get_tile_type(tile) == ctx->id("CLK_BUFG_REBUF");
+    const std::string fasm = write_fasm();
+    int enables = 0;
+    std::stringstream lines(fasm);
+    for (std::string line; std::getline(lines, line);)
+        enables += line.rfind("CLK_BUFG_REBUF_", 0) == 0 && line.find("_ENABLE_") != std::string::npos;
+    EXPECT_GT(enables, 0) << fasm;
+    EXPECT_LT(enables, 2 * rebuffers) << fasm;
+}
+
 // An output on a right-hand HP bank of a Kintex-7, with the slew the XDC leaves unset: SLOW
 class XilinxFasmHpSlewTest : public XilinxFasmTest
 {

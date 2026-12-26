@@ -2668,6 +2668,35 @@ struct FasmBackend
         std::set<std::string> all_gclk;
         dict<int, std::set<std::string>> hclk_by_row;
         dict<int, std::set<int>> crossed_lanes = crossed_gclk_lanes();
+        // the tile rows each global clock lane is driven or used in ("GCLK<n>" -> rows): a CLK_BUFG_REBUF passes
+        // the lane up or down only towards rows that have it, as Vivado enables them
+        dict<std::string, std::set<int>> gclk_rows;
+        const int grid_width = ctx->chip_info->width;
+        std::set<int> rebuf_rows;
+        for (int tile = 0; tile < ctx->chip_info->tile_insts.ssize(); tile++) {
+            const bool is_rebuf = ctx->get_tile_type(tile) == ctx->id("CLK_BUFG_REBUF");
+            if (is_rebuf)
+                rebuf_rows.insert(tile / grid_width);
+        }
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            NetInfo *out_net = ci->type == id_BUFGCTRL && ci->bel != BelId() ? ci->getPort(id_O) : nullptr;
+            const bool drives_nothing = out_net == nullptr;
+            if (drives_nothing)
+                continue;
+            for (auto &w : out_net->wires) {
+                PipId pip = w.second.pip;
+                const bool not_at_the_bufg = pip == PipId() || pip.tile != ci->bel.tile;
+                if (not_at_the_bufg)
+                    continue;
+                auto &pd = chip_pip_info(ctx->chip_info, pip);
+                std::string dst = IdString(chip_wire_info(ctx->chip_info, WireId(pip.tile, pd.dst_wire)).name).str(ctx);
+                const bool onto_a_lane = boost::starts_with(dst, "CLK_BUFG_CK_GCLK");
+                if (onto_a_lane)
+                    gclk_rows["GCLK" + dst.substr(std::string("CLK_BUFG_CK_GCLK").size())].insert(pip.tile /
+                                                                                                  grid_width);
+            }
+        }
 
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
@@ -2735,6 +2764,7 @@ struct FasmBackend
                 for (auto s : used_gclk) {
                     write_bit(s + "_ACTIVE");
                     all_gclk.insert(s.substr(s.find("GCLK")));
+                    gclk_rows[s.substr(s.find("GCLK"))].insert(tile / grid_width);
                 }
                 // The lanes this row only crosses (see crossed_gclk_lanes):
                 // a lane is crossed only where it is tapped elsewhere, so it
@@ -2742,8 +2772,10 @@ struct FasmBackend
                 auto crossed = crossed_lanes.find(tile);
                 const bool row_is_crossed = (crossed != crossed_lanes.end());
                 if (row_is_crossed) {
-                    for (int lane : crossed->second)
+                    for (int lane : crossed->second) {
                         write_bit(stringf("CLK_HROW_R_CK_GCLK%d_ACTIVE", lane));
+                        gclk_rows[stringf("GCLK%d", lane)].insert(tile / grid_width);
+                    }
                 }
                 for (auto s : used_ck_in) {
                     if (boost::contains(s, "HROW_CK_INT"))
@@ -2794,9 +2826,24 @@ struct FasmBackend
             std::string type = ctx->get_tile_type(tile).str(ctx);
             push(name);
             if (type == "CLK_BUFG_REBUF") {
+                // A lane runs from its BUFG to the rows that tap it.  Vivado enables both sides of every rebuffer
+                // inside that extent, ENABLE_ABOVE alone on the nearest rebuffer before its first row and
+                // ENABLE_BELOW alone on the nearest one past its last, and nothing on the others (measured on every
+                // lane of a VC707 design).
+                const int row = tile / grid_width;
                 for (auto &gclk : all_gclk) {
-                    write_bit(gclk + "_ENABLE_ABOVE");
-                    write_bit(gclk + "_ENABLE_BELOW");
+                    auto rows = gclk_rows.find(gclk);
+                    const bool lane_has_no_rows = rows == gclk_rows.end();
+                    if (lane_has_no_rows)
+                        continue;
+                    const int first = *rows->second.begin(), last = *rows->second.rbegin();
+                    const bool inside = first < row && row < last;
+                    auto next_after = rebuf_rows.upper_bound(last);
+                    auto before_first = rebuf_rows.lower_bound(first);
+                    const bool nearest_before = before_first != rebuf_rows.begin() && *std::prev(before_first) == row;
+                    const bool nearest_after = next_after != rebuf_rows.end() && *next_after == row;
+                    write_bit(gclk + "_ENABLE_ABOVE", inside || nearest_before);
+                    write_bit(gclk + "_ENABLE_BELOW", inside || nearest_after);
                 }
             } else if (boost::starts_with(type, "HCLK_CMT")) {
                 for (auto &hclk : hclk_by_row[tile / ctx->chip_info->width]) {
