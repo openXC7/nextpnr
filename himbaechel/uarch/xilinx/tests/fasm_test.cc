@@ -244,6 +244,22 @@ TEST_F(XilinxFasmTest, a_tile_with_nothing_bound_writes_no_outmux)
     EXPECT_EQ(fasm.find(xil->tile_name(tile) + ".SLICEL_X0."), std::string::npos) << fasm;
 }
 
+// A 5LUT alone in its position reads INIT[31:0] only. INIT[63:32] was a copy of it, and Vivado leaves it clear.
+TEST_F(XilinxFasmTest, a_lone_5lut_leaves_the_upper_half_of_init_clear)
+{
+    CellInfo *lut = ctx->createCell(ctx->id("lut"), id_SLICE_LUTX);
+    lut->attrs[id_X_ORIG_TYPE] = Property("LUT1");
+    lut->params[id_INIT] = Property(3, 2);
+    const int tile = find_tile("CLBLL_L");
+    const int x = tile % ctx->chip_info->width, y = tile / ctx->chip_info->width;
+    ctx->assignArchInfo();
+    xil->assign_cell_tags();
+    xil->cell_tags_set = true;
+    ctx->bindBel(ctx->getBelByLocation(Loc(x, y, BEL_5LUT)), lut, STRENGTH_LOCKED);
+    const std::string init = ".ALUT.INIT[63:0] = 64'b" + std::string(32, '0') + std::string(32, '1') + "\n";
+    EXPECT_NE(write_fasm().find(init), std::string::npos) << write_fasm();
+}
+
 // A delayed input on its way to the fabric doesn't pass the D inverter of its ILOGIC, and an IDDR in the same site may
 // have asked for it: the route must not write ZINV_D, which turns it off.
 TEST_F(XilinxFasmTest, the_delayed_route_to_the_fabric_leaves_the_d_inverter_alone)
