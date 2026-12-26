@@ -690,12 +690,13 @@ def import_bram_timings(timing, sdf, device):
         # which the packer connects to the same clock net. An arc that names the unsuffixed clock is dropped by the
         # timing analyser without a word, which left every RAMB36 read (clock-to-out of DO*) and its address and
         # data-in setup untimed. The full-width buses take the L clock; WE, EN and RSTRAM take their own half's.
+        # Both halves have ADDR bits 0..14. Only the cascade bit 15 is L-only.
 
         for u in ('L', 'U'):
             for entry in sdf.cells[("RAMBFIFO36E1", "RAMBFIFO36E1")].entries:
                 if isinstance(entry, parse_sdf.SetupHoldCheck):
-                    if entry.pin == "ADDRAU": import_bus_sethold(bram36, f"ADDRARDADDR{u}", 15 if u == 'L' else 14, f"CLKARDCLK{u}", entry)
-                    if entry.pin == "ADDRBU": import_bus_sethold(bram36, f"ADDRBWRADDR{u}", 15 if u == 'L' else 14, f"CLKBWRCLK{u}", entry)
+                    if entry.pin == "ADDRAU": import_bus_sethold(bram36, f"ADDRARDADDR{u}", 15, f"CLKARDCLK{u}", entry)
+                    if entry.pin == "ADDRBU": import_bus_sethold(bram36, f"ADDRBWRADDR{u}", 15, f"CLKBWRCLK{u}", entry)
                     if entry.pin == "WEAU": import_bus_sethold(bram36, f"WEA{u}", 4, f"CLKARDCLK{u}", entry)
                     if entry.pin == "WEBU": import_bus_sethold(bram36, f"WEBWE{u}", 8, f"CLKBWRCLK{u}", entry)
             for entry in sdf.cells[("RAMBFIFO36E1_ISFIFO_FALSE", "RAMBFIFO36E1")].entries:

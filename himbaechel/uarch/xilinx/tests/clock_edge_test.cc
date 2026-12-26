@@ -360,6 +360,8 @@ TEST_F(XilinxClockEdgeTest, an_inverter_on_a_port_clock_of_a_ramb36_is_folded_an
         expect_clock_edge(ram, "CLKARDCLKU", edge_a);
         expect_clock_edge(ram, "CLKBWRCLKL", edge_b);
         expect_clock_edge(ram, "CLKBWRCLKU", edge_b);
+        expect_edge(ram, "ADDRARDADDRU14", "CLKARDCLKU", edge_a);
+        expect_edge(ram, "ADDRBWRADDRU14", "CLKBWRCLKU", edge_b);
     }
 }
 
