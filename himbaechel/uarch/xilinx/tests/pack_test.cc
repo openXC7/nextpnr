@@ -1685,3 +1685,149 @@ TEST(XilinxIoStandardTest, a_standard_a_high_performance_bank_cannot_write_is_an
     EXPECT_EQ(pack_port(hp, "U2", "HSTL_I", 'I'), "");
     EXPECT_EQ(pack_port(hp, "U2", "SSTL15_T_DCI", 'B'), "");
 }
+
+// An IDELAYCTRL serves the I/ODELAYs of its IODELAY_GROUP, and one with another REFCLK serves another group. The
+// two groups each get a copy in every clock region that holds a delay of theirs.
+class XilinxK325tIdelayctrlTest : public XilinxPackTestK325t
+{
+  protected:
+    // The input buffer bels of two different clock regions
+    void pick_io_bels()
+    {
+        for (BelId bel : ctx->getBels()) {
+            if (ctx->getBelType(bel) != id_IOB33_INBUF_EN)
+                continue;
+            SiteIndex site = pack().get_ioctrl_site(bel);
+            bool is_new = true;
+            for (BelId seen : io_bels)
+                is_new = is_new && !(pack().get_ioctrl_site(seen) == site);
+            if (is_new)
+                io_bels.push_back(bel);
+            if (io_bels.size() == 2)
+                break;
+        }
+        ASSERT_EQ(io_bels.size(), 2u);
+        for (BelId bel : ctx->getBels())
+            if (ctx->getBelType(bel) == id_IDELAYE2_IDELAYE2)
+                delay_bels.push_back(bel);
+        ASSERT_GE(delay_bels.size(), 4u);
+    }
+
+    XC7Packer &pack()
+    {
+        if (!packer)
+            packer = std::make_unique<XC7Packer>(ctx, xil);
+        return *packer;
+    }
+
+    CellInfo *make_ctrl(const std::string &name, const std::string &refclk, const char *group)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_IDELAYCTRL);
+        ci->addInput(id_REFCLK);
+        ci->addInput(id_RST);
+        ci->addOutput(id_RDY);
+        NetInfo *net = ctx->nets.count(ctx->id(refclk)) ? ctx->nets.at(ctx->id(refclk)).get()
+                                                         : ctx->createNet(ctx->id(refclk));
+        ci->connectPort(id_REFCLK, net);
+        if (group != nullptr)
+            ci->attrs[ctx->id("IODELAY_GROUP")] = std::string(group);
+        return ci;
+    }
+
+    CellInfo *make_delay(const std::string &name, BelId io_bel, BelId delay_bel, const char *group)
+    {
+        CellInfo *ci = ctx->createCell(ctx->id(name), id_IDELAYE2_IDELAYE2);
+        ci->attrs[id_X_IO_BEL] = ctx->getBelName(io_bel).str(ctx);
+        if (group != nullptr)
+            ci->attrs[ctx->id("IODELAY_GROUP")] = std::string(group);
+        ctx->bindBel(delay_bel, ci, STRENGTH_LOCKED);
+        return ci;
+    }
+
+    // The REFCLK net of the IDELAYCTRL that ended up in the clock region of io_bel
+    NetInfo *refclk_serving(BelId io_bel)
+    {
+        BelId idelayctrl_bel = xil->get_site_bel(pack().get_ioctrl_site(io_bel), id_IDELAYCTRL);
+        CellInfo *ci = ctx->getBoundBelCell(idelayctrl_bel);
+        return ci == nullptr ? nullptr : ci->getPort(id_REFCLK);
+    }
+
+    std::vector<BelId> io_bels, delay_bels;
+    std::unique_ptr<XC7Packer> packer;
+};
+
+TEST_F(XilinxK325tIdelayctrlTest, groups_with_different_refclks_each_serve_their_own_delays)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_ddr", "refclk_ddr", "ddr");
+    make_ctrl("ctrl_eth", "refclk_eth", nullptr);
+    make_delay("dly_ddr", io_bels[0], delay_bels[0], "ddr");
+    make_delay("dly_eth", io_bels[1], delay_bels[1], nullptr);
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk_ddr")).get());
+    EXPECT_EQ(refclk_serving(io_bels[1]), ctx->nets.at(ctx->id("refclk_eth")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, one_group_keeps_a_copy_in_every_region_with_a_delay)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "g");
+    make_ctrl("ctrl_b", "refclk_a", "g");
+    make_delay("dly_0", io_bels[0], delay_bels[0], "g");
+    make_delay("dly_1", io_bels[1], delay_bels[1], "g");
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk_a")).get());
+    EXPECT_EQ(refclk_serving(io_bels[1]), ctx->nets.at(ctx->id("refclk_a")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, two_refclks_in_one_group_are_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "g");
+    make_ctrl("ctrl_b", "refclk_b", "g");
+    make_delay("dly_0", io_bels[0], delay_bels[0], "g");
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, two_refclks_without_a_group_are_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", nullptr);
+    make_ctrl("ctrl_b", "refclk_b", nullptr);
+    make_delay("dly_0", io_bels[0], delay_bels[0], nullptr);
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, two_groups_in_one_clock_region_are_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "a");
+    make_ctrl("ctrl_b", "refclk_b", "b");
+    make_delay("dly_a", io_bels[0], delay_bels[0], "a");
+    make_delay("dly_b", io_bels[0], delay_bels[1], "b");
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, a_lone_idelayctrl_serves_a_delay_of_another_group)
+{
+    pick_io_bels();
+    make_ctrl("ctrl", "refclk", "a");
+    make_delay("dly", io_bels[0], delay_bels[0], "b");
+
+    pack().pack_idelayctrl();
+
+    EXPECT_EQ(refclk_serving(io_bels[0]), ctx->nets.at(ctx->id("refclk")).get());
+}
+
+TEST_F(XilinxK325tIdelayctrlTest, a_delay_of_a_group_nothing_serves_is_an_error)
+{
+    pick_io_bels();
+    make_ctrl("ctrl_a", "refclk_a", "a");
+    make_ctrl("ctrl_b", "refclk_b", "b");
+    make_delay("dly", io_bels[0], delay_bels[0], "c");
+    EXPECT_THROW(pack().pack_idelayctrl(), log_execution_error_exception);
+}
