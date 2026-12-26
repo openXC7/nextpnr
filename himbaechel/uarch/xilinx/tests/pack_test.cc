@@ -508,6 +508,31 @@ TEST_F(XilinxPackTest, iddr_with_d_inverted_alone_is_accepted)
     EXPECT_NO_THROW(p.pack_iologic());
 }
 
+// The site has one set/reset pin, SR. An IDDR with S tied low and R driven stopped the packer.
+TEST_F(XilinxPackTest, an_iddr_with_s_tied_low_keeps_its_r_as_the_one_set_reset)
+{
+    NetInfo *d = create_input(ctx, false);
+    CellInfo *iddr = ctx->createCell(ctx->id("iddr"), id_IDDR);
+    iddr->addInput(id_D);
+    iddr->connectPort(id_D, d);
+    CellInfo *gnd = ctx->createCell(ctx->id("gnd"), id_GND);
+    gnd->addOutput(id_G);
+    gnd->connectPort(id_G, ctx->createNet(ctx->id("low")));
+    iddr->addInput(id_S);
+    iddr->connectPort(id_S, gnd->getPort(id_G));
+    CellInfo *lut = ctx->createCell(ctx->id("rstlut"), id_LUT1);
+    lut->addOutput(id_O);
+    NetInfo *rst = ctx->createNet(ctx->id("rst"));
+    lut->connectPort(id_O, rst);
+    iddr->addInput(id_R);
+    iddr->connectPort(id_R, rst);
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    p.pack_io();
+    p.pack_iologic();
+    EXPECT_EQ(iddr->getPort(id_SR), rst);
+}
+
 TEST_F(XilinxPackTest, iserdes_with_d_inverted_and_connected_whose_input_goes_to_the_fabric_is_an_error)
 {
     create_inverted_iserdes(ctx, true);
