@@ -92,6 +92,10 @@ po::options_description XilinxImpl::getUArchOptions()
                            "build (scripts/routing_dump.py from that build's --write JSON), packer-made cells included");
     specific.add_options()("carry-both-slices", po::value<std::string>(),
                            "1: a carry chain may use either slice of a logic tile (on with preplaced=)");
+    specific.add_options()("join-rule", po::value<std::string>(),
+                           "off (default)/on: charge critical arcs a delay-weighted preference cost when joining an existing net branch");
+    specific.add_options()("auto-tmg-ripup", po::value<std::string>(),
+                           "on (default, 20 iters; 10 on >150k cells), off/0, or N: bounded monotonic timing-driven ripup after legal routing");
     specific.add_options()("arc-delays", po::value<std::string>(),
                            "after routing, write each connection's routed delay and setup slack to this file");
     specific.add_options()("place-metrics", po::value<std::string>(),
@@ -1254,6 +1258,34 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.bb_margin_y = 4;
     cfg.backwards_max_iter = 200;
     cfg.perf_profile = true;
+    if (getenv("NPNR_SEED_DELAY") == nullptr) {
+        const std::string v =
+                ctx->args.options.count("join-rule") ? ctx->args.options.at("join-rule").as<std::string>() : "off";
+        bool explicit_weight = false;
+        for (auto &s : ctx->settings)
+            explicit_weight |= s.first.str(ctx) == "router2/seedDelayWeight";
+        if (!explicit_weight)
+            cfg.seed_delay_weight = (v == "on" || v == "1") ? 1.0f : 0.0f;
+    }
+    if (getenv("NPNR_AUTO_TMG_RIPUP") == nullptr) {
+        const std::string v = ctx->args.options.count("auto-tmg-ripup")
+                                      ? ctx->args.options.at("auto-tmg-ripup").as<std::string>()
+                                      : "on";
+        if (v == "off" || v == "0")
+            cfg.auto_tmg_ripup_iters = 0;
+        else if (v == "on")
+            cfg.auto_tmg_ripup_iters = (ctx->cells.size() > 150000) ? 10 : 20;
+        else {
+            char *end = nullptr;
+            errno = 0;
+            long val = std::strtol(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || errno == ERANGE || val < 0 ||
+                val > std::numeric_limits<int>::max())
+                log_error("Invalid -o auto-tmg-ripup value '%s': expected on, off, or non-negative integer.\n",
+                          v.c_str());
+            cfg.auto_tmg_ripup_iters = int(val);
+        }
+    }
 }
 
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
