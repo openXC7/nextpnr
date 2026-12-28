@@ -40,6 +40,8 @@ struct PlacerHeapCfg
     float alpha, beta;
     float criticalityExponent;
     float timingWeight;
+    double arcWeight = 0.0;
+    double arcCritMin = 0.5;
     bool timing_driven;
     // Congestion-driven spreading (prototype, off by default): estimate routing
     // congestion (RUDY) from the current placement and shrink the spreader's
