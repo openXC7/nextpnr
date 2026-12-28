@@ -1009,6 +1009,25 @@ jobs:
             timeout: 120
             pnr_flags: --placer-heap-timingweight 60 --placer-heap-congestion-spread --freq 25
 
+          # The SPARCstation 20 on the VC707 (synthgui): a SuperSPARC-class core,
+          # its PROM in 99 initialised RAMB36, DDR3 through LiteDRAM, Ethernet
+          # over SGMII and video; 124k cells, the largest netlist in the gate.
+          # This netlist, through the open flow, booted SunOS 4.1.4 and NetBSD
+          # on the board.  Its flags are its synthgui project's.  About two
+          # hours of P&R on 4 threads, inside the stretch budget.
+          - name: vc707-ss20
+            tier: stretch
+            source: netlist
+            design: vc707-ss20
+            netlist: ss20_vc707.json.gz
+            xdc: ss20_vc707.xdc
+            top: ss20_vc707
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 300
+            pnr_flags: --placer-heap-timingweight 100 --placer-heap-congestion-spread -o delay-matrix=$EX/delay-matrix-xc7vx485t.txt
+
           # A CDC 6000 processor with LiteEth over SGMII (synthgui).  About 85
           # minutes of P&R on 4 threads with the gate default flags.
           - name: vc707-cdc-eth
