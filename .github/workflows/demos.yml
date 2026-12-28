@@ -1009,6 +1009,115 @@ jobs:
             timeout: 120
             pnr_flags: --placer-heap-timingweight 60 --placer-heap-congestion-spread --freq 25
 
+          # A CDC 6000 processor with LiteEth over SGMII (synthgui).  About 85
+          # minutes of P&R on 4 threads with the gate default flags.
+          - name: vc707-cdc-eth
+            tier: stretch
+            source: netlist
+            design: vc707-cdc-eth
+            netlist: vc707-cdc-eth.json.gz
+            xdc: vc707_cdc_nextpnr.xdc
+            top: vc707_cdc_eth
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 300
+
+          # The VC707 LiteX Linux-from-ROM SoC on the Sonata board (synthgui), with
+          # its project's flags.  About 4 minutes.
+          - name: sonata-romlinux
+            tier: stretch
+            source: netlist
+            design: sonata-romlinux
+            netlist: sonata-romlinux.json.gz
+            xdc: gen_soc.xdc
+            top: gen_soc
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 120
+            pnr_flags: --placer-heap-timingweight 100 --placer-heap-congestion-spread
+
+          # legend64 bare metal on the Sonata board, running a tank game (synthgui).  Dense: HeAP's
+          # placements of cbzone, ocaml and cdc6000 did not route, so these take the
+          # static placer, as their synthgui projects do.  4 to 11 minutes.
+          - name: sonata-cbzone
+            tier: stretch
+            source: netlist
+            design: sonata-cbzone
+            netlist: sonata-cbzone.json.gz
+            xdc: top.xdc
+            top: legend64_sonata
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+            pnr_flags: --placer static -o clock-tree=on -o bram-place=on
+
+          # The same legend64 SoC running a chess program (synthgui).  Dense: HeAP's
+          # placements of cbzone, ocaml and cdc6000 did not route, so these take the
+          # static placer, as their synthgui projects do.  4 to 11 minutes.
+          - name: sonata-chess
+            tier: stretch
+            source: netlist
+            design: sonata-chess
+            netlist: sonata-chess.json.gz
+            xdc: top.xdc
+            top: legend64_sonata
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+            pnr_flags: --placer static -o clock-tree=on -o bram-place=on
+
+          # An OCaml bytecode processor on the Sonata board (synthgui).  Dense: HeAP's
+          # placements of cbzone, ocaml and cdc6000 did not route, so these take the
+          # static placer, as their synthgui projects do.  4 to 11 minutes.
+          - name: sonata-ocaml
+            tier: stretch
+            source: netlist
+            design: sonata-ocaml
+            netlist: sonata-ocaml.json.gz
+            xdc: top.xdc
+            top: ocaml_sonata
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+            pnr_flags: --placer static -o clock-tree=on -o bram-place=on
+
+          # The OCaml bytecode processor running a larger program (synthgui).  Dense: HeAP's
+          # placements of cbzone, ocaml and cdc6000 did not route, so these take the
+          # static placer, as their synthgui projects do.  4 to 11 minutes.
+          - name: sonata-mlc
+            tier: stretch
+            source: netlist
+            design: sonata-mlc
+            netlist: sonata-mlc.json.gz
+            xdc: top.xdc
+            top: ocaml_sonata
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+            pnr_flags: --placer static -o clock-tree=on -o bram-place=on
+
+          # The simple CDC 6000 core on the Sonata board (synthgui).  Dense: HeAP's
+          # placements of cbzone, ocaml and cdc6000 did not route, so these take the
+          # static placer, as their synthgui projects do.  4 to 11 minutes.
+          - name: sonata-cdc6000
+            tier: stretch
+            source: netlist
+            design: sonata-cdc6000
+            netlist: sonata-cdc6000.json.gz
+            xdc: top.xdc
+            top: sonata_cdc_top
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+            pnr_flags: --placer static -o clock-tree=on -o bram-place=on
+
     steps: &demo-steps
       - uses: actions/checkout@v4
         with:
