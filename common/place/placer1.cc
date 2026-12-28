@@ -247,6 +247,7 @@ class SAPlacer
         moveChange.init(this);
         curr_wirelen_cost = total_wirelen_cost();
         curr_timing_cost = total_timing_cost();
+        curr_cong_cost = total_cong_cost();
         last_wirelen_cost = curr_wirelen_cost;
         last_timing_cost = curr_timing_cost;
 
@@ -394,6 +395,7 @@ class SAPlacer
             // accumulating over time
             curr_wirelen_cost = total_wirelen_cost();
             curr_timing_cost = total_timing_cost();
+            curr_cong_cost = total_cong_cost();
             last_wirelen_cost = curr_wirelen_cost;
             last_timing_cost = curr_timing_cost;
             // Let the UI show visualization updates.
@@ -551,7 +553,8 @@ class SAPlacer
                 new_dist += get_constraints_distance(ctx, other_cell);
         }
         delta = lambda * (moveChange.timing_delta / std::max<double>(last_timing_cost, epsilon)) +
-                (1 - lambda) * (double(moveChange.wirelen_delta) / std::max<double>(last_wirelen_cost, epsilon));
+                (1 - lambda) * ((double(moveChange.wirelen_delta) + moveChange.cong_delta) /
+                                std::max<double>(last_wirelen_cost, epsilon));
         delta += (cfg.constraintWeight / temp) * (new_dist - old_dist) / last_wirelen_cost;
         if (cfg.netShareWeight > 0)
             delta += -cfg.netShareWeight * (net_delta_score / std::max<double>(total_net_share, epsilon));
@@ -710,7 +713,7 @@ class SAPlacer
 #endif
         compute_cost_changes(moveChange);
         delta = lambda * (moveChange.timing_delta / last_timing_cost) +
-                (1 - lambda) * (double(moveChange.wirelen_delta) / last_wirelen_cost);
+                (1 - lambda) * ((double(moveChange.wirelen_delta) + moveChange.cong_delta) / last_wirelen_cost);
         if (cfg.netShareWeight > 0) {
             delta +=
                     cfg.netShareWeight * (orig_share_cost - total_net_share) / std::max<double>(total_net_share, 1e-20);
@@ -875,13 +878,105 @@ class SAPlacer
     }
 
     // Set up the cost maps
+    // ---- congestion (cfg.congestionWeight > 0) ----
+    // The pressure of each grid tile, by axis: how far the congestion estimate of the placement as it stands reads
+    // above the target; as summed-area tables, so that a net's surcharge -- its vertical wire spread over its box,
+    // weighted by the vertical pressure there, and the same horizontally -- costs O(1) for any box.  Rebuilt from the
+    // placement at every outer iteration.
+    std::vector<double> press_v, press_h; // (W + 1) * (H + 1) prefix sums
+    int press_w = 0, press_h_rows = 0;
+    bool press_on = false;
+    std::vector<double> net_cong; // per net (udata): its surcharge as last committed
+    double curr_cong_cost = 0;
+    void refresh_congestion()
+    {
+        press_on = false;
+        if (cfg.congestionWeight <= 0)
+            return;
+        std::vector<std::vector<float>> mv, mh;
+        auto loc_of = [&](const CellInfo *c, Loc &l) -> bool {
+            if (c == nullptr || c->bel == BelId())
+                return false;
+            l = ctx->getBelLocation(c->bel);
+            return true;
+        };
+        if (!ctx->getPlacementCongestion(loc_of, mv, &mh) || mv.empty())
+            return;
+        press_w = int(mv.size());
+        press_h_rows = int(mv.front().size());
+        const int W = press_w, H = press_h_rows;
+        press_v.assign(size_t(W + 1) * (H + 1), 0.0);
+        press_h.assign(size_t(W + 1) * (H + 1), 0.0);
+        const double t = cfg.congestionTarget;
+        double peak = 0;
+        int hot = 0;
+        for (int x = 0; x < W; x++)
+            for (int y = 0; y < H; y++) {
+                const double pv = std::max(0.0, double(mv[x][y]) - t), ph = std::max(0.0, double(mh[x][y]) - t);
+                peak = std::max({peak, double(mv[x][y]), double(mh[x][y])});
+                hot += (pv > 0 || ph > 0);
+                const size_t i = size_t(x + 1) * (H + 1) + (y + 1);
+                press_v[i] = pv + press_v[size_t(x) * (H + 1) + (y + 1)] + press_v[size_t(x + 1) * (H + 1) + y] -
+                             press_v[size_t(x) * (H + 1) + y];
+                press_h[i] = ph + press_h[size_t(x) * (H + 1) + (y + 1)] + press_h[size_t(x + 1) * (H + 1) + y] -
+                             press_h[size_t(x) * (H + 1) + y];
+            }
+        press_on = true;
+        if (ctx->verbose || cong_logs++ < 3 || cong_logs % 10 == 0)
+            log_info("  congestion: Steiner map, peak %.0f%%, %d tiles above %.0f%%\n", 100 * peak, hot, 100 * t);
+    }
+    int cong_logs = 0;
+    double box_sum(const std::vector<double> &s, int x0, int y0, int x1, int y1) const
+    {
+        const int H = press_h_rows;
+        x0 = std::max(0, x0);
+        y0 = std::max(0, y0);
+        x1 = std::min(press_w - 1, x1);
+        y1 = std::min(press_h_rows - 1, y1);
+        if (x1 < x0 || y1 < y0)
+            return 0;
+        auto at = [&](int x, int y) { return s[size_t(x) * (H + 1) + y]; };
+        return at(x1 + 1, y1 + 1) - at(x0, y1 + 1) - at(x1 + 1, y0) + at(x0, y0);
+    }
+    double net_cong_cost(const NetInfo *ni, const BoundingBox &bb) const
+    {
+        if (!press_on)
+            return 0;
+        const int dx = bb.x1 - bb.x0, dy = bb.y1 - bb.y0;
+        if (dx == 0 && dy == 0)
+            return 0;
+        const double area = double(dx + 1) * double(dy + 1);
+        // Cheng's Steiner factor for the net's pins
+        const int pins = int(ni->users.entries()) + 1;
+        static const double t[] = {1.0, 1.0, 1.0, 1.0, 1.0828, 1.1536, 1.2206, 1.2823, 1.3385, 1.3991, 1.4493};
+        const double q = pins <= 10 ? t[pins] : (pins <= 50 ? 1.4493 + (pins - 10) * (2.7933 - 1.4493) / 40.0
+                                                             : 2.7933 + 0.02616 * (pins - 50));
+        const double sv = box_sum(press_v, bb.x0, bb.y0, bb.x1, bb.y1),
+                     sh = box_sum(press_h, bb.x0, bb.y0, bb.x1, bb.y1);
+        return cfg.congestionWeight * q * (cfg.hpwl_scale_y * dy * sv + cfg.hpwl_scale_x * dx * sh) / area;
+    }
+    double total_cong_cost()
+    {
+        double c = 0;
+        for (auto &net : ctx->nets) {
+            NetInfo *ni = net.second.get();
+            if (ignore_net(ni))
+                continue;
+            c += net_cong[ni->udata];
+        }
+        return c;
+    }
+
     void setup_costs()
     {
+        refresh_congestion();
+        net_cong.assign(net_bounds.size(), 0.0);
         for (auto &net : ctx->nets) {
             NetInfo *ni = net.second.get();
             if (ignore_net(ni))
                 continue;
             net_bounds[ni->udata] = get_net_bounds(ni);
+            net_cong[ni->udata] = net_cong_cost(ni, net_bounds[ni->udata]);
             if (cfg.timing_driven && int(ni->users.entries()) < cfg.timingFanoutThresh)
                 for (auto usr : ni->users.enumerate())
                     net_arc_tcost[ni->udata][usr.index.idx()] = get_timing_cost(ni, usr.value);
@@ -932,6 +1027,8 @@ class SAPlacer
 
         wirelen_t wirelen_delta = 0;
         double timing_delta = 0;
+        double cong_delta = 0;
+        std::vector<std::pair<decltype(NetInfo::udata), double>> new_cong;
 
         void init(SAPlacer *p)
         {
@@ -962,6 +1059,8 @@ class SAPlacer
             new_arc_costs.clear();
             wirelen_delta = 0;
             timing_delta = 0;
+            cong_delta = 0;
+            new_cong.clear();
         }
 
     } moveChange;
@@ -1138,6 +1237,18 @@ class SAPlacer
         for (const auto &bc : md.bounds_changed_nets_y)
             if (md.already_bounds_changed_x[bc] == MoveChangeData::NO_CHANGE)
                 md.wirelen_delta += md.new_net_bounds[bc].hpwl(cfg) - net_bounds[bc].hpwl(cfg);
+        if (press_on) {
+            auto add = [&](decltype(NetInfo::udata) bc) {
+                const double c = net_cong_cost(net_by_udata[bc], md.new_net_bounds[bc]);
+                md.cong_delta += c - net_cong[bc];
+                md.new_cong.emplace_back(bc, c);
+            };
+            for (const auto &bc : md.bounds_changed_nets_x)
+                add(bc);
+            for (const auto &bc : md.bounds_changed_nets_y)
+                if (md.already_bounds_changed_x[bc] == MoveChangeData::NO_CHANGE)
+                    add(bc);
+        }
 
         if (cfg.timing_driven) {
             for (const auto &tc : md.changed_arcs) {
@@ -1161,6 +1272,9 @@ class SAPlacer
             net_arc_tcost[tc.first.first].at(tc.first.second.idx()) = tc.second;
         curr_wirelen_cost += md.wirelen_delta;
         curr_timing_cost += md.timing_delta;
+        for (const auto &nc : md.new_cong)
+            net_cong[nc.first] = nc.second;
+        curr_cong_cost += md.cong_delta;
     }
 
     // Simple routeability driven placement
@@ -1448,6 +1562,8 @@ Placer1Cfg::Placer1Cfg(Context *ctx)
     directed_crit = ctx->setting<float>("placer1/directedCrit", 0.8);
     hpwl_scale_x = 1;
     hpwl_scale_y = 1;
+    congestionWeight = ctx->setting<float>("placer1/congestionWeight", 0);
+    congestionTarget = ctx->setting<float>("placer1/congestionTarget", 0.6f);
 }
 
 bool placer1(Context *ctx, Placer1Cfg cfg)

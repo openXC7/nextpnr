@@ -776,6 +776,12 @@ struct Arch : BaseArch<ArchRanges>
 
     bool isClusterStrict(const CellInfo *cell) const override { return uarch->isClusterStrict(cell); }
 
+    bool getPlacementCongestion(const std::function<bool(const CellInfo *, Loc &)> &loc_of,
+                                std::vector<std::vector<float>> &congestion,
+                                std::vector<std::vector<float>> *horizontal) const override
+    {
+        return uarch->getPlacementCongestion(loc_of, congestion, horizontal);
+    }
     bool getClusterPlacement(ClusterId cluster, BelId root_bel,
                              std::vector<std::pair<CellInfo *, BelId>> &placement) const override
     {

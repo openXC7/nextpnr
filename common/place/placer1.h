@@ -47,6 +47,9 @@ struct Placer1Cfg
     int passes = 15;
     float critExp = 8;
     float lambda = 0.5;
+    // placer1/congestionWeight (0: off): a net's wire through tiles the architecture's congestion estimate
+    // (Arch::getPlacementCongestion) reads above placer1/congestionTarget costs that much more per tile of it
+    float congestionWeight, congestionTarget;
 };
 
 extern bool placer1(Context *ctx, Placer1Cfg cfg);

@@ -39,6 +39,7 @@
  */
 
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -350,6 +351,29 @@ void XilinxImpl::place_metrics()
     std::fprintf(out, "# nextpnr place-metrics: placement figure of merit (no routing; predicted delays)\n");
     std::fprintf(out, "clock %s period %.3f ns; worst setup slack %.3f ns; estimated Fmax %.2f MHz\n",
                  clock_name.c_str(), period_ns, worst_ns, 1000.0 / (period_ns - worst_ns));
+    {
+        // every clock's own figure, so runs whose worst clock differs can still be set side by side
+        std::map<std::string, std::pair<double, double>> by_clock; // name -> (period, worst slack), ns
+        for (auto &e : eps) {
+            int clocks = 0;
+            ctx->getPortTimingClass(e.cell, e.port, clocks);
+            if (clocks <= 0)
+                continue;
+            TimingClockingInfo info = ctx->getPortClockingInfo(e.cell, e.port, 0);
+            const NetInfo *clk = e.cell->getPort(info.clock_port);
+            if (clk == nullptr || !clk->clkconstr)
+                continue;
+            auto it = by_clock.find(clk->name.str(ctx));
+            const double sl = ctx->getDelayNS(e.slack);
+            if (it == by_clock.end())
+                by_clock[clk->name.str(ctx)] = {ctx->getDelayNS(clk->clkconstr->period.minDelay()), sl};
+            else
+                it->second.second = std::min(it->second.second, sl);
+        }
+        for (auto &c : by_clock)
+            std::fprintf(out, "  per clock: %s period %.3f ns; worst setup slack %.3f ns; estimated Fmax %.2f MHz\n",
+                         c.first.c_str(), c.second.first, c.second.second, 1000.0 / (c.second.first - c.second.second));
+    }
     std::fprintf(out, "timed connections %d; timed endpoints %d; paths analysed %d\n", int(conns.size()),
                  int(eps.size()), int(paths.size()));
 
@@ -686,8 +710,27 @@ void XilinxImpl::place_metrics()
                      "the %d worst paths %.4f\n",
                      cap, d_cl_all, int(paths.size()), d_cl_crit);
     }
-    std::fprintf(out, "\nfom: fmax %.2f tort %.3f revs %.3f turn %.3f over250 %.2f hot %.3f cl_all %.4f cl_crit %.4f\n",
+    // the Steiner allocation's routability figures (routing_util.cc), as fields of their own on the same line
+    const SteinerSummary st = steiner_summary();
+    if (st.valid) {
+        std::fprintf(out, "\n== 6. routability (Steiner allocation over the INT tiles, calibrated, %s) ==\n",
+                     "smoothed over 5x5");
+        std::fprintf(out, "global use vertical %.2f%%, horizontal %.2f%%; window utilisation peak %.1f%%, 99th %.1f%%; "
+                          "INT tiles above full %.3f%%, overflow beyond full %.4f per tile; raw overflow %.4f%% of the "
+                          "tracks\n",
+                     100 * st.util_v, 100 * st.util_h, 100 * st.peak, 100 * st.p99, 100 * st.hot, st.over,
+                     100 * st.raw_ovf);
+    }
+    std::fprintf(out, "\nfom: fmax %.2f tort %.3f revs %.3f turn %.3f over250 %.2f hot %.3f cl_all %.4f cl_crit %.4f",
                  1000.0 / (period_ns - worst_ns), w_tort, w_revs, w_turn, d_over250, d_hot, d_cl_all, d_cl_crit);
+    if (st.valid)
+        std::fprintf(out, " st_v %.4f st_h %.4f st_peak %.4f st_p99 %.4f st_hot %.5f st_over %.5f st_raw %.5f",
+                     st.util_v, st.util_h, st.peak, st.p99, st.hot, st.over, st.raw_ovf);
+    std::fprintf(out, "\n");
+    if (st.valid)
+        log_info("place-metrics: routability: use V %.1f%% H %.1f%%, window peak %.0f%% (99th %.0f%%), %.2f%% of INT "
+                 "tiles above full, raw overflow %.3f%%\n",
+                 100 * st.util_v, 100 * st.util_h, 100 * st.peak, 100 * st.p99, 100 * st.hot, 100 * st.raw_ovf);
 
     // per path
     std::fprintf(out, "\n== the %d worst paths ==\n", int(paths.size()));

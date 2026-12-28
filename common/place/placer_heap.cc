@@ -409,6 +409,15 @@ class HeAPPlacer
             if (cfg.timing_driven)
                 tmg.run();
 
+            // placerHeap/congestionModel=steiner: a second phase.  HeAP runs as without congestion until its wirelength
+            // stops improving (congestionStall iterations); then the Steiner map pushes cells out of the tiles it reads
+            // too full, and the best of these iterations is kept instead (by wirelength: each is spread by the same
+            // map), so the spreading is not lost to a better wirelength from before it.
+            const bool steiner_model = cfg.congestionSpread && cfg.congestionModel == "steiner";
+            if (steiner_model && steiner_phase == 1 && !steiner_phase_has_best) {
+                best_hpwl = std::numeric_limits<wirelen_t>::max();
+                steiner_phase_has_best = true;
+            }
             if (legal_hpwl < best_hpwl) {
                 best_hpwl = legal_hpwl;
                 stalled = 0;
@@ -422,9 +431,34 @@ class HeAPPlacer
             } else {
                 ++stalled;
             }
+            if (steiner_model && steiner_phase == 0 && stalled >= cfg.congestionStall) {
+                steiner_phase = 1;
+                stalled = 0;
+                log_info("    congestion-spread: wirelength converged at iteration #%d; Steiner spreading from here\n",
+                         iter + 1);
+            }
             for (auto &cl : cell_locs) {
                 cl.legal_x = cl.x;
                 cl.legal_y = cl.y;
+            }
+            // placerHeap/congestionModel=steiner: the map the next iteration's spreading uses, from this iteration's
+            // legal placement (the spreader's own positions pile cells on a tile, and read as many times too full)
+            if (cfg.congestionSpread && cfg.congestionModel == "steiner") {
+                auto loc_of = [&](const CellInfo *c, Loc &l) -> bool {
+                    if (c == nullptr)
+                        return false;
+                    if (c->bel != BelId()) {
+                        l = ctx->getBelLocation(c->bel);
+                        return true;
+                    }
+                    if (c->udata < 0 || c->udata >= int(cell_locs.size()))
+                        return false;
+                    const CellLocation &cl = cell_locs.at(c->udata);
+                    l = Loc(std::max(0, std::min(max_x, cl.legal_x)), std::max(0, std::min(max_y, cl.legal_y)), 0);
+                    return true;
+                };
+                if (ctx->getPlacementCongestion(loc_of, steiner_map, nullptr))
+                    steiner_map_iter = iter + 1;
             }
             ctx->yield();
             ++iter;
@@ -529,6 +563,36 @@ class HeAPPlacer
                 if (!placer1_refine(ctx, placer1_cfg)) {
                     return false;
                 }
+                // placerHeap/refineReference (xilinx: -o preplaced-refine): the cells pinned to a reference
+                // placement (STRENGTH_USER, from their BEL attribute) are let go, but for I/O, block RAM and DSP, and annealed once more
+                // from where they are, by the annealer's own objective.  With every other cell placed around them
+                // first, the start is the reference placement itself: what the annealer does to it says whether its
+                // objective agrees with the tool that made it.
+                if (ctx->setting<bool>("placerHeap/refineReference", false)) {
+                    int released = 0;
+                    for (auto &cell : ctx->cells) {
+                        CellInfo *ci = cell.second.get();
+                        if (ci->bel == BelId() || ci->belStrength != STRENGTH_USER)
+                            continue;
+                        const std::string t = ci->type.str(ctx);
+                        const bool io = t.find("IOB") != std::string::npos || t.find("LOGIC") != std::string::npos ||
+                                        t.find("DELAY") != std::string::npos || t.find("SERDES") != std::string::npos ||
+                                        t.find("PAD") != std::string::npos || t.find("BUF") != std::string::npos ||
+                                        t.find("MMCM") != std::string::npos || t.find("PLL") != std::string::npos ||
+                                        t.find("GT") != std::string::npos || t.find("PSEUDO") != std::string::npos;
+                        // block RAM and DSP keep theirs too: their pins are mapped by the placement step that
+                        // puts them (xilinx's bram-place), which the annealer's moves do not run
+                        const bool hard = t.find("RAMB") != std::string::npos || t.find("DSP") != std::string::npos ||
+                                          t.find("FIFO") != std::string::npos;
+                        if (io || hard)
+                            continue;
+                        ci->belStrength = STRENGTH_WEAK;
+                        released++;
+                    }
+                    log_info("refine-reference: %d cells let go from the reference's bels; annealing\n", released);
+                    if (!placer1_refine(ctx, placer1_cfg))
+                        return false;
+                }
             }
         }
 
@@ -577,6 +641,12 @@ class HeAPPlacer
     // Performance counting
     double solve_time = 0, cl_time = 0, sl_time = 0;
     int iter = 0;
+    // the Steiner congestion map (placerHeap/congestionModel=steiner), built once per iteration: every spreader pass
+    // of an iteration uses the one built at its first, the placement having moved little between them
+    int steiner_map_iter = -1;
+    int steiner_phase = 0;              // 0: wirelength only; 1: the Steiner map spreads
+    bool steiner_phase_has_best = false; // the best solution is phase 1's
+    std::vector<std::vector<float>> steiner_map;
 
     // Assign udata
     void init_cells()
@@ -2211,6 +2281,40 @@ class HeAPPlacer
             if (!cong_on)
                 return;
             int W = p->max_x + 1, H = p->max_y + 1;
+            if (p->cfg.congestionModel == "steiner") {
+                // the architecture's own estimate, against capacity: above congestionTarget a tile is pushed
+                auto loc_of = [&](const CellInfo *c, Loc &l) -> bool {
+                    if (c == nullptr)
+                        return false;
+                    const CellLocation &cl = p->cell_locs.at(c->udata);
+                    l = Loc(std::max(0, std::min(p->max_x, cl.x)), std::max(0, std::min(p->max_y, cl.y)), 0);
+                    return true;
+                };
+                (void)loc_of;
+                // the map of the last legal placement (none before the first: no push), from phase 1 on
+                const auto &m = p->steiner_map;
+                if (m.empty() || p->steiner_phase == 0) {
+                    congestion.clear();
+                    return;
+                }
+                {
+                    const float target = p->cfg.congestionTarget > 0 ? p->cfg.congestionTarget : 1.0f;
+                    congestion.assign(W, std::vector<float>(H, 0.0f));
+                    float peak = 0;
+                    int hot = 0;
+                    for (int x = 0; x < W; x++)
+                        for (int y = 0; y < H; y++) {
+                            const float u = (x < int(m.size()) && y < int(m[x].size())) ? m[x][y] : 0.0f;
+                            congestion[x][y] = u / target;
+                            peak = std::max(peak, u);
+                            hot += u > target;
+                        }
+                    log_info("    congestion-spread: Steiner map, peak utilisation %.0f%%, %d tiles above %.0f%% "
+                             "(weight %.2f)\n",
+                             100 * peak, hot, 100 * target, cong_w);
+                    return;
+                }
+            }
             congestion.assign(W, std::vector<float>(H, 0.0f));
             if (!p->cfg.congestionCapH.empty()) {
                 init_congestion_absolute();
@@ -2976,7 +3080,12 @@ PlacerHeapCfg::PlacerHeapCfg(Context *ctx)
     congestionSpread = ctx->setting<bool>("placerHeap/congestionSpread", false);
     legaliseEffort = setting_by_name<int>(ctx, "placerHeap/legaliseEffort", 8);
     congestionWeight = ctx->setting<float>("placerHeap/congestionWeight", 0.5f);
+    {
+        auto cm = ctx->settings.find(ctx->id("placerHeap/congestionModel"));
+        congestionModel = cm == ctx->settings.end() ? std::string("rudy") : cm->second.as_string();
+    }
     congestionTarget = ctx->setting<float>("placerHeap/congestionTarget", 0.8f);
+    congestionStall = ctx->setting<int>("placerHeap/congestionStall", 5);
     parallelRefine = ctx->setting<bool>("placerHeap/parallelRefine", false);
     netShareWeight = ctx->setting<float>("placerHeap/netShareWeight", 0);
     disableCtrlSet = ctx->setting<bool>("placerHeap/noCtrlSet", false);

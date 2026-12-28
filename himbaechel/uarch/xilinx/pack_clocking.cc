@@ -1048,6 +1048,10 @@ void XilinxImpl::route_clocks()
                          sink_wire_name);
             }
 
+            if (sink_wire == WireId())
+                log_error("clock '%s': its sink %s.%s (on %s) has no wire for that pin\n", clk_net->name.c_str(ctx),
+                          usr.cell->name.c_str(ctx), usr.port.c_str(ctx),
+                          usr.cell->bel == BelId() ? "no bel" : ctx->nameOfBel(usr.cell->bel));
             visit.push(sink_wire);
             while (!visit.empty()) {
                 WireId curr = visit.front();
