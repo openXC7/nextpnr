@@ -195,6 +195,12 @@ struct XilinxImpl : HimbaechelAPI
     std::shared_ptr<struct SteinerGrid> steiner_grid_;
     bool congestion_estimate_written = false;
     const struct SteinerGrid &steiner_grid();
+    struct SteinerSummary
+    {
+        bool valid = false;
+        double util_v = 0, util_h = 0, peak = 0, p99 = 0, hot = 0, over = 0, raw_ovf = 0;
+    };
+    SteinerSummary steiner_summary(); // routing_util.cc: the placement's routability, for place-metrics' fom line
     bool getPlacementCongestion(const std::function<bool(const CellInfo *, Loc &)> &loc_of,
                                 std::vector<std::vector<float>> &congestion,
                                 std::vector<std::vector<float>> *horizontal) const override;

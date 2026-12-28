@@ -835,4 +835,62 @@ bool XilinxImpl::getPlacementCongestion(const std::function<bool(const CellInfo 
     return true;
 }
 
+// The placement's routability in a few figures, for -o place-metrics's "fom:" line (autotune reads them): the Steiner
+// allocation of the placed design, calibrated and smoothed as for the placers (getPlacementCongestion), over the INT
+// tiles: the global use of the tracks by axis, the peak and 99th percentile of the window utilisation, the share of INT
+// tiles above full, and the overflow beyond full summed over the tiles per tile; and the unsmoothed overflow (tracks
+// wanted beyond a tile's own, summed, over all the tracks), the allocation's own figure.
+XilinxImpl::SteinerSummary XilinxImpl::steiner_summary()
+{
+    SteinerSummary r;
+    SteinerGrid g = steiner_grid();
+    const auto &opt = ctx->args.options;
+    const double kv = opt.count("congestion-scale-v") ? std::stod(opt.at("congestion-scale-v").as<std::string>()) : 1.2;
+    const double kh = opt.count("congestion-scale-h") ? std::stod(opt.at("congestion-scale-h").as<std::string>()) : 1.3;
+    const int rad = opt.count("congestion-smooth") ? std::stoi(opt.at("congestion-smooth").as<std::string>()) : 2;
+    steiner_allocate(ctx, g, [&](const CellInfo *c) { return c->bel == BelId() ? -1 : g.int_of(ctx->getBelLocation(c->bel)); });
+    const int W = g.W, H = g.H;
+    std::vector<double> dv(size_t(W) * H, 0), cvv(size_t(W) * H, 0), dh(size_t(W) * H, 0), chh(size_t(W) * H, 0);
+    double av = 0, cv = 0, ah = 0, ch = 0, raw_ovf = 0, raw_cap = 0;
+    for (auto &t : g.ints) {
+        const size_t i = size_t(t.y) * W + t.x;
+        dv[i] = kv * (t.alloc[0] + t.alloc[1]);
+        cvv[i] = t.cap[0] + t.cap[1];
+        dh[i] = kh * (t.alloc[2] + t.alloc[3]);
+        chh[i] = t.cap[2] + t.cap[3];
+        av += dv[i], cv += cvv[i], ah += dh[i], ch += chh[i];
+        for (int d = 0; d < 4; d++) {
+            raw_ovf += std::max(0.0, double(t.alloc[d]) - double(t.cap[d]));
+            raw_cap += t.cap[d];
+        }
+    }
+    std::vector<double> u;
+    u.reserve(g.ints.size());
+    for (auto &t : g.ints) {
+        double a = 0, b = 0, c = 0, d = 0;
+        for (int yy = std::max(0, t.y - rad); yy <= std::min(H - 1, t.y + rad); yy++)
+            for (int xx = std::max(0, t.x - rad); xx <= std::min(W - 1, t.x + rad); xx++) {
+                const size_t i = size_t(yy) * W + xx;
+                a += dv[i], b += cvv[i], c += dh[i], d += chh[i];
+            }
+        u.push_back(std::max(b > 0 ? a / b : 0.0, d > 0 ? c / d : 0.0));
+    }
+    if (u.empty())
+        return r;
+    r.valid = true;
+    r.util_v = cv > 0 ? av / cv : 0;
+    r.util_h = ch > 0 ? ah / ch : 0;
+    for (double x : u) {
+        r.hot += x > 1.0;
+        r.over += std::max(0.0, x - 1.0);
+    }
+    r.hot /= u.size();
+    r.over /= u.size();
+    std::sort(u.begin(), u.end());
+    r.peak = u.back();
+    r.p99 = u[std::min(u.size() - 1, size_t(0.99 * u.size()))];
+    r.raw_ovf = raw_cap > 0 ? raw_ovf / raw_cap : 0;
+    return r;
+}
+
 NEXTPNR_NAMESPACE_END
