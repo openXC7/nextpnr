@@ -640,6 +640,7 @@ jobs:
           - name: vc707-ledtest
             tier: essential
             lvs: true
+            no_rom: true
             source: netlist
             design: vc707-ledtest
             netlist: vc707-ledtest.json.gz
@@ -1408,7 +1409,10 @@ jobs:
                           if hexre.match(t) and set(t) != {"0"}:
                               real += 1
           print("INIT words with real content:", real)
-          if real == 0:
+          # no_rom: a design with nothing to initialise (vc707-ledtest holds
+          # its pads at constants: no LUT, no RAM) says so, and only then is
+          # an empty netlist not an error
+          if real == 0 and "${{ matrix.no_rom }}" != "true":
               sys.exit("::error::netlist carries no initialised memory; its "
                        "ROM is empty and the SoC would boot into nothing")
           EOF
