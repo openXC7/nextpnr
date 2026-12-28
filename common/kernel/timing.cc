@@ -727,6 +727,23 @@ static int setup_multicycle(const Context *ctx, IdString cell, IdString clock)
     return int(cycles);
 }
 
+// set_clock_uncertainty on the capture clock net (NEXTPNR_CLK_UNCERTAINTY_SETUP or _HOLD, in ps, set by the
+// xilinx XDC parser). 0 if the net has none.
+static delay_t clock_uncertainty(const Context *ctx, IdString clock, const char *attr)
+{
+    if (clock == IdString() || !ctx->nets.count(clock))
+        return 0;
+    // no name is interned for a design that sets none
+    auto name = ctx->idstring_str_to_idx->find(attr);
+    if (name == ctx->idstring_str_to_idx->end())
+        return 0;
+    const auto &attrs = ctx->nets.at(clock)->attrs;
+    auto found = attrs.find(IdString(name->second));
+    if (found == attrs.end() || found->second.is_string)
+        return 0;
+    return std::max<delay_t>(0, ctx->getDelayFromNS(double(found->second.as_int64()) / 1000.0));
+}
+
 void TimingAnalyser::walk_backward()
 {
     // Assign initial required time to domain endpoints
@@ -734,6 +751,8 @@ void TimingAnalyser::walk_backward()
     // to 0ns
     for (domain_id_t dom_id = 0; dom_id < domain_id_t(domains.size()); ++dom_id) {
         auto &dom = domains.at(dom_id);
+        const delay_t setup_uncertainty = clock_uncertainty(ctx, dom.key.clock, "NEXTPNR_CLK_UNCERTAINTY_SETUP");
+        const delay_t hold_uncertainty = clock_uncertainty(ctx, dom.key.clock, "NEXTPNR_CLK_UNCERTAINTY_HOLD");
         for (auto &ep : dom.endpoints) {
             auto &pd = ports.at(ep.first);
             DelayPair init_required(0);
@@ -759,6 +778,8 @@ void TimingAnalyser::walk_backward()
             int mcp = setup_multicycle(ctx, ep.first.cell, dom.key.clock);
             if (mcp > 1)
                 init_required.min_delay += ctx->nets.at(dom.key.clock)->clkconstr->period.minDelay() * (mcp - 1);
+            init_required.min_delay -= setup_uncertainty;
+            init_required.max_delay += hold_uncertainty;
             set_required_time(ep.first, dom_id, init_required, 1, clock_key);
         }
     }
