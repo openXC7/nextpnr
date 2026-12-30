@@ -24,7 +24,8 @@
 #     congestion, held under a ceiling, rather than a bitstream.
 #
 #   manual -- the `manual` job at the end: stretch entries too long to run
-#     on every push (vc707-heavyhash4, about six hours).  They run only on a
+#     on every push (vc707-heavyhash4, about six hours; vc707-sigil, which
+#     nothing has routed yet).  They run only on a
 #     workflow_dispatch with the `manual` input ticked, with the same steps
 #     as the gate (a YAML anchor), and are non-blocking like stretch.
 #
@@ -117,7 +118,7 @@ on:
   workflow_dispatch:
     inputs:
       manual:
-        description: Also run the manual-only entries (vc707-heavyhash4, about 6 h; selector-s1..s3, 3-4 h each)
+        description: Also run the manual-only entries (vc707-heavyhash4, about 6 h; vc707-sigil, the full 6 h; selector-s1..s3, 3-4 h each)
         type: boolean
         default: false
 
@@ -1413,6 +1414,28 @@ jobs:
             die: xc7vx485t
             timeout: 360
             pnr_flags: --placer-heap-beta 0.7 --placer-heap-congestion-spread -o replicate=off
+
+          # Sigil, an RV64GCV core with a crypto engine, in legend64's VC707
+          # SoC (L2 cache, LiteDRAM DDR3, LiteEth over a GTX, SD host): 260k
+          # cells and 66% of the LUTs, from Verilator's structural backend.
+          # The densest design in the gate, and here for the legaliser: so far
+          # nothing has routed it.  synthgui's autotune got a static placement
+          # (23 MHz estimated against 25), and router2 then spent 21 hours
+          # without finishing its first pass, stuck on PMP address nets that
+          # the placer had spread 200 rows from their comparators.  Not proven
+          # on hardware: the same RTL through Vivado boots Debian on a VC707,
+          # but no open-flow bitstream exists.  It takes the gate's placer
+          # flags until a setup that routes it is found.  See its README.
+          - name: vc707-sigil
+            tier: stretch
+            source: netlist
+            design: vc707-sigil
+            netlist: sigil_vc707.json.gz
+            xdc: sigil_vc707.xdc
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 360
 
           # The placement selector at seeds 1-3 (examples/sonata-photoframe/
           # selector): eight placements, then up to three 45-minute routes,
