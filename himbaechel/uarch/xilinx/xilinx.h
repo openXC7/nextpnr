@@ -31,6 +31,14 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// Look up an IdString only if it was already interned, avoiding IdString renumbering on runs
+// that never create an optional attribute/parameter name.
+inline IdString existing_id(const Context *ctx, const std::string &s)
+{
+    auto found = ctx->idstring_str_to_idx->find(s);
+    return found == ctx->idstring_str_to_idx->end() ? IdString() : IdString(found->second);
+}
+
 struct XilinxCellTags
 {
     union

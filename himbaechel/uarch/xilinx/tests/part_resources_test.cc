@@ -167,6 +167,10 @@ TEST_F(XilinxLutLimitTest, a_carry_bit_is_one_lut)
         }
     }
     XC7Packer p(ctx, xil);
+    // Disable DI bypass so each carry bit creates both a 6LUT (S) and 5LUT (DI) feedthrough,
+    // exercising the dual-LUT carry-bit count check.
+    ctx->args.options.insert(
+            std::make_pair(std::string("carry-di-bypass"), po::variable_value(boost::any(std::string("off")), false)));
     // pack_carries() ties open carry inputs to the ground net, which pack_constants() makes, as in a build
     p.pack_constants();
     p.pack_carries();
