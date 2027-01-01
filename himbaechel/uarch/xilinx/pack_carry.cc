@@ -345,7 +345,7 @@ void XC7Packer::pack_carries()
     pool<IdString> lut_types{id_LUT1, id_LUT2, id_LUT3, id_LUT4, id_LUT5};
 
     pool<IdString> folded_nets;
-    int moved = 0, duplicated = 0, bypassed = 0;
+    int moved = 0, duplicated = 0, bypassed = 0, di_shared = 0;
     // A DI input's mux has two legs: the position's O5, or the AX/BX/CX/DX
     // bypass pin straight from the fabric.  A net that is not a LUT output
     // fitting beside the S LUT used to get a buffer LUT in the 5LUT (9,000
@@ -538,14 +538,23 @@ void XC7Packer::pack_carries()
             const bool di_is_constant = c4_di != nullptr && (c4_di->name == gnd_net || c4_di->name == vcc_net);
             NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
             const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
-            const bool di_takes_bypass = c4_di != nullptr && di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit;
+            // A DI net that is already an input of the S LUT passes through the 5LUT on that same pin
+            // (fixup_placement gives a net on both LUTs one pin): the buffer costs no pin and no route.  The
+            // bypass pin would cost both -- one more sink on the net, and the X pin the position's flip-flops
+            // need for a fabric-fed D -- to free a 5LUT that can only take a LUT reading the S LUT's own pins.
+            // That is most DIs of an adder (DI is one operand, S = a ^ b), and it is where the bypass made
+            // a nearly full part unroutable (sonata-linux, openXC7/nextpnr#404).  Vivado packs it the same way.
+            const bool di_has_no_lut = !di_lut;
+            const bool di_on_s_pin = di_has_no_lut && c4_di != nullptr && s_lut != nullptr &&
+                                     unique_lut_inputs.count(c4_di->name);
+            const bool di_takes_bypass =
+                    c4_di != nullptr && di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit && !di_on_s_pin;
             int lut_inp_count = int(unique_lut_inputs.size());
             if (!s_lut)
                 ++lut_inp_count; // for feedthrough
-            const bool di_has_no_lut = !di_lut;
             if (di_has_no_lut) {
-                const bool di_needs_feedthrough = !di_takes_bypass;
-                if (di_needs_feedthrough)
+                const bool di_needs_own_pin = !di_takes_bypass && !di_on_s_pin;
+                if (di_needs_own_pin)
                     ++lut_inp_count; // for feedthrough
             }
             if (lut_inp_count > 5) {
@@ -581,6 +590,8 @@ void XC7Packer::pack_carries()
                     pr.port = ctx->idf("DI[%d]", z);
                     auto di_feed = feed_through_lut(c4_di, {pr});
                     di_lut = di_feed;
+                    if (di_on_s_pin && s_lut != nullptr)
+                        ++di_shared;
                 }
             }
             // Constrain LUTs relative to root CARRY4
@@ -611,6 +622,8 @@ void XC7Packer::pack_carries()
     const bool some_di_bypassed = bypassed > 0;
     if (some_di_bypassed)
         log_info("   %d carry DI inputs take the bypass pin instead of a buffer LUT.\n", bypassed);
+    if (di_bypass_allowed && di_shared > 0)
+        log_info("   %d carry DI inputs pass through the 5LUT on a pin the S LUT already has.\n", di_shared);
 
     for (auto net : folded_nets)
         ctx->nets.erase(net);

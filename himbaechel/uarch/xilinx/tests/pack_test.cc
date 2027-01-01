@@ -2112,6 +2112,52 @@ TEST_F(XilinxPackTest, carry_s_lut5_keeps_its_place_when_the_di_takes_the_bypass
     EXPECT_EQ(s1_feeds, 0);
 }
 
+// An adder's DI is one of its operands, already an input of the S LUT (S = a ^ b).  The 5LUT passes it on that
+// pin at no cost; the bypass pin would add a sink to the net and take the X pin from the position's flip-flops.
+// Taking it anyway left sonata-linux unroutable with some seeds (#404).
+TEST_F(XilinxPackTest, carry_di_on_an_s_lut_pin_passes_through_the_5lut)
+{
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("on")), false)));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di[4] = {gnd, nullptr, fabric_net(ctx, "x2"), nullptr};
+    CellInfo *mapped = create_carry4(ctx, "add", di, gnd);
+    NetInfo *a1 = ctx->nets.at(ctx->id("add_a1")).get();
+    mapped->connectPort(ctx->id("DI[1]"), a1);
+    // position 3: a five-input S LUT, its DI on one of the five pins -- the budget stays at five
+    CellInfo *s3 = ctx->cells.at(ctx->id("add_s3")).get();
+    s3->type = id_LUT5;
+    for (int j = 2; j < 5; j++) {
+        s3->addInput(ctx->idf("I%d", j));
+        s3->connectPort(ctx->idf("I%d", j), fabric_net(ctx, stringf("add_c%d", j).c_str()));
+    }
+    s3->params[id_INIT] = Property(0x96969696, 32);
+    NetInfo *c4_net = ctx->nets.at(ctx->id("add_c4")).get();
+    mapped->connectPort(ctx->id("DI[3]"), c4_net);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    // only the DI from elsewhere takes the bypass pin
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), 1 << 2);
+    EXPECT_EQ(di_lut_count(ctx), 3);
+    // the feed-throughs read the S LUTs' own nets, and the LUT5 keeps position 3's 6LUT
+    for (int z : {1, 3}) {
+        CellInfo *feed = nullptr;
+        for (auto &cell : ctx->cells)
+            if (cell.second->name.str(ctx).find(stringf("$DI[%d]", z)) != std::string::npos)
+                feed = cell.second.get();
+        ASSERT_NE(feed, nullptr);
+        EXPECT_EQ(feed->getPort(id_I0), z == 1 ? a1 : c4_net);
+        EXPECT_EQ(feed->constr_z, (z << 4) | BEL_5LUT);
+    }
+    EXPECT_EQ(s3->cluster, c4->cluster);
+    EXPECT_EQ(s3->constr_z, (3 << 4) | BEL_6LUT);
+}
+
 TEST_F(XilinxPackTest, carry_di_from_a_single_load_lut_packs_the_lut)
 {
     // A LUT whose only load is DI goes into the position's 5LUT as before
