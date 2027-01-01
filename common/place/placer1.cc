@@ -166,13 +166,16 @@ class SAPlacer
                                   loc_name.c_str(), bel_type.c_str(ctx), cell->name.c_str(ctx), cell->type.c_str(ctx));
                     }
                     auto bound_cell = ctx->getBoundBelCell(bel);
-                    if (bound_cell) {
+                    const bool packing_already_put_it_there = (bound_cell == cell);
+                    if (bound_cell && !packing_already_put_it_there) {
                         log_error(
                                 "Cell \'%s\' cannot be bound to bel \'%s\' since it is already bound to cell \'%s\'\n",
                                 cell->name.c_str(ctx), loc_name.c_str(), bound_cell->name.c_str(ctx));
                     }
 
-                    ctx->bindBel(bel, cell, STRENGTH_USER);
+                    // The constraint agrees with the binding that packing made, so it stays as it is.
+                    if (!packing_already_put_it_there)
+                        ctx->bindBel(bel, cell, STRENGTH_USER);
                     if (!ctx->isBelLocationValid(bel, /* explain_invalid */ true)) {
                         IdString bel_type = ctx->getBelType(bel);
                         log_error("Bel \'%s\' of type \'%s\' is not valid for cell "

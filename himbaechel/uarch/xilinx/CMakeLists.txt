@@ -41,6 +41,7 @@ set(TEST_SOURCES
     tests/json_frontend_test.cc
     tests/output_mux_test.cc
     tests/pack_test.cc
+    tests/placer1_test.cc
     tests/part_resources_test.cc
     tests/pcie_input_delay_test.cc
     tests/pip_delay_test.cc
