@@ -2205,8 +2205,10 @@ TEST_F(XilinxPackTest, carry_di0_keeps_a_lut_when_cyinit_has_the_pin)
     EXPECT_EQ(di_lut_count(ctx), 4);
 }
 
-TEST_F(XilinxPackTest, carry_di_bypass_is_off_unless_asked_for)
+TEST_F(XilinxPackTest, carry_di_bypass_off_keeps_the_buffer_luts)
 {
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("off")), false)));
     XC7Packer p(ctx, xil);
     p.pack_constants();
     NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();

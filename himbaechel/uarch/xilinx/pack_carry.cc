@@ -353,11 +353,11 @@ void XC7Packer::pack_carries()
     // LUT input); Vivado routes it to the bypass pin.  The bypass pin is
     // shared with the flip-flop's own bypass and the F7/F8 select, which
     // the legality model already arbitrates through x_sigs, so the choice is
-    // recorded on the CARRY4 for the tag builder.  Opt-in
-    // (-o carry-di-bypass=on): it saves the buffers, but router2 then stalls
-    // for hours on a nearly full part with some seeds.
-    const bool di_bypass_allowed = ctx->args.options.count("carry-di-bypass") &&
-                                   ctx->args.options.at("carry-di-bypass").as<std::string>() == "on";
+    // recorded on the CARRY4 for the tag builder.  On by default on this
+    // branch, to measure it in every CI job; -o carry-di-bypass=off restores
+    // the buffers.
+    const bool di_bypass_allowed = !(ctx->args.options.count("carry-di-bypass") &&
+                                     ctx->args.options.at("carry-di-bypass").as<std::string>() == "off");
     const IdString gnd_net = ctx->id("$PACKER_GND_NET"), vcc_net = ctx->id("$PACKER_VCC_NET");
 
     for (auto &grp : groups) {

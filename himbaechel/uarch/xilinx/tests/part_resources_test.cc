@@ -166,6 +166,9 @@ TEST_F(XilinxLutLimitTest, a_carry_bit_is_one_lut)
             carry->addOutput(ctx->idf("CO[%d]", z));
         }
     }
+    // the DIs take buffer LUTs, not the bypass pin (on by default on this branch)
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("off")), false)));
     XC7Packer p(ctx, xil);
     // pack_carries() ties open carry inputs to the ground net, which pack_constants() makes, as in a build
     p.pack_constants();
