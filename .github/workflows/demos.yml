@@ -372,6 +372,335 @@ jobs:
             timeout: 90
 
           # ---------------------------------------------------------------
+          # essential / small examples and netlists that the other CI suites
+          # build: xc7-bitstream-tools' verify_examples.sh (examples and the
+          # yosys netlists of its committed LiteX gateware) and synthgui's
+          # quick regression set (synthgui's own synthesis).  Each P&Rs in
+          # under two minutes and is proved by LVS, so a change that breaks
+          # one of them is seen here first rather than in another repository.
+          # ---------------------------------------------------------------
+
+          # The xc7a35t blinky xc7-bitstream-tools builds (an LED counter).
+          - name: arty-a35
+            tier: essential
+            synth: -nobram
+            lvs: true
+            source: example
+            design: arty-a35
+            xdc: arty.xdc
+            family: artix7
+            part: xc7a35tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # A Johnson counter on the Sonata board, from the sonata example.
+          - name: sonata-johnson
+            tier: essential
+            synth: -nobram
+            lvs: true
+            source: example
+            design: sonata
+            top: johnson_sonata
+            xdc: johnson_sonata.xdc
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # The Sonata board blinky, from the sonata example.
+          - name: sonata-blinky
+            tier: essential
+            synth: -nobram
+            lvs: true
+            source: example
+            design: sonata
+            top: blinky_sonata
+            xdc: blinky_sonata.xdc
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # A bit-banged UART repeating one string, from the VC707 board clock.
+          - name: vc707-telegraph
+            tier: essential
+            synth: -nobram
+            lvs: true
+            source: example
+            design: vc707-telegraph
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # A transceiver reference clock from a pad (IBUFDS_GTE2 -> BUFG): the one
+          # entry that binds an IBUFDS_GTE2.
+          - name: vc707-gtrefclk
+            tier: essential
+            synth: -nobram
+            lvs: true
+            source: example
+            design: vc707-gtrefclk
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # A carry chain whose CYINIT is taken from the fabric (PRECYINIT.AX).
+          - name: vc707-gatedcount
+            tier: essential
+            synth: -nobram
+            lvs: true
+            source: example
+            design: vc707-gatedcount
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # A minimal LiteX SoC with the SERV CPU, BIOS and SRAM in block RAM.
+          - name: vc707-litex
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-litex
+            netlist: vc707-litex.json.gz
+            xdc: xilinx_vc707.xdc
+            top: xilinx_vc707
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # The SERV LiteX SoC with LiteEth over the SGMII transceiver.
+          - name: vc707-litex-eth
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-litex-eth
+            netlist: vc707-litex-eth.json.gz
+            xdc: xilinx_vc707.xdc
+            top: xilinx_vc707
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # The SERV LiteX SoC with LiteSDCard on the SD slot.
+          - name: vc707-serv-sd
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-serv-sd
+            netlist: vc707-serv-sd.json.gz
+            xdc: xilinx_vc707.xdc
+            top: xilinx_vc707
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # LiteSDCard driven to its first transfer by a state machine, no CPU.
+          - name: vc707-sdtest
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-sdtest
+            netlist: vc707-sdtest.json.gz
+            xdc: vc707_sdtest.xdc
+            top: vc707_sdtest
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # The Sonata board UART telegraph (synthgui).
+          - name: sonata-telegraph
+            tier: essential
+            lvs: true
+            source: netlist
+            design: sonata-telegraph
+            netlist: sonata-telegraph.json.gz
+            xdc: top.xdc
+            top: top
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # A counter on the Sonata board's LCD (synthgui).
+          - name: sonata-lcd
+            tier: essential
+            lvs: true
+            source: netlist
+            design: sonata-lcd
+            netlist: sonata-lcd.json.gz
+            xdc: top.xdc
+            top: top
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # A block RAM write and read-back test on the Sonata board (synthgui).
+          - name: sonata-bramtest
+            tier: essential
+            lvs: true
+            source: netlist
+            design: sonata-bramtest
+            netlist: sonata-bramtest.json.gz
+            xdc: top.xdc
+            top: top
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # The Sonata board's HyperRAM test (synthgui).
+          - name: sonata-hyperram
+            tier: essential
+            lvs: true
+            source: netlist
+            design: sonata-hyperram
+            netlist: sonata-hyperram.json.gz
+            xdc: top.xdc
+            top: top
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # The Sonata joystick and LCD demo (synthgui).
+          - name: sonata-joystick
+            tier: essential
+            lvs: true
+            source: netlist
+            design: sonata-joystick
+            netlist: sonata-joystick.json.gz
+            xdc: top.xdc
+            top: top
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # A snake game on the Sonata LCD (synthgui).
+          - name: sonata-snake
+            tier: essential
+            lvs: true
+            source: netlist
+            design: sonata-snake
+            netlist: sonata-snake.json.gz
+            xdc: top.xdc
+            top: top
+            family: artix7
+            part: xc7a50tcsg324-1
+            die: xc7a50t
+            timeout: 60
+
+          # A UART transmitter on the VC707 (synthgui).
+          - name: vc707-counter
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-counter
+            netlist: vc707-counter.json.gz
+            xdc: top.xdc
+            top: top
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # A UART calculator in block RAM on the VC707 (synthgui).
+          - name: vc707-calc
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-calc
+            netlist: vc707-calc.json.gz
+            xdc: top_min.xdc
+            top: top
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # A block RAM test over the VC707's UART (synthgui).
+          - name: vc707-bramtest
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-bramtest
+            netlist: vc707-bramtest.json.gz
+            xdc: vc707_bramtest_open.xdc
+            top: vc707_bramtest
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # The VC707 LEDs held at a pattern: HP-bank output pads (synthgui).
+          - name: vc707-ledtest
+            tier: essential
+            lvs: true
+            no_rom: true
+            source: netlist
+            design: vc707-ledtest
+            netlist: vc707-ledtest.json.gz
+            xdc: vc707_ledtest.xdc
+            top: vc707_ledtest
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # A static read of the VC707's BPI flash pins (synthgui).
+          - name: vc707-flashprobe
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-flashprobe
+            netlist: vc707-flashprobe.json.gz
+            xdc: vc707_flashprobe.xdc
+            top: vc707_flashprobe
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # A JTAG-to-BPI-flash bridge: two BSCANE2 and 16 bidirectional IOBUFs
+          # (synthgui).
+          - name: vc707-bpi-bridge
+            tier: essential
+            lvs: true
+            lvs_blocked: "the extraction ties BSCANE2's outputs to 1 where the synthesis leaves them free, so the BPI state machine they drive differs, jrrk2/fasm2netlist#6"
+            lvs_blocked_differ: 61
+            source: netlist
+            design: vc707-bpi-bridge
+            netlist: vc707-bpi-bridge.json.gz
+            xdc: vc707_bpi_bridge.xdc
+            top: vc707_bpi_bridge
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # Slice bypass pins and LUT and flop route-throughs (synthgui).
+          - name: vc707-routethru
+            tier: essential
+            lvs: true
+            source: netlist
+            design: vc707-routethru
+            netlist: vc707-routethru.json.gz
+            xdc: top.xdc
+            top: top
+            family: virtex7
+            part: xc7vx485tffg1761-2
+            die: xc7vx485t
+            timeout: 60
+
+          # ---------------------------------------------------------------
           # essential / demo projects (pre-synthesized netlists)
           # ---------------------------------------------------------------
 
@@ -1018,7 +1347,7 @@ jobs:
           # -- every LiteX SoC's BIOS -- would be forced into LUTs by it.
           yosys -p "read_verilog -lib +/xilinx/cells_sim.v; \
                     read_verilog ${sources[*]}; \
-                    synth_xilinx -flatten -abc9 ${{ matrix.synth }} -arch xc7 -top top; \
+                    synth_xilinx -flatten -abc9 ${{ matrix.synth }} -arch xc7 -top ${{ matrix.top || 'top' }}; \
                     write_json ${{ matrix.name }}.json"
           # An example may be in the gate precisely because it does NOT
           # build: a minimal reproducer for a defect is worth more pinned
@@ -1036,7 +1365,7 @@ jobs:
           # no --seed here on purpose; see the SEEDS note in the header
           if ./build/nextpnr-himbaechel \
                --device ${{ matrix.part }} \
-               -o xdc="$EX/top.xdc" \
+               -o xdc="$EX/${{ matrix.xdc || 'top.xdc' }}" \
                --json "${{ matrix.name }}.json" \
                -o fasm="${{ matrix.name }}.fasm" \
                ${{ matrix.lvs && format('-o placement={0}_placement.json', matrix.name) || '' }} \
@@ -1164,7 +1493,10 @@ jobs:
                           if hexre.match(t) and set(t) != {"0"}:
                               real += 1
           print("INIT words with real content:", real)
-          if real == 0:
+          # no_rom: a design with nothing to initialise (vc707-ledtest holds
+          # its pads at constants: no LUT, no RAM) says so, and only then is
+          # an empty netlist not an error
+          if real == 0 and "${{ matrix.no_rom }}" != "true":
               sys.exit("::error::netlist carries no initialised memory; its "
                        "ROM is empty and the SoC would boot into nothing")
           EOF
@@ -1410,8 +1742,14 @@ jobs:
           case "${{ matrix.source }}" in
             example)
               gold="${{ matrix.name }}.json"
-              xdc="$EX/top.xdc"
-              top=top ;;
+              xdc="$EX/${{ matrix.xdc || 'top.xdc' }}"
+              top="${{ matrix.top || 'top' }}" ;;
+            netlist)
+              # the shipped netlist is its own gold: what was placed is what
+              # the bitstream must still be
+              gold="${{ matrix.name }}.json"
+              xdc="$EX/${{ matrix.xdc }}"
+              top="${{ matrix.top }}" ;;
             demo-project)
               gold="demo-projects/${{ matrix.project }}/${{ matrix.top }}.json"
               xdc="demo-projects/${{ matrix.project }}/${{ matrix.top }}.xdc"
