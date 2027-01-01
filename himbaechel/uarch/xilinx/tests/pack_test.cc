@@ -2158,6 +2158,90 @@ TEST_F(XilinxPackTest, carry_di_on_an_s_lut_pin_passes_through_the_5lut)
     EXPECT_EQ(s3->constr_z, (3 << 4) | BEL_6LUT);
 }
 
+// Sourcery on #406: a five-input S LUT with a second load (so moved or duplicated into the carry position, not
+// taken as its only load) beside a DI that needs no pin of its own -- one on the bypass pin, or one on a pin the S
+// LUT already has.  The move's budget counted a DI feed-through pin for both (5 + 1 > 5) and left S to a
+// feed-through: a LUT more, and a LUT delay more on S.
+static CellInfo *shared_s_lut5(Context *ctx, CellInfo *mapped, int z)
+{
+    CellInfo *s = ctx->cells.at(ctx->idf("add_s%d", z)).get();
+    s->type = id_LUT5;
+    for (int j = 2; j < 5; j++) {
+        s->addInput(ctx->idf("I%d", j));
+        s->connectPort(ctx->idf("I%d", j), fabric_net(ctx, stringf("add_z%dc%d", z, j).c_str()));
+    }
+    s->params[id_INIT] = Property(0x96969696, 32);
+    CellInfo *other = ctx->createCell(ctx->idf("add_s%d_other", z), id_FDRE);
+    for (auto p : {id_C, id_CE, id_D, id_R})
+        other->addInput(p);
+    other->addOutput(id_Q);
+    other->connectPort(id_D, mapped->getPort(ctx->idf("S[%d]", z)));
+    return s;
+}
+
+TEST_F(XilinxPackTest, carry_shared_s_lut5_keeps_its_place_beside_a_di_that_needs_no_pin)
+{
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("on")), false)));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di[4] = {gnd, fabric_net(ctx, "x1"), nullptr, gnd};
+    CellInfo *mapped = create_carry4(ctx, "add", di, gnd);
+    CellInfo *s1 = shared_s_lut5(ctx, mapped, 1); // DI from elsewhere: the bypass pin
+    CellInfo *s2 = shared_s_lut5(ctx, mapped, 2); // DI on one of the S LUT's own pins
+    NetInfo *on_s2 = ctx->nets.at(ctx->id("add_z2c3")).get();
+    mapped->connectPort(ctx->id("DI[2]"), on_s2);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), 1 << 1);
+    for (int z : {1, 2}) {
+        CellInfo *s = z == 1 ? s1 : s2;
+        EXPECT_EQ(s->cluster, c4->cluster);
+        EXPECT_EQ(s->constr_z, (z << 4) | BEL_6LUT);
+        int s_feeds = 0;
+        for (auto &cell : ctx->cells)
+            if (cell.second->name.str(ctx).find(stringf("$S[%d]", z)) != std::string::npos)
+                s_feeds++;
+        EXPECT_EQ(s_feeds, 0);
+    }
+}
+
+// Sourcery on #406 thought a DI LUT dropped by the five-input budget then got a feed-through instead of the bypass
+// pin.  It takes the bypass pin: its net, the DI LUT's output, is on no pin of the S LUT.
+TEST_F(XilinxPackTest, carry_di_lut_that_does_not_fit_takes_the_bypass_pin)
+{
+    ctx->args.options.insert(std::make_pair(std::string("carry-di-bypass"),
+                                            po::variable_value(boost::any(std::string("on")), false)));
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *di[4] = {gnd, nullptr, gnd, gnd};
+    CellInfo *mapped = create_carry4(ctx, "add", di, gnd);
+    // DI[1] from a single-load LUT4 on four nets the S LUT2 doesn't read: 2 + 4 > 5
+    CellInfo *dl = ctx->createCell(ctx->id("add_d1"), id_LUT4);
+    for (int j = 0; j < 4; j++) {
+        dl->addInput(ctx->idf("I%d", j));
+        dl->connectPort(ctx->idf("I%d", j), fabric_net(ctx, stringf("add_d1i%d", j).c_str()));
+    }
+    dl->addOutput(id_O);
+    dl->params[id_INIT] = Property(0x6996, 16);
+    NetInfo *d1 = ctx->createNet(ctx->id("add_d1o"));
+    dl->connectPort(id_O, d1);
+    mapped->connectPort(ctx->id("DI[1]"), d1);
+
+    p.pack_carries();
+
+    CellInfo *c4 = packed_carry4(ctx);
+    ASSERT_NE(c4, nullptr);
+    EXPECT_EQ(int_or_default(c4->params, ctx->id("DI_BYPASS"), 0), 1 << 1);
+    EXPECT_EQ(di_lut_count(ctx), 3); // positions 0, 2 and 3 (constants); none for position 1
+    EXPECT_EQ(dl->cluster, ClusterId()); // the LUT4 is placed on its own
+}
+
 TEST_F(XilinxPackTest, carry_di_from_a_single_load_lut_packs_the_lut)
 {
     // A LUT whose only load is DI goes into the position's 5LUT as before

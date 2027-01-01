@@ -482,6 +482,14 @@ void XC7Packer::pack_carries()
                     }
                 }
             }
+            // A DI with no LUT beside the S LUT takes the bypass pin unless it is a constant (a LUT INIT, see
+            // below), position 0's bypass pin carries CYINIT, or the net is on a pin of the S LUT (see di_on_s_pin):
+            // then it needs no LUT input in the budget, and the S LUT keeps the 6LUT whatever its input count.
+            // Decided before the S LUT's move or duplicate below, whose budget it is part of.
+            const bool di_is_constant = c4_di != nullptr && (c4_di->name == gnd_net || c4_di->name == vcc_net);
+            NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
+            const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
+            const bool di_bypass_eligible = c4_di != nullptr && di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit;
             if (s_dup_source) {
                 // On a 7-series slice the O6 of the LUT in position z drives the CARRY4 S
                 // input, the flip-flop D mux (AFFMUX) and the slice output pin at once.
@@ -497,7 +505,13 @@ void XC7Packer::pack_carries()
                 pool<IdString> shared_inputs = unique_lut_inputs;
                 for (IdString ix : s_dup_inputs)
                     shared_inputs.insert(ix);
-                const int shared_input_count = int(shared_inputs.size()) + (di_lut ? 0 : 1);
+                // The DI costs a pin of its own only as a feed-through on a net the pair doesn't read already: a
+                // DI on one of the shared S LUT's pins passes through on it, and one that takes the bypass pin
+                // needs none (Sourcery on #406: counting a pin for either turned a five-input shared S LUT into a
+                // feed-through)
+                const bool di_on_shared_pin = c4_di != nullptr && shared_inputs.count(c4_di->name);
+                const bool di_needs_pin = !di_lut && !di_on_shared_pin && !di_bypass_eligible;
+                const int shared_input_count = int(shared_inputs.size()) + (di_needs_pin ? 1 : 0);
                 const bool duplicate_fits = shared_input_count <= 5;
                 const bool source_is_free = s_dup_source->cluster == ClusterId();
                 if (duplicate_fits && source_is_free) {
@@ -532,12 +546,6 @@ void XC7Packer::pack_carries()
                     ++duplicated;
                 }
             }
-            // A DI with no LUT beside the S LUT takes the bypass pin unless it is a constant (a LUT INIT, see
-            // below) or position 0's bypass pin carries CYINIT: then it needs no LUT input in the budget, and
-            // the S LUT keeps the 6LUT whatever its input count
-            const bool di_is_constant = c4_di != nullptr && (c4_di->name == gnd_net || c4_di->name == vcc_net);
-            NetInfo *cyinit = (z == 0) ? c4->getPort(id_CYINIT) : nullptr;
-            const bool bypass_pin_is_cyinit = cyinit != nullptr && cyinit != c4_di;
             // A DI net that is already an input of the S LUT passes through the 5LUT on that same pin
             // (fixup_placement gives a net on both LUTs one pin): the buffer costs no pin and no route.  The
             // bypass pin would cost both -- one more sink on the net, and the X pin the position's flip-flops
@@ -547,8 +555,7 @@ void XC7Packer::pack_carries()
             const bool di_has_no_lut = !di_lut;
             const bool di_on_s_pin = di_has_no_lut && c4_di != nullptr && s_lut != nullptr &&
                                      unique_lut_inputs.count(c4_di->name);
-            const bool di_takes_bypass =
-                    c4_di != nullptr && di_bypass_allowed && !di_is_constant && !bypass_pin_is_cyinit && !di_on_s_pin;
+            const bool di_takes_bypass = di_bypass_eligible && !di_on_s_pin;
             int lut_inp_count = int(unique_lut_inputs.size());
             if (!s_lut)
                 ++lut_inp_count; // for feedthrough
