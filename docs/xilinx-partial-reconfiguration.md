@@ -136,8 +136,9 @@ centre's frames showed three bits that no prjxray-db feature covers, beside `ICA
 27_2205`. They are now the feature `CFG_CENTER_MID.ICAP.IN_USE`, and `fasm.cc` writes it for any `ICAPE2`.
 
 This needs a prjxray-db with that feature, and `fasm2frames` is expected to reject the design otherwise. That only
-concerns designs that instantiate an `ICAPE2`. So far it is added for `virtex7` and `artix7`, the two
-families measured.
+concerns designs that instantiate an `ICAPE2`. So far it is added for `virtex7`, `artix7`, and `kintex7`, the three
+families measured (Kintex-7 `CFG_CENTER_MID.ICAP.IN_USE` was added in
+openXC7/prjxray#153 and verified with `ICAP_X0Y1` `IPROG` on `xc7k480t`).
 
 **The top site.** There are two ICAP sites, and the packer now defaults to the top one, `ICAP_X0Y1`. A `BEL`
 constraint still overrides that.
@@ -195,7 +196,7 @@ circuit's own routing, which is why depth 0 can exceed depth 1 above.
 - **Register reads on the VC707.** The LiteX register core's BIOS command printed the same value for IDCODE, STAT and
   CTL0 there. The IDCODE is right, and the Sonata test shows the three registers differ, so the cause is probably in that
   core or command, but it has not been checked.
-- **Kintex-7, Spartan-7 and Zynq-7 ICAP bits.** These are not measured, and those databases do not have the feature.
+- **Spartan-7 and Zynq-7 ICAP bits.** These are not measured, and those databases do not have the feature.
 - **Other families' windows.** The flow has only been run on the xc7vx485t.
 
 ## Known limitations
