@@ -1590,8 +1590,8 @@ class HeAPPlacer
             for (auto sz : fb->at(nx).at(ny)) {
                 // List of cells and their destination
                 std::vector<std::pair<CellInfo *, BelId>> targets;
-                // List of bels we placed things at; and the cell that was there before if applicable
-                dict<BelId, CellInfo *> moves_made;
+                // List of bels we touched and the (cell, strength) previously bound there, if any
+                dict<BelId, std::pair<CellInfo *, PlaceStrength>> moves_made;
 
                 if (!ctx->getClusterPlacement(ci->cluster, sz, targets))
                     continue;
@@ -1620,23 +1620,27 @@ class HeAPPlacer
                 if (ctrl_set_group != -1 && !ctrl_set_match)
                     goto fail;
 
-                // Actually perform the move; keeping track of the moves we make so we can revert them if needed
+                // Actually perform the move; keeping track of original occupants and strengths for rollback
                 for (auto &target : targets) {
                     CellInfo *bound = ctx->getBoundBelCell(target.second);
                     if (bound != nullptr) {
                         if (bound->cluster != ClusterId()) {
                             for (auto cell : p->cluster2cells[bound->cluster]) {
                                 if (cell->bel != BelId()) {
-                                    moves_made[cell->bel] = cell;
+                                    if (!moves_made.count(cell->bel))
+                                        moves_made[cell->bel] = std::make_pair(cell, cell->belStrength);
                                     ctx->unbindBel(cell->bel);
                                 }
                             }
                         } else {
+                            if (!moves_made.count(target.second))
+                                moves_made[target.second] = std::make_pair(bound, bound->belStrength);
                             ctx->unbindBel(target.second);
                         }
+                    } else if (!moves_made.count(target.second)) {
+                        moves_made[target.second] = std::make_pair(nullptr, STRENGTH_NONE);
                     }
                     ctx->bindBel(target.second, target.first, STRENGTH_STRONG);
-                    moves_made[target.second] = bound;
                 }
                 // Check that the move we have made is legal
                 for (auto &move : moves_made) {
@@ -1646,19 +1650,22 @@ class HeAPPlacer
 
                 if (false) {
                 fail:
-                    // If the move turned out to be illegal; revert all the moves we made
+                    // If the move turned out to be illegal; unbind all touched bels first, then restore
+                    // original cells with their original placement strength.
                     for (auto &move : moves_made) {
                         if (ctx->getBoundBelCell(move.first)) {
                             ctx->unbindBel(move.first);
                         }
-                        if (move.second != nullptr) {
-                            ctx->bindBel(move.first, move.second, STRENGTH_WEAK);
+                    }
+                    for (auto &move : moves_made) {
+                        if (move.second.first != nullptr) {
+                            ctx->bindBel(move.first, move.second.first, move.second.second);
                         }
                     }
                     continue;
                 }
                 for (auto &move : moves_made) {
-                    if (move.second)
+                    if (move.second.first)
                         p->unbind_ctrl_set(move.first);
                 }
                 for (auto &target : targets) {
@@ -1670,11 +1677,12 @@ class HeAPPlacer
                 }
                 for (auto &move : moves_made) {
                     // Where we have ripped up cells; add them to the queue
-                    if (move.second != nullptr && (move.second->cluster == ClusterId() ||
-                                                   ctx->getClusterRootCell(move.second->cluster) == move.second))
-                        remaining.emplace(p->chain_size[move.second->name] *
-                                                  p->cfg.get_cell_legalisation_weight(ctx, move.second),
-                                          move.second->name);
+                    CellInfo *ripped = move.second.first;
+                    if (ripped != nullptr &&
+                        (ripped->cluster == ClusterId() || ctx->getClusterRootCell(ripped->cluster) == ripped))
+                        remaining.emplace(p->chain_size[ripped->name] *
+                                                  p->cfg.get_cell_legalisation_weight(ctx, ripped),
+                                          ripped->name);
                 }
 
                 placed = true;
