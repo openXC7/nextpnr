@@ -151,6 +151,7 @@ struct XilinxPacker
                                 std::vector<NetInfo *> address, NetInfo *di, NetInfo *dout, bool o5, int z,
                                 const CellInfo *macro);
     void pack_dram();
+    pool<IdString> convert_dram_leaf_cells();
 
     // Constant pins
     dict<IdString, dict<IdString, bool>> tied_pins;

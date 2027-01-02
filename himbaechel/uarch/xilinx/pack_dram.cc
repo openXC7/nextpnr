@@ -21,6 +21,7 @@
 #include <boost/optional.hpp>
 #include <iterator>
 #include <queue>
+#include <regex>
 #include <unordered_set>
 #include "chain_utils.h"
 #include "design_utils.h"
@@ -157,10 +158,143 @@ void XilinxPacker::create_muxf_tree(CellInfo *base, const std::string &name_base
     constrain_muxf_tree(mux_root, base, zoffset);
 }
 
+// A two-bit parameter of a leaf cell: a number, or the text Vivado writes in its netlists ("2'b11")
+static int read_leaf_param(const Context *ctx, const CellInfo *ci, const char *name)
+{
+    auto found = ci->params.find(ctx->id(name));
+    const bool is_default = found == ci->params.end();
+    if (is_default)
+        return 0;
+    const bool is_number = !found->second.is_string;
+    if (is_number)
+        return int(found->second.as_int64());
+    static const std::regex number(" *(?:[0-9]*'([bdh])|(0x))?([0-9a-f]+) *", std::regex::icase);
+    std::smatch parts;
+    const std::string text = found->second.as_string();
+    const bool is_readable = std::regex_match(text, parts, number) && parts[3].length() <= 4;
+    if (!is_readable)
+        log_error("%s '%s': cannot read %s = '%s'\n", ci->type.c_str(ctx), ctx->nameOf(ci), name, text.c_str());
+    const char letter = parts[1].matched ? char(std::tolower(parts[1].str()[0])) : parts[2].matched ? 'h' : 'd';
+    return int(std::strtol(parts[3].str().c_str(), nullptr, letter == 'b' ? 2 : letter == 'h' ? 16 : 10));
+}
+
+// RAMS64E and RAMD64E write when WADR7 and WADR6 are their RAM_ADDRESS_SPACE; a bit of RAM_ADDRESS_MASK takes its
+// WADR out of that comparison.  Vivado sets both in a memory of 64, one in a memory of 128 and none in one of 256.
+// Is every write of this cell its own, as in a memory of 64?
+static bool writes_at_any_wadr67(const Context *ctx, const CellInfo *ci)
+{
+    const int mask = read_leaf_param(ctx, ci, "RAM_ADDRESS_MASK");
+    const int space = read_leaf_param(ctx, ci, "RAM_ADDRESS_SPACE");
+    for (int i = 0; i < 2; i++) {
+        const bool is_masked = (mask >> i) & 1;
+        if (is_masked)
+            continue;
+        const NetInfo *net = ci->getPort(ctx->id(i == 0 ? "WADR6" : "WADR7"));
+        const bool is_low = net == nullptr || net->name == ctx->id("$PACKER_GND_NET");
+        const bool is_high = !is_low && net->name == ctx->id("$PACKER_VCC_NET");
+        const bool always_matches = ((space >> i) & 1) ? is_high : is_low;
+        if (!always_matches)
+            return false;
+    }
+    return true;
+}
+
+// The distributed-RAM leaf cells, one per LUT, appear in netlists written by
+// Vivado and in hand-written designs; yosys never emits them.  Each becomes the
+// macro that does the same, so that the macros' packing below groups it with
+// the cells that share its write port and gives the site its write-address LUT:
+//   RAMS64E -> RAM64X1S, RAMS32 -> RAM32X1D (SPO only),
+//   RAMD64E -> RAM64X1D, RAMD32 -> RAM32X1D (SPO if the read address is the
+//   write address, else DPO).
+// Leaf cells of memories deeper than 64 are not supported.
+// Returns the ones that read at their write address.
+pool<IdString> XilinxPacker::convert_dram_leaf_cells()
+{
+    pool<IdString> read_at_write_address;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        // Compared as text, to create no id in the designs without these cells: the order of the ids can move a placement
+        const std::string &type = ci->type.str(ctx);
+        const bool is_single_port = type == "RAMS64E" || type == "RAMS32";
+        const bool is_64 = type == "RAMS64E" || type == "RAMD64E";
+        const bool is_leaf_cell = is_single_port || is_64 || type == "RAMD32";
+        if (!is_leaf_cell)
+            continue;
+        const int abits = is_64 ? 6 : 5;
+
+        if (is_64) {
+            const bool is_deeper = !writes_at_any_wadr67(ctx, ci);
+            if (is_deeper)
+                log_error("%s '%s' is part of a memory deeper than 64 (see its WADR6, WADR7, RAM_ADDRESS_MASK and "
+                          "RAM_ADDRESS_SPACE): distributed-RAM leaf cells of those memories are not supported\n",
+                          ci->type.c_str(ctx), ctx->nameOf(ci));
+            for (const char *port : {"WADR6", "WADR7"})
+                ci->disconnectPort(ctx->id(port));
+            ci->params.erase(ctx->id("RAM_ADDRESS_MASK"));
+            ci->params.erase(ctx->id("RAM_ADDRESS_SPACE"));
+        }
+
+        ci->renamePort(id_CLK, id_WCLK);
+        ci->renamePort(id_I, id_D);
+        const bool sets_clock_edge = ci->params.count(id_IS_CLK_INVERTED);
+        if (sets_clock_edge) {
+            ci->params[id_IS_WCLK_INVERTED] = ci->params.at(id_IS_CLK_INVERTED);
+            ci->params.erase(id_IS_CLK_INVERTED);
+        }
+
+        bool reads_at_write_address = true;
+        if (is_single_port) {
+            for (int i = 0; i < abits; i++)
+                ci->renamePort(ctx->idf("ADR%d", i), ctx->idf("A%d", i));
+        } else {
+            for (int i = 0; i < abits; i++)
+                reads_at_write_address &= ci->getPort(ctx->idf("RADR%d", i)) == ci->getPort(ctx->idf("WADR%d", i));
+            for (int i = 0; i < abits; i++) {
+                ci->renamePort(ctx->idf("WADR%d", i), ctx->idf("A%d", i));
+                if (reads_at_write_address)
+                    ci->disconnectPort(ctx->idf("RADR%d", i));
+                else
+                    ci->renamePort(ctx->idf("RADR%d", i), ctx->idf("DPRA%d", i));
+            }
+        }
+
+        const bool becomes_ram64x1s = is_64 && is_single_port;
+        if (becomes_ram64x1s) {
+            ci->type = id_RAM64X1S;
+        } else {
+            const bool can_drive_from_address_lut = reads_at_write_address && ci->getPort(id_O) != nullptr;
+            if (can_drive_from_address_lut)
+                read_at_write_address.insert(ci->name);
+            ci->renamePort(id_O, reads_at_write_address ? id_SPO : id_DPO);
+            ci->type = is_64 ? id_RAM64X1D : id_RAM32X1D;
+        }
+    }
+    return read_at_write_address;
+}
+
+// The cells that write on the falling edge: the same memory without the _1, with its clock inverted
+static void convert_falling_edge_dram(Context *ctx)
+{
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        // Compared as text, as in convert_dram_leaf_cells()
+        const std::string &type = ci->type.str(ctx);
+        const bool writes_on_falling_edge = type == "RAM32X1S_1" || type == "RAM32X1D_1" || type == "RAM64X1S_1" ||
+                                            type == "RAM64X1D_1" || type == "RAM128X1S_1";
+        if (!writes_on_falling_edge)
+            continue;
+        ci->type = ctx->id(type.substr(0, type.size() - 2));
+        const bool is_inverted_twice = bool_or_default(ci->params, id_IS_WCLK_INVERTED);
+        ci->params[id_IS_WCLK_INVERTED] = Property(is_inverted_twice ? 0 : 1, 1);
+    }
+}
+
 void XilinxPacker::pack_dram()
 {
 
     log_info("Packing DRAM..\n");
+    const pool<IdString> read_at_write_address = convert_dram_leaf_cells();
+    convert_falling_edge_dram(ctx);
 
     dict<DRAMControlSet, std::vector<CellInfo *>> dram_groups;
     dict<IdString, DRAMType> dram_types;
@@ -270,6 +404,13 @@ void XilinxPacker::pack_dram()
     }
 
     int height = /*ctx->xc7 ? 4 : 8*/ 4;
+    // A leaf cell read at its write address goes first in its group, so that it
+    // becomes the site's write-address LUT instead of a separate one being added.
+    // A RAM64M or RAM32M that Vivado wrote out as leaf cells then fills one site.
+    for (auto &group : dram_groups)
+        std::stable_partition(group.second.begin(), group.second.end(),
+                              [&](const CellInfo *cell) { return read_at_write_address.count(cell->name) != 0; });
+
     // Grouped DRAM
     for (auto &group : dram_groups) {
         auto &cs = group.first;
