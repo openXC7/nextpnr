@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <boost/optional.hpp>
+#include <functional>
 #include <iterator>
 #include <queue>
 #include <unordered_set>
@@ -1313,13 +1314,22 @@ void XilinxPacker::generate_constraints()
         return constr;
     };
 
+    // A BUFGCTRL with two clocks passes one of them at a time, and its output has to work at the faster one. The second
+    // input can get its clock after the output got the first one's: a shorter period then replaces it, here and in what
+    // is derived from it. A constraint of the user stays as it is.
+    auto gets_faster = [&](const NetInfo *to, delay_t period) {
+        const delay_t old_period = to->clkconstr->period.minDelay();
+        return !user_constrained.count(to->name) && period < old_period;
+    };
+
     auto set_constraint = [&](CellInfo *ci, IdString port, std::unique_ptr<ClockConstraint> constr) {
         if (!ci->ports.count(port))
             return;
         NetInfo *to = ci->ports.at(port).net;
         if (to == nullptr)
             return;
-        if (to->clkconstr != nullptr) {
+        const bool keeps_its_clock = to->clkconstr != nullptr && !gets_faster(to, constr->period.minDelay());
+        if (keeps_its_clock) {
             if (!equals_epsilon_constr(*to->clkconstr, *constr) && user_constrained.count(to->name))
                 log_warning("    Overriding derived constraint of %.1f MHz on net %s with user-specified constraint of "
                             "%.1f MHz.\n",
@@ -1338,7 +1348,10 @@ void XilinxPacker::generate_constraints()
         NetInfo *from = ci->ports.at(fromPort).net, *to = ci->ports.at(toPort).net;
         if (from == nullptr || from->clkconstr == nullptr || to == nullptr)
             return;
-        if (to->clkconstr != nullptr) {
+        // The period as it is stored below, so that copying the same clock again does not look like a faster one
+        const delay_t period = ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->period.min_delay) / ratio);
+        const bool keeps_its_clock = to->clkconstr != nullptr && !gets_faster(to, period);
+        if (keeps_its_clock) {
             if (!equals_epsilon(to->clkconstr->period.minDelay(),
                                 delay_t(from->clkconstr->period.minDelay() / ratio)) &&
                 user_constrained.count(to->name))
@@ -1351,12 +1364,120 @@ void XilinxPacker::generate_constraints()
         to->clkconstr = std::unique_ptr<ClockConstraint>(new ClockConstraint());
         to->clkconstr->low = DelayPair(ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->low.min_delay) / ratio));
         to->clkconstr->high = DelayPair(ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->high.min_delay) / ratio));
-        to->clkconstr->period =
-                DelayPair(ctx->getDelayFromNS(ctx->getDelayNS(from->clkconstr->period.min_delay) / ratio));
+        to->clkconstr->period = DelayPair(period);
         log_info("    Derived frequency constraint of %.1f MHz for net %s\n", MHz(to->clkconstr->period.minDelay()),
                  to->name.c_str(ctx));
         changed_nets.insert(to->name);
     };
+
+    // An input of a BUFGCTRL with its CE or its S tied low never comes out: a BUFGMUX with a constant select passes one
+    // clock, and the other one does not count.
+    auto is_tied_low = [&](const CellInfo *ci, IdString port, IdString inverted) {
+        const NetInfo *net = ci->getPort(port);
+        const bool is_constant = net != nullptr && net->constant_value != IdString();
+        return is_constant && (net->constant_value == id_VCC) == bool_or_default(ci->params, inverted, false);
+    };
+    auto never_comes_out = [&](const CellInfo *ci, IdString input) {
+        const bool is_i0 = ci->type == id_BUFGCTRL && input == id_I0, is_i1 = ci->type == id_BUFGCTRL && input == id_I1;
+        return (is_i0 && (is_tied_low(ci, id_CE0, id_IS_CE0_INVERTED) || is_tied_low(ci, id_S0, id_IS_S0_INVERTED))) ||
+               (is_i1 && (is_tied_low(ci, id_CE1, id_IS_CE1_INVERTED) || is_tied_low(ci, id_S1, id_IS_S1_INVERTED)));
+    };
+
+    // Does the clock on this input come from the output of the same cell? Its period then follows from the output's,
+    // and taking it back could shorten both without end.
+    auto is_fed_by_itself = [&](const CellInfo *ci, IdString port) {
+        pool<IdString> seen;
+        std::vector<const NetInfo *> to_visit{ci->getPort(port)};
+        while (!to_visit.empty()) {
+            const NetInfo *net = to_visit.back();
+            to_visit.pop_back();
+            const bool is_new = net != nullptr && net->driver.cell != nullptr && seen.insert(net->name).second;
+            if (!is_new)
+                continue;
+            const bool is_its_own = net->driver.cell == ci;
+            if (is_its_own)
+                return true;
+            for (IdString input : {id_CLKIN1, id_I0, id_I1, id_I, id_PAD}) {
+                const bool passes = !never_comes_out(net->driver.cell, input);
+                if (passes)
+                    to_visit.push_back(net->driver.cell->getPort(input));
+            }
+        }
+        return false;
+    };
+
+    // The shortest period that reaches a net on a path that does not go through the BUFGCTRL `mux`, or 0 if there is
+    // none. A path through another BUFGCTRL can hold both: a clock made from the output of `mux`, and one of its own.
+    // `on_path` has the cells between the net and `mux`. `known` has the nets already worked out for this `mux`: with
+    // BUFGCTRLs in a row that take both inputs from the one before, the number of paths doubles at each one. A net
+    // whose search stopped at a cell of `on_path` is not kept, as it depends on how it was reached: `cut` says so.
+    std::function<double(const NetInfo *, const CellInfo *, pool<IdString> &, dict<IdString, double> &, bool &)>
+            period_from_elsewhere = [&](const NetInfo *net, const CellInfo *mux, pool<IdString> &on_path,
+                                        dict<IdString, double> &known, bool &cut) -> double {
+        const bool has_no_clock = net == nullptr || net->clkconstr == nullptr;
+        if (has_no_clock)
+            return 0;
+        const double period = net->clkconstr->period.minDelay();
+        const CellInfo *driver = net->driver.cell;
+        const bool starts_here = user_constrained.count(net->name) || driver == nullptr;
+        if (starts_here)
+            return period;
+        const bool is_the_mux = driver == mux;
+        if (is_the_mux)
+            return 0;
+        const auto found_before = known.find(net->name);
+        const bool is_known = found_before != known.end();
+        if (is_known)
+            return found_before->second;
+        const bool is_a_loop = !on_path.insert(driver->name).second;
+        if (is_a_loop) {
+            cut = true;
+            return 0;
+        }
+        double shortest = 0;
+        bool cut_here = false;
+        const bool is_a_mux = driver->type == id_BUFGCTRL;
+        if (is_a_mux) {
+            for (IdString input : {id_I0, id_I1}) {
+                const bool is_dead = never_comes_out(driver, input);
+                if (is_dead)
+                    continue;
+                const double found = period_from_elsewhere(driver->getPort(input), mux, on_path, known, cut_here);
+                const bool is_shorter = found > 0 && (shortest == 0 || found < shortest);
+                if (is_shorter)
+                    shortest = found;
+            }
+        } else {
+            // A buffer, a divider or a PLL: its output has a fixed ratio to its input
+            shortest = period;
+            for (IdString input : {id_CLKIN1, id_I, id_PAD}) {
+                const NetInfo *in = driver->getPort(input);
+                const bool input_has_no_clock = in == nullptr || in->clkconstr == nullptr;
+                if (input_has_no_clock)
+                    continue;
+                shortest = period_from_elsewhere(in, mux, on_path, known, cut_here) * period /
+                           in->clkconstr->period.minDelay();
+                break;
+            }
+        }
+        on_path.erase(driver->name);
+        if (cut_here)
+            cut = true;
+        else
+            known[net->name] = shortest;
+        return shortest;
+    };
+
+    // A BUFGCTRL with a clock made from its own output on one input. What comes from elsewhere on that input depends on
+    // nets further back, so these are looked at again in every round.
+    pool<IdString> fed_by_themselves;
+    for (auto &cell : ctx->cells) {
+        const CellInfo *ci = cell.second.get();
+        const bool feeds_itself =
+                ci->type == id_BUFGCTRL && (is_fed_by_itself(ci, id_I0) || is_fed_by_itself(ci, id_I1));
+        if (feeds_itself)
+            fed_by_themselves.insert(ci->name);
+    }
 
     // Run in a loop while constraints are changing to deal with dependencies
     // Iteration limit avoids hanging in crazy loopback situation (self-fed PLLs or dividers, etc)
@@ -1364,7 +1485,7 @@ void XilinxPacker::generate_constraints()
     const int itermax = 5000;
     while (!changed_nets.empty() && iter < itermax) {
         ++iter;
-        pool<IdString> changed_cells;
+        pool<IdString> changed_cells = fed_by_themselves;
         for (auto net : changed_nets) {
             for (auto &user : ctx->nets.at(net)->users)
                 if (user.port.in(id_CLKIN1, id_I0, id_I1, id_I, id_PAD))
@@ -1374,8 +1495,28 @@ void XilinxPacker::generate_constraints()
         for (auto cell : changed_cells) {
             CellInfo *ci = ctx->cells.at(cell).get();
             if (ci->type == id_BUFGCTRL) {
-                copy_constraint(ci, id_I0, id_O, 1);
-                copy_constraint(ci, id_I1, id_O, 1);
+                for (IdString input : {id_I0, id_I1}) {
+                    const bool is_dead = never_comes_out(ci, input);
+                    if (is_dead)
+                        continue;
+                    const NetInfo *out = ci->getPort(id_O);
+                    const bool has_a_clock = out != nullptr && out->clkconstr != nullptr;
+                    const bool comes_from_elsewhere =
+                            !has_a_clock || !fed_by_themselves.count(ci->name) || !is_fed_by_itself(ci, input);
+                    if (comes_from_elsewhere) {
+                        copy_constraint(ci, input, id_O, 1);
+                        continue;
+                    }
+                    pool<IdString> on_path;
+                    dict<IdString, double> known;
+                    bool cut = false;
+                    const delay_t period = delay_t(period_from_elsewhere(ci->getPort(input), ci, on_path, known, cut));
+                    // The period can come from a ratio of two rounded ones: a difference that small is no new clock
+                    const bool is_a_faster_clock = period > 0 && gets_faster(out, period) &&
+                                                   !equals_epsilon(period, out->clkconstr->period.minDelay());
+                    if (is_a_faster_clock)
+                        set_constraint(ci, id_O, simple_clk_contraint(period));
+                }
             } else if (ci->type.in(id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
                 copy_constraint(ci, id_I, id_O, 1);
             } else if (ci->type == id_BUFR_BUFR) {
@@ -1509,12 +1650,42 @@ void XilinxPacker::generate_constraints()
         }
     }
 
+    const pool<IdString> untimed = untimed_clock_nets(ctx);
+
+    // A BUFGCTRL with a clock on one input and an unconstrained net on the other is timed at the first only. The
+    // warning below does not see it: the output has a constraint, and the forgotten clock may drive nothing else.
+    // With a constraint of the user on the output there is no warning, as for a BUFG: it says what to time it at.
+    for (auto &cell : ctx->cells) {
+        const CellInfo *ci = cell.second.get();
+        const bool is_no_mux = ci->type != id_BUFGCTRL;
+        if (is_no_mux)
+            continue;
+        const NetInfo *out = ci->getPort(id_O);
+        const bool output_is_derived =
+                out != nullptr && out->clkconstr != nullptr && !user_constrained.count(out->name);
+        if (!output_is_derived)
+            continue;
+        for (IdString input : {id_I0, id_I1}) {
+            const NetInfo *in = ci->getPort(input);
+            const bool needs_no_warning = in == nullptr || in->clkconstr != nullptr || untimed.count(in->name);
+            if (needs_no_warning)
+                continue;
+            const bool is_constant = in->constant_value != IdString();
+            const bool does_not_count = is_constant || never_comes_out(ci, input);
+            if (does_not_count)
+                continue;
+            log_warning("Clock net '%s' on input %s of BUFGCTRL '%s' has no timing constraint; the output is timed at "
+                        "%.1f MHz, from the other input.\n",
+                        in->name.c_str(ctx), input.c_str(ctx), ci->name.c_str(ctx),
+                        MHz(out->clkconstr->period.minDelay()));
+        }
+    }
+
     // A clock with no constraint is timed at the default target and the
     // report says PASS at that frequency. Say so, once per net, while the
     // flip-flops still carry their clock on port C (pack_ffs runs later).
     // A clock marked untimed_clock is left out of the warning, and one line names them all.
     const float target_mhz = ctx->setting<float>("target_freq") / 1e6f;
-    const pool<IdString> untimed = untimed_clock_nets(ctx);
     std::vector<std::string> untimed_names;
     pool<IdString> warned;
     for (auto &cell : ctx->cells) {
