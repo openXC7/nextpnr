@@ -1172,6 +1172,20 @@ static bool bram_regclkb_without_net(const Context *ctx, const CellInfo *ci)
 
 void XC7Packer::pack_bram()
 {
+    bool has_ramb18 = false;
+    bool has_ramb36 = false;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type == id_RAMB18E1)
+            has_ramb18 = true;
+        else if (ci->type == id_RAMB36E1)
+            has_ramb36 = true;
+        if (has_ramb18 && has_ramb36)
+            break;
+    }
+    if (!has_ramb18 && !has_ramb36)
+        return;
+
     log_info("Packing BRAM..\n");
 
     // Rules for normal TDP BRAM
@@ -1182,11 +1196,15 @@ void XC7Packer::pack_bram()
     bram_rules[id_RAMB36E1].new_type = id_RAMB36E1_RAMB36E1;
 
     // Some ports have upper/lower bel pins in 36-bit mode
-    std::vector<std::pair<IdString, std::vector<std::string>>> ul_pins;
-    get_bram36_ul_pins(ctx, ul_pins);
-    for (auto &ul : ul_pins) {
-        for (auto &bp : ul.second)
-            bram_rules[id_RAMB36E1].port_multixform[ul.first].push_back(ctx->id(bp));
+    if (has_ramb36) {
+        std::vector<std::pair<IdString, std::vector<std::string>>> ul_pins;
+        get_bram36_ul_pins(ctx, ul_pins);
+        if (ul_pins.empty())
+            log_error("Design contains RAMB36E1 cell(s), but the target chipdb has no RAMB36E1_RAMB36E1 BELs.\n");
+        for (auto &ul : ul_pins) {
+            for (auto &bp : ul.second)
+                bram_rules[id_RAMB36E1].port_multixform[ul.first].push_back(ctx->id(bp));
+        }
     }
     bram_rules[id_RAMB36E1].port_multixform[ctx->id("ADDRARDADDR[15]")].push_back(id_ADDRARDADDRL15);
     bram_rules[id_RAMB36E1].port_multixform[ctx->id("ADDRBWRADDR[15]")].push_back(id_ADDRBWRADDRL15);

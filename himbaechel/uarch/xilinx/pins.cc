@@ -425,7 +425,8 @@ void get_bram36_ul_pins(Context *ctx, std::vector<std::pair<IdString, std::vecto
             break;
         }
     }
-    NPNR_ASSERT(spec_bel != BelId());
+    if (spec_bel == BelId())
+        return;
     pool<std::string> belpins;
     for (auto &bp : ctx->getBelPins(spec_bel))
         if (ctx->getBelPinType(spec_bel, bp) == PORT_IN)

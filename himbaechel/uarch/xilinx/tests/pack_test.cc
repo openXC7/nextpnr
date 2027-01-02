@@ -27,6 +27,7 @@
 #include "log.h"
 #include "nextpnr.h"
 #include "uarch/xilinx/pack.h"
+#include "uarch/xilinx/pins.h"
 #include "uarch/xilinx/xilinx.h"
 #define HIMBAECHEL_CONSTIDS "uarch/xilinx/constids.inc"
 #include "himbaechel_constids.h"
@@ -1253,6 +1254,56 @@ TEST_F(XilinxPackTest, pack_bram_ramb36_width18_parity_untouched)
 
     EXPECT_EQ(ci->getPort(id_DIPADIP0), p0);
     EXPECT_EQ(ci->getPort(id_DIPADIP1), p1);
+}
+
+namespace {
+struct ScopedChipInfo
+{
+    Context *ctx;
+    const ChipInfoPOD *saved;
+    ScopedChipInfo(Context *c, const ChipInfoPOD *replacement) : ctx(c), saved(c->chip_info)
+    {
+        ctx->chip_info = replacement;
+    }
+    ~ScopedChipInfo() { ctx->chip_info = saved; }
+};
+} // namespace
+
+TEST_F(XilinxPackTest, get_bram36_ul_pins_empty_without_ramb36_bels)
+{
+    // A reduced PR-window chipdb may contain no RAMB36E1_RAMB36E1 BELs.
+    ChipInfoPOD empty_chip{};
+    ScopedChipInfo scoped(ctx, &empty_chip);
+
+    std::vector<std::pair<IdString, std::vector<std::string>>> ul_pins;
+    EXPECT_NO_THROW(get_bram36_ul_pins(ctx, ul_pins));
+    EXPECT_TRUE(ul_pins.empty());
+}
+
+TEST_F(XilinxPackTest, pack_bram_skips_when_no_bram_cells)
+{
+    // Pure-CLB designs on a reduced chipdb without BRAM BELs must skip BRAM packing cleanly.
+    CellInfo *lut = ctx->createCell(ctx->id("lut"), id_LUT1);
+    ChipInfoPOD empty_chip{};
+    ScopedChipInfo scoped(ctx, &empty_chip);
+
+    XC7Packer p(ctx, xil);
+    EXPECT_NO_THROW(p.pack_bram());
+    EXPECT_EQ(lut->type, id_LUT1);
+}
+
+TEST_F(XilinxPackTest, pack_bram_ramb36_without_ramb36_bels_is_an_error)
+{
+    create_ramb36e1(ctx, "ram36", 18, 18);
+    ChipInfoPOD empty_chip{};
+    ScopedChipInfo scoped(ctx, &empty_chip);
+
+    std::ostringstream errors;
+    log_streams.push_back(std::make_pair(&errors, LogLevel::ERROR_MSG));
+    XC7Packer p(ctx, xil);
+    EXPECT_THROW(p.pack_bram(), log_execution_error_exception);
+    log_streams.pop_back();
+    EXPECT_NE(errors.str().find("no RAMB36E1_RAMB36E1 BELs"), std::string::npos);
 }
 
 // A BEL attribute may name a bel the way NEXTPNR_BEL has it in a routed JSON,
