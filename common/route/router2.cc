@@ -923,33 +923,26 @@ struct Router2
     // The price of a conflict grows in every iteration, much faster than the history of a wire. On a crowded device
     // the conflicts can then keep moving to other wires, and even spread, instead of being solved. After this many
     // iterations without a new minimum of overuse, start again from the initial price, with the history kept.
-    static constexpr int max_stalled_iters = 10;
-    int lowest_overuse = std::numeric_limits<int>::max(), stalled_iters = 0;
+    Router2CongestionSchedule cong_sched{cfg.init_curr_cong_weight, cfg.curr_cong_mult, cfg.max_stalled_iters,
+                                         cfg.soft_restart};
 
     void restart_congestion_weight()
     {
-        curr_cong_weight = cfg.init_curr_cong_weight;
-        lowest_overuse = std::numeric_limits<int>::max();
-        stalled_iters = 0;
+        cong_sched.reset_hard();
+        curr_cong_weight = cong_sched.curr_weight;
     }
 
     void update_congestion_weight()
     {
         const int overuse = overused_wires + overused_resources;
-        const bool is_new_minimum = overuse < lowest_overuse;
-        if (is_new_minimum) {
-            lowest_overuse = overuse;
-            stalled_iters = 0;
-        } else {
-            ++stalled_iters;
-        }
-        const bool is_stalled = stalled_iters >= max_stalled_iters;
-        const bool can_grow = curr_cong_weight < 1e9;
-        if (is_stalled) {
-            log_info("        no progress in %d iterations, restarting the congestion weight\n", stalled_iters);
-            restart_congestion_weight();
-        } else if (can_grow) {
-            curr_cong_weight += cfg.curr_cong_mult;
+        const int prev_stalled = cong_sched.stalled_iters + (overuse < cong_sched.lowest_overuse ? 0 : 1);
+        auto action = cong_sched.update(overuse);
+        curr_cong_weight = cong_sched.curr_weight;
+        if (action == Router2CongestionSchedule::HARD_RESTART) {
+            log_info("        no progress in %d iterations, restarting the congestion weight\n", prev_stalled);
+        } else if (action == Router2CongestionSchedule::SOFT_RESTART) {
+            log_info("        no progress in %d iterations, soft-decaying congestion weight to %.3f\n", prev_stalled,
+                     curr_cong_weight);
         }
     }
 
@@ -2630,6 +2623,11 @@ void router2(Context *ctx, const Router2Cfg &cfg)
 
 Router2Cfg::Router2Cfg(Context *ctx)
 {
+    soft_restart = ctx->setting<bool>("router2/softRestart", false);
+    int stall = ctx->setting<int>("router2/stallIters", 10);
+    if (stall < 1)
+        log_error("setting 'router2/stallIters' must be >= 1 (got %d)\n", stall);
+    max_stalled_iters = stall;
     backwards_max_iter = ctx->setting<int>("router2/bwdMaxIter", 20);
     global_backwards_max_iter = ctx->setting<int>("router2/glbBwdMaxIter", 200);
     bb_margin_x = ctx->setting<int>("router2/bbMargin/x", 3);

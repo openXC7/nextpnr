@@ -428,6 +428,10 @@ po::options_description CommandHandler::getGeneralOptions()
     general.add_options()("router2-cong-mult", po::value<float>(),
                           "how much the present-congestion weight grows per router iteration "
                           "(default 2.0; smaller converges more slowly but stops large designs diverging)");
+    general.add_options()("router2-soft-restart",
+                          "soft-decay congestion weight on stall before escalating to a hard restart (off by default)");
+    general.add_options()("router2-stall-iters", po::value<int>(),
+                          "stalled iterations before congestion-weight restart (default 10)");
     general.add_options()("router2-smooth-iters", po::value<int>(),
                           "post-routing congestion smoothing rounds (0 = off, the default)");
     general.add_options()("router2-smooth-weight", po::value<float>(),
@@ -632,6 +636,14 @@ void CommandHandler::setupContext(Context *ctx)
         ctx->settings[ctx->id("router2/bbBudgetMax")] = vm["router2-bb-budget-max"].as<int>();
     if (vm.count("router2-cong-mult"))
         ctx->settings[ctx->id("router2/currCongWeightMult")] = std::to_string(vm["router2-cong-mult"].as<float>());
+    if (vm.count("router2-soft-restart"))
+        ctx->settings[ctx->id("router2/softRestart")] = true;
+    if (vm.count("router2-stall-iters")) {
+        int stall = vm["router2-stall-iters"].as<int>();
+        if (stall < 1)
+            log_error("--router2-stall-iters must be >= 1\n");
+        ctx->settings[ctx->id("router2/stallIters")] = stall;
+    }
     if (vm.count("router2-smooth-iters"))
         ctx->settings[ctx->id("router2/smoothIters")] = vm["router2-smooth-iters"].as<int>();
     if (vm.count("router2-smooth-weight"))

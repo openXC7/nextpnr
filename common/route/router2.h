@@ -17,7 +17,10 @@
  *
  */
 
+#include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include "nextpnr.h"
 
 NEXTPNR_NAMESPACE_BEGIN
@@ -83,11 +86,93 @@ struct Router2Cfg
     bool bb_budget;
     int bb_budget_max;
 
+    // Opt-in soft congestion-weight restart with low-overuse tail protection.
+    // Defaults preserve legacy hard-restart behavior byte-for-byte.
+    bool soft_restart = false;
+    int max_stalled_iters = 10;
+
     // Print additional performance profiling information
     bool perf_profile = false;
 
     std::string heatmap;
     std::function<float(Context *ctx, WireId wire, PipId pip, float crit_weight)> get_base_cost = default_base_cost;
+};
+
+struct Router2CongestionSchedule
+{
+    enum Action
+    {
+        GROW,
+        SOFT_RESTART,
+        HARD_RESTART,
+    };
+
+    float init_weight = 0.5f;
+    float curr_weight = 0.5f;
+    float step = 2.0f;
+    int max_stalled_iters = 10;
+    bool soft_restart = false;
+
+    int lowest_overuse = std::numeric_limits<int>::max();
+    int global_best_overuse = std::numeric_limits<int>::max();
+    int stalled_iters = 0;
+    int soft_restarts_without_global_improvement = 0;
+
+    Router2CongestionSchedule() = default;
+    Router2CongestionSchedule(float init_w, float step_w, int max_stall, bool soft)
+            : init_weight(init_w), curr_weight(init_w), step(step_w), max_stalled_iters(std::max(1, max_stall)),
+              soft_restart(soft)
+    {
+    }
+
+    void reset_hard()
+    {
+        curr_weight = init_weight;
+        lowest_overuse = std::numeric_limits<int>::max();
+        stalled_iters = 0;
+        soft_restarts_without_global_improvement = 0;
+    }
+
+    Action update(int overuse)
+    {
+        if (overuse < global_best_overuse) {
+            global_best_overuse = overuse;
+            soft_restarts_without_global_improvement = 0;
+        }
+        if (overuse < lowest_overuse) {
+            lowest_overuse = overuse;
+            stalled_iters = 0;
+        } else {
+            ++stalled_iters;
+        }
+        if (!soft_restart) {
+            if (stalled_iters >= max_stalled_iters) {
+                curr_weight = init_weight;
+                lowest_overuse = std::numeric_limits<int>::max();
+                stalled_iters = 0;
+                return HARD_RESTART;
+            }
+            if (curr_weight < 1e9f)
+                curr_weight += step;
+            return GROW;
+        }
+        const int64_t eff_stall =
+                (overuse <= 16) ? (int64_t(max_stalled_iters) * 2) : int64_t(max_stalled_iters);
+        if (int64_t(stalled_iters) >= eff_stall) {
+            if (soft_restarts_without_global_improvement < 2) {
+                curr_weight = std::max(init_weight, curr_weight * 0.25f);
+                lowest_overuse = std::numeric_limits<int>::max();
+                stalled_iters = 0;
+                ++soft_restarts_without_global_improvement;
+                return SOFT_RESTART;
+            }
+            reset_hard();
+            return HARD_RESTART;
+        }
+        if (curr_weight < 1e9f)
+            curr_weight += step;
+        return GROW;
+    }
 };
 
 void router2(Context *ctx, const Router2Cfg &cfg);
