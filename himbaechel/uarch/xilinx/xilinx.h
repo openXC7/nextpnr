@@ -361,6 +361,7 @@ struct XilinxImpl : HimbaechelAPI
     void write_placement(const std::string &filename);
 
     void configurePlacerHeap(PlacerHeapCfg &cfg) override;
+    dict<IdString, int> region_depths() const;
     void configurePlacerStatic(PlacerStaticCfg &cfg) override;
     void configureRouter2(Router2Cfg &cfg) override;
 

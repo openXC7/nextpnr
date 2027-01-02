@@ -1555,6 +1555,29 @@ void XilinxImpl::configureRouter2(Router2Cfg &cfg)
     cfg.perf_profile = true;
 }
 
+// For each region with cells that shares bels with larger ones, how many of these there are
+dict<IdString, int> XilinxImpl::region_depths() const
+{
+    pool<IdString> in_use;
+    for (const auto &cell : ctx->cells) {
+        const Region *region = cell.second->region;
+        const bool is_held_to_a_region = region != nullptr && region->constr_bels;
+        if (is_held_to_a_region)
+            in_use.insert(region->name);
+    }
+    dict<IdString, int> depths;
+    for (IdString inner : in_use) {
+        for (IdString outer : in_use) {
+            const auto &bels = ctx->region.at(inner)->bels, &outer_bels = ctx->region.at(outer)->bels;
+            const bool is_inside = bels.size() < outer_bels.size() &&
+                                   std::any_of(bels.begin(), bels.end(), [&](BelId b) { return outer_bels.count(b); });
+            if (is_inside)
+                ++depths[inner];
+        }
+    }
+    return depths;
+}
+
 void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
 {
     cfg.hpwl_scale_x = 2;
@@ -1569,12 +1592,17 @@ void XilinxImpl::configurePlacerHeap(PlacerHeapCfg &cfg)
     if (beta_is_generic_default)
         cfg.beta = 0.5;
     cfg.placeAllAtOnce = true;
-    cfg.get_cell_legalisation_weight = [this](Context *, CellInfo *ci) {
+    cfg.get_cell_legalisation_weight = [this, depth = region_depths()](Context *, CellInfo *ci) {
+        // The cells of a region inside another go before those of the outer one: a pair or a chain stays where it is
+        // once it is placed, and could take the only room that the inner ones have.
+        static const int weight_of_depth[] = {1, 1000, 100000};
+        const bool is_in_an_inner_region = ci->region != nullptr && depth.count(ci->region->name);
+        const int region_weight = is_in_an_inner_region ? weight_of_depth[std::min(depth.at(ci->region->name), 2)] : 1;
         if (ci->type != id_SLICE_LUTX)
-            return 1;
+            return region_weight;
         auto tags = get_tags(ci);
         // Place memory first, because they require entire SLICEMs
-        return tags->lut.is_memory ? 100 : 1;
+        return region_weight * (tags->lut.is_memory ? 100 : 1);
     };
 
     cfg.ff_bel_bucket = id_SLICE_FFX;

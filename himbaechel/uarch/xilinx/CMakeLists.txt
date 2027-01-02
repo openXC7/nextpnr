@@ -45,6 +45,7 @@ set(TEST_SOURCES
     tests/pcie_input_delay_test.cc
     tests/pip_delay_test.cc
     tests/placer_refine_test.cc
+    tests/placer_region_test.cc
     tests/predict_delay_test.cc
     tests/router2_options_test.cc
     tests/site_pin_delay_test.cc
