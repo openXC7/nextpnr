@@ -17,12 +17,15 @@
  *
  */
 
+#include <cmath>
 #include <cstdlib>
 #include <string>
 #include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
 #include "nextpnr.h"
+#include "detail_place_core.h"
+#include "parallel_refine.h"
 #include "placer1.h"
 #include "uarch/xilinx/xilinx.h"
 
@@ -152,3 +155,182 @@ TEST_F(XilinxPlacerRefineTest, by_default_a_cell_behind_a_wall_stays_there)
 TEST_F(XilinxPlacerRefineTest, with_wanted_moves_it_goes_to_its_nets) { EXPECT_LE(refined_distance(false, true), 3); }
 
 TEST_F(XilinxPlacerRefineTest, and_so_does_a_lut_with_its_flip_flop) { EXPECT_LE(refined_distance(true, true), 3); }
+
+TEST_F(XilinxPlacerRefineTest, placer1_refine_preserves_constr_bels_region)
+{
+    std::vector<BelId> ffs;
+    for (BelId bel : ctx->getBels()) {
+        if (ctx->getBelType(bel) == id_SLICE_FFX && ctx->getBelLocation(bel).z == BEL_FF) {
+            ffs.push_back(bel);
+            if (ffs.size() >= 16)
+                break;
+        }
+    }
+    ASSERT_GE(ffs.size(), 2U);
+
+    BelId bel_a = ffs[0];
+    Loc la = ctx->getBelLocation(bel_a);
+    BelId bel_b = BelId();
+    for (size_t i = 1; i < ffs.size(); i++) {
+        Loc l = ctx->getBelLocation(ffs[i]);
+        if ((l.x != la.x || l.y != la.y) && std::abs(l.x - la.x) <= 3 && std::abs(l.y - la.y) <= 3) {
+            bel_b = ffs[i];
+            break;
+        }
+    }
+    ASSERT_NE(bel_a, BelId());
+    ASSERT_NE(bel_b, BelId());
+
+    CellInfo *src = flip_flop("src", nullptr);
+    CellInfo *dst_constrained = flip_flop("dst_constrained", src->getPort(id_Q));
+    CellInfo *free_neighbor = flip_flop("free_neighbor", src->getPort(id_Q));
+    CellInfo *sink_near_b = flip_flop("sink_near_b", dst_constrained->getPort(id_Q));
+
+    ctx->createRectangularRegion(ctx->id("reg_a"), 0, 0, -1, -1);
+    ctx->addBelToRegion(ctx->id("reg_a"), bel_a);
+    ctx->constrainCellToRegion(dst_constrained->name, ctx->id("reg_a"));
+
+    ctx->assignArchInfo();
+    xil->assign_cell_tags();
+    xil->cell_tags_set = true;
+
+    ctx->bindBel(bel_a, dst_constrained, STRENGTH_WEAK);
+    ctx->bindBel(bel_b, free_neighbor, STRENGTH_WEAK);
+    // Anchor source near bel_b and sink near bel_a to give swaps an incentive.
+    Loc lb = ctx->getBelLocation(bel_b);
+    BelId src_bel = ctx->getBelByLocation(Loc(lb.x, lb.y, (1 << 4) | BEL_FF));
+    BelId sink_bel = ctx->getBelByLocation(Loc(ctx->getBelLocation(bel_a).x, ctx->getBelLocation(bel_a).y, (1 << 4) | BEL_FF));
+    ASSERT_NE(src_bel, BelId());
+    ASSERT_NE(sink_bel, BelId());
+    ctx->bindBel(src_bel, src, STRENGTH_LOCKED);
+    ctx->bindBel(sink_bel, sink_near_b, STRENGTH_LOCKED);
+
+    Placer1Cfg cfg(ctx);
+    EXPECT_TRUE(placer1_refine(ctx, cfg));
+    EXPECT_TRUE(dst_constrained->testRegion(dst_constrained->bel));
+    EXPECT_EQ(dst_constrained->bel, bel_a);
+}
+
+TEST_F(XilinxPlacerRefineTest, parallel_refine_accept_rate_guards_zero_moves)
+{
+    double zero_rate = parallel_refine_accept_rate(0, 0);
+    EXPECT_TRUE(std::isfinite(zero_rate));
+    EXPECT_DOUBLE_EQ(zero_rate, 0.0);
+    EXPECT_DOUBLE_EQ(parallel_refine_accept_rate(3, 10), 0.3);
+}
+
+#if !defined(NPNR_DISABLE_THREADS)
+TEST_F(XilinxPlacerRefineTest, parallel_refine_preserves_constr_bels_region_and_handles_all_locked)
+{
+    std::vector<BelId> ffs;
+    for (BelId bel : ctx->getBels()) {
+        if (ctx->getBelType(bel) == id_SLICE_FFX && ctx->getBelLocation(bel).z == BEL_FF) {
+            ffs.push_back(bel);
+            if (ffs.size() >= 16)
+                break;
+        }
+    }
+    ASSERT_GE(ffs.size(), 8U);
+
+    // Put a constrained LUT+FF cluster and an unconstrained FF in neighboring tiles.
+    NetInfo *src_net = ctx->createNet(ctx->id("pr_src"));
+    CellInfo *lut = lut1("pr_lut", src_net);
+    CellInfo *ff = flip_flop("pr_ff", lut->getPort(id_O6));
+    lut->cluster = ff->cluster = lut->name;
+    lut->constr_children.push_back(ff);
+    lut->constr_abs_z = ff->constr_abs_z = false;
+    ff->constr_z = BEL_FF - BEL_6LUT;
+
+    CellInfo *free_ff = flip_flop("pr_free_ff", src_net);
+    BelId bel_0 = ffs[0];
+    Loc l0 = ctx->getBelLocation(bel_0);
+    BelId bel_1 = BelId();
+    for (size_t i = 1; i < ffs.size(); i++) {
+        Loc cand = ctx->getBelLocation(ffs[i]);
+        if (cand.x != l0.x || cand.y != l0.y) {
+            bel_1 = ffs[i];
+            break;
+        }
+    }
+    ASSERT_NE(bel_1, BelId());
+    Loc l1 = ctx->getBelLocation(bel_1);
+    BelId lut_bel = ctx->getBelByLocation(Loc(l0.x, l0.y, BEL_6LUT));
+    ASSERT_NE(lut_bel, BelId());
+
+    ctx->createRectangularRegion(ctx->id("pr_reg"), 0, 0, -1, -1);
+    ctx->addBelToRegion(ctx->id("pr_reg"), lut_bel);
+    ctx->addBelToRegion(ctx->id("pr_reg"), bel_0);
+    ctx->constrainCellToRegion(lut->name, ctx->id("pr_reg"));
+    ctx->constrainCellToRegion(ff->name, ctx->id("pr_reg"));
+
+    ctx->assignArchInfo();
+    xil->assign_cell_tags();
+    xil->cell_tags_set = true;
+
+    ctx->bindBel(lut_bel, lut, STRENGTH_STRONG);
+    ctx->bindBel(bel_0, ff, STRENGTH_STRONG);
+    ctx->bindBel(bel_1, free_ff, STRENGTH_WEAK);
+    EXPECT_TRUE(l0.x != l1.x || l0.y != l1.y);
+
+    ParallelRefineCfg pr_cfg(ctx);
+    pr_cfg.threads = 4;
+    pr_cfg.inner_iters = 5;
+    pr_cfg.min_thread_size = 1;
+    EXPECT_TRUE(parallel_refine(ctx, pr_cfg));
+    EXPECT_NE(lut->bel, BelId());
+    EXPECT_NE(ff->bel, BelId());
+    EXPECT_NE(free_ff->bel, BelId());
+    EXPECT_TRUE(lut->testRegion(lut->bel));
+    EXPECT_TRUE(ff->testRegion(ff->bel));
+
+    // All-locked design (n_move == 0) must terminate cleanly without NaN / crash.
+    ctx->unbindBel(lut->bel);
+    ctx->unbindBel(ff->bel);
+    ctx->unbindBel(free_ff->bel);
+    ctx->bindBel(lut_bel, lut, STRENGTH_LOCKED);
+    ctx->bindBel(bel_0, ff, STRENGTH_LOCKED);
+    ctx->bindBel(bel_1, free_ff, STRENGTH_LOCKED);
+    EXPECT_TRUE(parallel_refine(ctx, pr_cfg));
+    EXPECT_EQ(lut->bel, lut_bel);
+    EXPECT_EQ(ff->bel, bel_0);
+    EXPECT_EQ(free_ff->bel, bel_1);
+}
+#endif
+
+TEST_F(XilinxPlacerRefineTest, place_partition_split_is_strictly_disjoint_on_degenerate_axis)
+{
+    BelId single_bel = BelId();
+    for (BelId bel : ctx->getBels()) {
+        if (ctx->getBelType(bel) == id_SLICE_FFX) {
+            single_bel = bel;
+            break;
+        }
+    }
+    ASSERT_NE(single_bel, BelId());
+    Loc loc = ctx->getBelLocation(single_bel);
+
+    CellInfo *c0 = flip_flop("deg_c0", nullptr);
+    ctx->bindBel(single_bel, c0, STRENGTH_WEAK);
+
+    PlacePartition part(ctx), l, r;
+    ASSERT_EQ(part.cells.size(), 1U);
+    part.split(ctx, false, 0.5f, l, r);
+    EXPECT_TRUE(l.x1 < r.x0);
+    EXPECT_TRUE(r.cells.empty());
+
+    part.split(ctx, true, 0.5f, l, r);
+    EXPECT_TRUE(l.y1 < r.y0);
+    EXPECT_TRUE(r.cells.empty());
+
+    // Split with all cells in one column also yields strictly disjoint X intervals.
+    int other_sub = ((loc.z >> 4) == 0) ? 1 : 0;
+    BelId same_col_bel = ctx->getBelByLocation(Loc(loc.x, loc.y, (other_sub << 4) | BEL_FF));
+    ASSERT_NE(same_col_bel, BelId());
+    CellInfo *c1 = flip_flop("deg_c1", nullptr);
+    ctx->bindBel(same_col_bel, c1, STRENGTH_WEAK);
+    PlacePartition part2(ctx), l2, r2;
+    part2.split(ctx, false, 0.5f, l2, r2);
+    EXPECT_TRUE(l2.x1 < r2.x0);
+    EXPECT_EQ(l2.cells.size(), 2U);
+    EXPECT_TRUE(r2.cells.empty());
+}

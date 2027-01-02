@@ -34,6 +34,11 @@ struct ParallelRefineCfg : DetailPlaceCfg
     int min_thread_size = 500;
 };
 
+inline double parallel_refine_accept_rate(int n_accept, int n_move)
+{
+    return (n_move > 0) ? (n_accept / double(n_move)) : 0.0;
+}
+
 bool parallel_refine(Context *ctx, ParallelRefineCfg cfg);
 
 NEXTPNR_NAMESPACE_END

@@ -71,14 +71,14 @@ void PlacePartition::split(Context *ctx, bool yaxis, float pivot, PlacePartition
         l.x1 = r.x1 = x1;
         l.y0 = y0;
         l.y1 = pivot_coord;
-        r.y0 = (pivot_coord == y1) ? y1 : (pivot_coord + 1);
+        r.y0 = pivot_coord + 1;
         r.y1 = y1;
     } else {
         l.y0 = r.y0 = y0;
         l.y1 = r.y1 = y1;
         l.x0 = x0;
         l.x1 = pivot_coord;
-        r.x0 = (pivot_coord == x1) ? x1 : (pivot_coord + 1);
+        r.x0 = pivot_coord + 1;
         r.x1 = x1;
     }
 }
@@ -452,6 +452,8 @@ bool DetailPlacerThreadState::add_to_move(CellInfo *cell, BelId old_bel, BelId n
     if (!bounds_check(old_bel) || !bounds_check(new_bel))
         return false;
     if (!ctx->isValidBelForCellType(cell->type, new_bel))
+        return false;
+    if (!cell->testRegion(new_bel))
         return false;
     NPNR_ASSERT(!moved_cells.count(cell->name));
     moved_cells[cell->name] = std::make_pair(old_bel, new_bel);

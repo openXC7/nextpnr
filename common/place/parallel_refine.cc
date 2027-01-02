@@ -212,7 +212,7 @@ struct ThreadState : DetailPlacerThreadState
         FastBels::FastBelsData *bel_data;
         auto type_cnt = g.bels.getBelsForCellType(targetType, &bel_data);
 
-        while (true) {
+        for (int attempt = 0; attempt < 1000; attempt++) {
             int nx = rng.rng(2 * dx + 1) + std::max(curr_loc.x - dx, 0);
             int ny = rng.rng(2 * dy + 1) + std::max(curr_loc.y - dy, 0);
             if (type_cnt < 64)
@@ -236,6 +236,44 @@ struct ThreadState : DetailPlacerThreadState
                 continue;
             return bel;
         }
+        // Deterministic fallback scan when random sampling misses sparse valid BELs.
+        BelId self_fallback = BelId();
+        auto check_tile = [&](int x, int y) -> BelId {
+            if (x < 0 || x >= int(bel_data->size()))
+                return BelId();
+            if (y < 0 || y >= int(bel_data->at(x).size()))
+                return BelId();
+            for (BelId bel : bel_data->at(x).at(y)) {
+                if (!bounds_check(bel))
+                    continue;
+                if (force_z != -1 && ctx->getBelLocation(bel).z != force_z)
+                    continue;
+                if (!cell->testRegion(bel))
+                    continue;
+                if (bel != cell->bel)
+                    return bel;
+                self_fallback = bel;
+            }
+            return BelId();
+        };
+        if (type_cnt < 64) {
+            BelId found = check_tile(0, 0);
+            if (found != BelId())
+                return found;
+        } else {
+            int x0 = std::max(p.x0, curr_loc.x - dx);
+            int x1 = std::min(p.x1, curr_loc.x + dx);
+            int y0 = std::max(p.y0, curr_loc.y - dy);
+            int y1 = std::min(p.y1, curr_loc.y + dy);
+            for (int x = x0; x <= x1; x++) {
+                for (int y = y0; y <= y1; y++) {
+                    BelId found = check_tile(x, y);
+                    if (found != BelId())
+                        return found;
+                }
+            }
+        }
+        return self_fallback;
     }
 
     bool cluster_inside_tile(ClusterId cluster, int x, int y)
@@ -477,7 +515,7 @@ struct ParallelRefine
                     n_accept += t_data.n_accept;
                     n_move += t_data.n_move;
                 }
-                double r_accept = n_accept / double(n_move);
+                double r_accept = parallel_refine_accept_rate(n_accept, n_move);
                 if (g.total_wirelen < (0.95 * avg_wirelen) && g.total_wirelen > 0) {
                     avg_wirelen = 0.8 * avg_wirelen + 0.2 * g.total_wirelen;
                 } else {
