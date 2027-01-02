@@ -48,6 +48,7 @@ set(TEST_SOURCES
     tests/placer_region_test.cc
     tests/predict_delay_test.cc
     tests/router2_options_test.cc
+    tests/router2_partition_test.cc
     tests/site_pin_delay_test.cc
     tests/xdc_test.cc
 )

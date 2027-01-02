@@ -92,4 +92,13 @@ struct Router2Cfg
 
 void router2(Context *ctx, const Router2Cfg &cfg);
 
+// Return the closed-interval bounding box [x0, x1] x [y0, y1] assigned to router2
+// thread bin 0..7 (quadrants 0..3, vertical halves 4..5, horizontal halves 6..7) or
+// full-device fallback bin 8.
+BoundingBox router2_thread_bb(int bin, int mid_x, int mid_y);
+
+// Assign a net bounding box to the first router2 thread bin 0..8 whose closed
+// interval fully contains bb, matching thread_test_wire() semantics.
+int router2_partition_bin(const BoundingBox &bb, int mid_x, int mid_y);
+
 NEXTPNR_NAMESPACE_END

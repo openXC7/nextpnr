@@ -1779,16 +1779,8 @@ struct Router2
         }
         std::vector<int> bins(5, 0);
         for (auto &n : nets) {
-            if (n.bb.x0 < mid_x && n.bb.x1 < mid_x && n.bb.y0 < mid_y && n.bb.y1 < mid_y)
-                ++bins[0]; // TL
-            else if (n.bb.x0 >= mid_x && n.bb.x1 >= mid_x && n.bb.y0 < mid_y && n.bb.y1 < mid_y)
-                ++bins[1]; // TR
-            else if (n.bb.x0 < mid_x && n.bb.x1 < mid_x && n.bb.y0 >= mid_y && n.bb.y1 >= mid_y)
-                ++bins[2]; // BL
-            else if (n.bb.x0 >= mid_x && n.bb.x1 >= mid_x && n.bb.y0 >= mid_y && n.bb.y1 >= mid_y)
-                ++bins[3]; // BR
-            else
-                ++bins[4]; // cross-boundary
+            int bin = router2_partition_bin(n.bb, mid_x, mid_y);
+            ++bins[bin < 4 ? bin : 4];
         }
         if (ctx->verbose)
             for (int i = 0; i < 5; i++)
@@ -1844,48 +1836,14 @@ struct Router2
         for (auto &th : tcs) {
             th.rng.rngseed(ctx->rng64());
         }
-        int le_x = mid_x;
-        int rs_x = mid_x;
-        int le_y = mid_y;
-        int rs_y = mid_y;
-        // Set up thread bounding boxes
-        tcs.at(0).bb = BoundingBox(0, 0, mid_x, mid_y);
-        tcs.at(1).bb = BoundingBox(mid_x + 1, 0, std::numeric_limits<int>::max(), le_y);
-        tcs.at(2).bb = BoundingBox(0, mid_y + 1, mid_x, std::numeric_limits<int>::max());
-        tcs.at(3).bb =
-                BoundingBox(mid_x + 1, mid_y + 1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
-        tcs.at(4).bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), mid_y);
-        tcs.at(5).bb = BoundingBox(0, mid_y + 1, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
-        tcs.at(6).bb = BoundingBox(0, 0, mid_x, std::numeric_limits<int>::max());
-        tcs.at(7).bb = BoundingBox(mid_x + 1, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
-
-        tcs.at(8).bb = BoundingBox(0, 0, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+        // Set up closed-interval thread bounding boxes matching router2_partition_bin()
+        for (int i = 0; i <= N; i++)
+            tcs.at(i).bb = router2_thread_bb(i, mid_x, mid_y);
 
         for (auto n : route_queue) {
             auto &nd = nets.at(n);
             auto ni = nets_by_udata.at(n);
-            int bin = N;
-            // Quadrants
-            if (nd.bb.x0 < le_x && nd.bb.x1 < le_x && nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = 0;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x && nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = 1;
-            else if (nd.bb.x0 < le_x && nd.bb.x1 < le_x && nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = 2;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x && nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = 3;
-            // Vertical split
-            else if (nd.bb.y0 < le_y && nd.bb.y1 < le_y)
-                bin = Nq + 0;
-            else if (nd.bb.y0 >= rs_y && nd.bb.y1 >= rs_y)
-                bin = Nq + 1;
-            // Horizontal split
-            else if (nd.bb.x0 < le_x && nd.bb.x1 < le_x)
-                bin = Nq + Nv + 0;
-            else if (nd.bb.x0 >= rs_x && nd.bb.x1 >= rs_x)
-                bin = Nq + Nv + 1;
+            int bin = router2_partition_bin(nd.bb, mid_x, mid_y);
             tcs.at(bin).route_nets.push_back(ni);
         }
         if (ctx->verbose)
@@ -2620,6 +2578,66 @@ struct Router2
     }
 };
 } // namespace
+
+BoundingBox router2_thread_bb(int bin, int mid_x, int mid_y)
+{
+    constexpr int max_coord = std::numeric_limits<int>::max();
+    const int rs_x = (mid_x < max_coord) ? (mid_x + 1) : max_coord;
+    const int rs_y = (mid_y < max_coord) ? (mid_y + 1) : max_coord;
+    const int empty_hi_x = (mid_x < max_coord) ? max_coord : (max_coord - 1);
+    const int empty_hi_y = (mid_y < max_coord) ? max_coord : (max_coord - 1);
+    switch (bin) {
+    case 0:
+        return BoundingBox(0, 0, mid_x, mid_y);
+    case 1:
+        return BoundingBox(rs_x, 0, empty_hi_x, mid_y);
+    case 2:
+        return BoundingBox(0, rs_y, mid_x, empty_hi_y);
+    case 3:
+        return BoundingBox(rs_x, rs_y, empty_hi_x, empty_hi_y);
+    case 4:
+        return BoundingBox(0, 0, max_coord, mid_y);
+    case 5:
+        return BoundingBox(0, rs_y, max_coord, empty_hi_y);
+    case 6:
+        return BoundingBox(0, 0, mid_x, max_coord);
+    case 7:
+        return BoundingBox(rs_x, 0, empty_hi_x, max_coord);
+    default:
+        return BoundingBox(0, 0, max_coord, max_coord);
+    }
+}
+
+int router2_partition_bin(const BoundingBox &bb, int mid_x, int mid_y)
+{
+    constexpr int max_coord = std::numeric_limits<int>::max();
+    if (bb.x0 < 0 || bb.y0 < 0 || bb.x0 > bb.x1 || bb.y0 > bb.y1)
+        return 8;
+    const bool in_left = bb.x1 <= mid_x;
+    const bool in_right = (mid_x < max_coord) && (bb.x0 >= mid_x + 1);
+    const bool in_top = bb.y1 <= mid_y;
+    const bool in_bottom = (mid_y < max_coord) && (bb.y0 >= mid_y + 1);
+    // Quadrants
+    if (in_left && in_top)
+        return 0;
+    if (in_right && in_top)
+        return 1;
+    if (in_left && in_bottom)
+        return 2;
+    if (in_right && in_bottom)
+        return 3;
+    // Vertical split
+    if (in_top)
+        return 4;
+    if (in_bottom)
+        return 5;
+    // Horizontal split
+    if (in_left)
+        return 6;
+    if (in_right)
+        return 7;
+    return 8;
+}
 
 void router2(Context *ctx, const Router2Cfg &cfg)
 {
