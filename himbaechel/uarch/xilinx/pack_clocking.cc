@@ -374,6 +374,15 @@ void XC7Packer::prepare_clocking()
         } else if (ci->type == id_BUFR) {
             // BUFR pins (I/CE/CLR/O) match the BUFR_BUFR bel one-to-one
             ci->type = id_BUFR_BUFR;
+            // An open CE or CLR is not left floating: a floating input of the site reads high, and
+            // CLR high holds the divider in reset (no clock out of a BUFR_DIVIDE != BYPASS buffer,
+            // seen on an XC7A50T; Vivado ties the CLR of such a BUFR to GND through GFAN/BYP).
+            const bool clr_is_open = !ci->ports.count(id_CLR) || ci->getPort(id_CLR) == nullptr;
+            if (clr_is_open)
+                tie_port(ci, "CLR", false, false);
+            const bool bufr_ce_is_open = !ci->ports.count(id_CE) || ci->getPort(id_CE) == nullptr;
+            if (bufr_ce_is_open)
+                tie_port(ci, "CE", true, false);
         } else if (ci->type == id_BUFIO) {
             // BUFIO is the undivided I/O clock buffer: a BUFIO_BUFIO bel with
             // just I and O, no CE/CLR to tie off.  Without this branch the cell

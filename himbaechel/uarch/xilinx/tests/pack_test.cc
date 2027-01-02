@@ -283,8 +283,40 @@ TEST_F(XilinxPackTest, clocking_bufr)
     ci->addInput(id_CLR);
     ci->addOutput(id_O);
     XC7Packer p(ctx, xil);
+    p.pack_constants();
     p.prepare_clocking();
     EXPECT_EQ(ci->type, id_BUFR_BUFR);
+}
+
+// An undriven input of the site reads 1, and CLR at 1 holds the divider of a
+// BUFR in reset. Vivado ties an open CLR to GND.
+TEST_F(XilinxPackTest, clocking_bufr_ties_an_open_ce_and_clr)
+{
+    XC7Packer p(ctx, xil);
+    p.pack_constants();
+
+    CellInfo *no_net = ctx->createCell(ctx->id("no_net"), id_BUFR);
+    no_net->addInput(id_CE);
+    no_net->addInput(id_CLR);
+    CellInfo *no_port = ctx->createCell(ctx->id("no_port"), id_BUFR);
+    CellInfo *used = ctx->createCell(ctx->id("used"), id_BUFR);
+    used->addInput(id_CE);
+    used->addInput(id_CLR);
+    NetInfo *enable = ctx->createNet(ctx->id("enable"));
+    NetInfo *clear = ctx->createNet(ctx->id("clear"));
+    used->connectPort(id_CE, enable);
+    used->connectPort(id_CLR, clear);
+
+    p.prepare_clocking();
+
+    NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+    NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+    for (auto ci : {no_net, no_port}) {
+        EXPECT_EQ(ci->getPort(id_CE), vcc);
+        EXPECT_EQ(ci->getPort(id_CLR), gnd);
+    }
+    EXPECT_EQ(used->getPort(id_CE), enable);
+    EXPECT_EQ(used->getPort(id_CLR), clear);
 }
 
 TEST_F(XilinxPackTest, cells_ibufgds_alias)
