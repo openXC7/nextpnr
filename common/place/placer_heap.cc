@@ -520,6 +520,8 @@ class HeAPPlacer
     TimingAnalyser tmg;
 
     dict<IdString, BoundingBox> constraint_region_bounds;
+    // Sorted unique (x, y) tiles containing at least one valid BEL for (region, cell_type).
+    dict<std::pair<IdString, IdString>, std::vector<std::pair<int, int>>> region_bel_tiles;
 
     dict<IdString, float> time_per_cell_type;
 
@@ -707,7 +709,249 @@ class HeAPPlacer
                 bb.y1 = max_y;
             }
             constraint_region_bounds[r->name] = bb;
+            if (r->constr_bels) {
+                for (IdString cell_type : cell_types_in_use) {
+                    std::vector<std::pair<int, int>> tiles;
+                    for (auto bel : r->bels) {
+                        if (!ctx->checkBelAvail(bel) || !ctx->isValidBelForCellType(cell_type, bel))
+                            continue;
+                        Loc loc = ctx->getBelLocation(bel);
+                        tiles.emplace_back(loc.x, loc.y);
+                    }
+                    if (!tiles.empty()) {
+                        std::sort(tiles.begin(), tiles.end());
+                        tiles.erase(std::unique(tiles.begin(), tiles.end()), tiles.end());
+                        region_bel_tiles[{r->name, cell_type}] = std::move(tiles);
+                    }
+                }
+            }
         }
+    }
+
+    // Intersect constr_bels region bounding boxes across ci (and all cluster members, shifted to root coords).
+    // Returns false when neither ci nor any cluster member has a constr_bels region.
+    bool get_effective_region_bounds(CellInfo *ci, BoundingBox &out_bb) const
+    {
+        bool has_constr = false;
+        out_bb.x0 = 0;
+        out_bb.y0 = 0;
+        out_bb.x1 = max_x;
+        out_bb.y1 = max_y;
+
+        auto intersect_member = [&](CellInfo *m, int ox, int oy) {
+            if (m->region == nullptr || !m->region->constr_bels)
+                return;
+            auto it = constraint_region_bounds.find(m->region->name);
+            if (it == constraint_region_bounds.end())
+                return;
+            const auto &rb = it->second;
+            if (rb.x0 > rb.x1 || rb.y0 > rb.y1) {
+                has_constr = true;
+                out_bb.x0 = 1;
+                out_bb.x1 = 0;
+                out_bb.y0 = 1;
+                out_bb.y1 = 0;
+                return;
+            }
+            out_bb.x0 = std::max(out_bb.x0, rb.x0 - ox);
+            out_bb.x1 = std::min(out_bb.x1, rb.x1 - ox);
+            out_bb.y0 = std::max(out_bb.y0, rb.y0 - oy);
+            out_bb.y1 = std::min(out_bb.y1, rb.y1 - oy);
+            has_constr = true;
+        };
+
+        if (ci->cluster == ClusterId()) {
+            intersect_member(ci, 0, 0);
+        } else {
+            auto cit = cluster2cells.find(ci->cluster);
+            if (cit != cluster2cells.end()) {
+                for (CellInfo *m : cit->second) {
+                    Loc ofs = ctx->getClusterOffset(m);
+                    intersect_member(m, ofs.x, ofs.y);
+                }
+            } else {
+                intersect_member(ci, 0, 0);
+            }
+        }
+        return has_constr;
+    }
+
+    static bool has_fb_bel(const FastBels::FastBelsData *fb, int x, int y)
+    {
+        return fb != nullptr && x >= 0 && y >= 0 && x < int(fb->size()) && y < int(fb->at(x).size()) &&
+               !fb->at(x).at(y).empty();
+    }
+
+    bool collect_constr_members(CellInfo *ci,
+                                std::vector<std::tuple<Loc, const std::vector<std::pair<int, int>> *>> &members,
+                                bool &has_empty) const
+    {
+        members.clear();
+        has_empty = false;
+        auto add_member = [&](CellInfo *m, Loc ofs) {
+            if (m->region == nullptr || !m->region->constr_bels)
+                return;
+            auto it = region_bel_tiles.find({m->region->name, m->type});
+            if (it == region_bel_tiles.end() || it->second.empty()) {
+                has_empty = true;
+                return;
+            }
+            members.emplace_back(ofs, &it->second);
+        };
+        if (ci->cluster == ClusterId()) {
+            add_member(ci, Loc(0, 0, 0));
+        } else {
+            auto cit = cluster2cells.find(ci->cluster);
+            if (cit != cluster2cells.end()) {
+                for (CellInfo *m : cit->second)
+                    add_member(m, ctx->getClusterOffset(m));
+            } else {
+                add_member(ci, Loc(0, 0, 0));
+            }
+        }
+        return !members.empty();
+    }
+
+    bool is_root_tile_region_valid(CellInfo *ci, int rx, int ry, const FastBels::FastBelsData *root_fb) const
+    {
+        if (!has_fb_bel(root_fb, rx, ry))
+            return false;
+        std::vector<std::tuple<Loc, const std::vector<std::pair<int, int>> *>> members;
+        bool has_empty = false;
+        if (!collect_constr_members(ci, members, has_empty))
+            return !has_empty;
+        if (has_empty)
+            return false;
+        for (const auto &entry : members) {
+            const Loc &ofs = std::get<0>(entry);
+            const auto *tiles = std::get<1>(entry);
+            std::pair<int, int> target{rx + ofs.x, ry + ofs.y};
+            if (!std::binary_search(tiles->begin(), tiles->end(), target))
+                return false;
+        }
+        return true;
+    }
+
+    void collect_valid_region_tiles_in_window(CellInfo *ci, int x0, int y0, int x1, int y1,
+                                              const FastBels::FastBelsData *root_fb,
+                                              std::vector<std::pair<int, int>> &out) const
+    {
+        out.clear();
+        std::vector<std::tuple<Loc, const std::vector<std::pair<int, int>> *>> members;
+        bool has_empty = false;
+        if (!collect_constr_members(ci, members, has_empty) || has_empty)
+            return;
+
+        size_t best_idx = 0;
+        for (size_t i = 1; i < members.size(); ++i) {
+            if (std::get<1>(members[i])->size() < std::get<1>(members[best_idx])->size())
+                best_idx = i;
+        }
+        const Loc &ofs0 = std::get<0>(members[best_idx]);
+        const auto *base = std::get<1>(members[best_idx]);
+        const int bx0 = x0 + ofs0.x;
+        const int bx1 = x1 + ofs0.x;
+        auto it = std::lower_bound(base->begin(), base->end(), std::make_pair(bx0, std::numeric_limits<int>::min()));
+        for (; it != base->end() && it->first <= bx1; ++it) {
+            const int rx = it->first - ofs0.x;
+            const int ry = it->second - ofs0.y;
+            if (ry < y0 || ry > y1)
+                continue;
+            if (!has_fb_bel(root_fb, rx, ry))
+                continue;
+            bool ok = true;
+            for (size_t i = 0; i < members.size(); ++i) {
+                if (i == best_idx)
+                    continue;
+                const Loc &ofs = std::get<0>(members[i]);
+                const auto *tiles = std::get<1>(members[i]);
+                if (!std::binary_search(tiles->begin(), tiles->end(), std::make_pair(rx + ofs.x, ry + ofs.y))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+                out.emplace_back(rx, ry);
+        }
+    }
+
+    bool has_valid_region_tile_in_window(CellInfo *ci, int x0, int y0, int x1, int y1,
+                                         const FastBels::FastBelsData *root_fb) const
+    {
+        std::vector<std::tuple<Loc, const std::vector<std::pair<int, int>> *>> members;
+        bool has_empty = false;
+        if (!collect_constr_members(ci, members, has_empty) || has_empty)
+            return false;
+
+        size_t best_idx = 0;
+        for (size_t i = 1; i < members.size(); ++i) {
+            if (std::get<1>(members[i])->size() < std::get<1>(members[best_idx])->size())
+                best_idx = i;
+        }
+        const Loc &ofs0 = std::get<0>(members[best_idx]);
+        const auto *base = std::get<1>(members[best_idx]);
+        const int bx0 = x0 + ofs0.x;
+        const int bx1 = x1 + ofs0.x;
+        auto it = std::lower_bound(base->begin(), base->end(), std::make_pair(bx0, std::numeric_limits<int>::min()));
+        for (; it != base->end() && it->first <= bx1; ++it) {
+            const int rx = it->first - ofs0.x;
+            const int ry = it->second - ofs0.y;
+            if (ry < y0 || ry > y1)
+                continue;
+            if (!has_fb_bel(root_fb, rx, ry))
+                continue;
+            bool ok = true;
+            for (size_t i = 0; i < members.size(); ++i) {
+                if (i == best_idx)
+                    continue;
+                const Loc &ofs = std::get<0>(members[i]);
+                const auto *tiles = std::get<1>(members[i]);
+                if (!std::binary_search(tiles->begin(), tiles->end(), std::make_pair(rx + ofs.x, ry + ofs.y))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+                return true;
+        }
+        return false;
+    }
+
+    int min_region_tile_chebyshev_dist(CellInfo *ci, int cx, int cy, const FastBels::FastBelsData *root_fb) const
+    {
+        std::vector<std::tuple<Loc, const std::vector<std::pair<int, int>> *>> members;
+        bool has_empty = false;
+        if (!collect_constr_members(ci, members, has_empty) || has_empty)
+            return -1;
+
+        size_t best_idx = 0;
+        for (size_t i = 1; i < members.size(); ++i) {
+            if (std::get<1>(members[i])->size() < std::get<1>(members[best_idx])->size())
+                best_idx = i;
+        }
+        const Loc &ofs0 = std::get<0>(members[best_idx]);
+        const auto *base = std::get<1>(members[best_idx]);
+        int min_d = std::numeric_limits<int>::max();
+        for (const auto &xy : *base) {
+            const int rx = xy.first - ofs0.x;
+            const int ry = xy.second - ofs0.y;
+            if (!has_fb_bel(root_fb, rx, ry))
+                continue;
+            bool ok = true;
+            for (size_t i = 0; i < members.size(); ++i) {
+                if (i == best_idx)
+                    continue;
+                const Loc &ofs = std::get<0>(members[i]);
+                const auto *tiles = std::get<1>(members[i]);
+                if (!std::binary_search(tiles->begin(), tiles->end(), std::make_pair(rx + ofs.x, ry + ofs.y))) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+                min_d = std::min(min_d, std::max(std::abs(rx - cx), std::abs(ry - cy)));
+        }
+        return min_d == std::numeric_limits<int>::max() ? -1 : min_d;
     }
 
     void alloc_control_sets()
@@ -805,9 +1049,19 @@ class HeAPPlacer
         return ctrl_set;
     }
 
-    std::vector<Loc> find_control_set_candidates(int cx, int cy, int32_t ctrl_set, int max_radius, int &nonempty)
+    std::vector<Loc> find_control_set_candidates(int cx, int cy, int32_t ctrl_set, int max_radius, int &nonempty,
+                                                 const BoundingBox *region_bb = nullptr,
+                                                 CellInfo *region_cell = nullptr)
     {
         std::vector<Loc> result;
+        FastBels::FastBelsData *ff_bels = nullptr;
+        FastBels::FastBelsData *root_fb = nullptr;
+        if (region_cell != nullptr) {
+            if (region_cell->cluster == ClusterId())
+                fast_bels.getBelsForBelBucket(cfg.ff_bel_bucket, &ff_bels);
+            else
+                fast_bels.getBelsForCellType(region_cell->type, &root_fb);
+        }
 
         int radius = 1;
         nonempty = 0;
@@ -816,18 +1070,40 @@ class HeAPPlacer
                 return;
             if (x < 0 || x > max_x)
                 return;
+            if (region_bb != nullptr && !region_bb->contains(x, y))
+                return;
             const auto &tile = control_sets.at(x, y);
             if (tile.empty())
+                return;
+            if (region_cell != nullptr && region_cell->cluster != ClusterId() &&
+                !is_root_tile_region_valid(region_cell, x, y, root_fb))
                 return;
             ++nonempty;
             for (int g = 0; g < int(tile.size()); g++) {
                 if (tile.at(g).count > 0 && tile.at(g).ctrl_set == ctrl_set) {
+                    if (region_cell != nullptr && region_cell->cluster == ClusterId()) {
+                        bool group_legal = false;
+                        if (has_fb_bel(ff_bels, x, y)) {
+                            for (BelId bel : ff_bels->at(x).at(y)) {
+                                auto zit = z_to_ctrl_set.find(ctx->getBelLocation(bel).z);
+                                if (zit != z_to_ctrl_set.end() && zit->second == g && region_cell->testRegion(bel)) {
+                                    group_legal = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!group_legal)
+                            continue;
+                    }
                     result.emplace_back(x, y, g);
                 }
             }
         };
         process_location(cx, cy);
         while (radius < max_radius && int(result.size()) < 10) {
+            if (region_bb != nullptr && (cx - radius) < region_bb->x0 && (cx + radius) > region_bb->x1 &&
+                (cy - radius) < region_bb->y0 && (cy + radius) > region_bb->y1)
+                break;
             for (int y = cy - radius; y <= cy + radius; y++) {
                 process_location(cx - radius, y);
                 process_location(cx + radius, y);
@@ -1363,9 +1639,12 @@ class HeAPPlacer
                     int nonempty = 0;
                     int ctrl_set_radius = p->cfg.ctrl_set_max_radius.at(
                             std::min(p->iter, int(p->cfg.ctrl_set_max_radius.size()) - 1));
+                    BoundingBox eff_bb;
+                    bool has_constr = p->get_effective_region_bounds(ci, eff_bb);
                     auto candidates =
                             p->find_control_set_candidates(p->cell_locs.at(ci->udata).x, p->cell_locs.at(ci->udata).y,
-                                                           ctrl_set, ctrl_set_radius, nonempty);
+                                                           ctrl_set, ctrl_set_radius, nonempty,
+                                                           has_constr ? &eff_bb : nullptr, has_constr ? ci : nullptr);
                     // log_info("%s %d/%d %d (%d, %d)\n", ci->name.c_str(ctx), int(candidates.size()), nonempty,
                     // ctrl_set,
                     //    int(p->cell_locs.at(ci->name).x), int(p->cell_locs.at(ci->name).y));
@@ -1382,6 +1661,15 @@ class HeAPPlacer
                         }
                     }
                 }
+            }
+
+            BoundingBox lc_eff_bb;
+            const bool lc_has_constr = p->get_effective_region_bounds(ci, lc_eff_bb);
+            if (lc_has_constr && lc_eff_bb.x0 <= lc_eff_bb.x1 && lc_eff_bb.y0 <= lc_eff_bb.y1) {
+                int min_d = p->min_region_tile_chebyshev_dist(ci, p->cell_locs.at(ci->udata).x,
+                                                              p->cell_locs.at(ci->udata).y, fb);
+                if (min_d > radius)
+                    radius = std::min(std::max(p->max_x, p->max_y), min_d);
             }
 
             while (!placed) {
@@ -1402,16 +1690,28 @@ class HeAPPlacer
                     while (radius < std::max(p->max_x, p->max_y)) {
                         // Keep increasing the radius until it will actually increase the number of cells we are
                         // checking (e.g. BRAM and DSP will not be in all cols/rows), so we don't waste effort
-                        for (int x = std::max(0, p->cell_locs.at(ci->udata).x - radius);
-                             x <= std::min(p->max_x, p->cell_locs.at(ci->udata).x + radius); x++) {
-                            if (x >= int(fb->size()))
-                                break;
-                            for (int y = std::max(0, p->cell_locs.at(ci->udata).y - radius);
-                                 y <= std::min(p->max_y, p->cell_locs.at(ci->udata).y + radius); y++) {
-                                if (y >= int(fb->at(x).size()))
+                        int px0 = std::max(0, p->cell_locs.at(ci->udata).x - radius);
+                        int px1 = std::min(p->max_x, p->cell_locs.at(ci->udata).x + radius);
+                        int py0 = std::max(0, p->cell_locs.at(ci->udata).y - radius);
+                        int py1 = std::min(p->max_y, p->cell_locs.at(ci->udata).y + radius);
+                        if (lc_has_constr && lc_eff_bb.x0 <= lc_eff_bb.x1 && lc_eff_bb.y0 <= lc_eff_bb.y1) {
+                            px0 = std::max(px0, lc_eff_bb.x0);
+                            px1 = std::min(px1, lc_eff_bb.x1);
+                            py0 = std::max(py0, lc_eff_bb.y0);
+                            py1 = std::min(py1, lc_eff_bb.y1);
+                            if (px0 <= px1 && py0 <= py1 &&
+                                p->has_valid_region_tile_in_window(ci, px0, py0, px1, py1, fb))
+                                goto notempty;
+                        } else {
+                            for (int x = px0; x <= px1; x++) {
+                                if (x >= int(fb->size()))
                                     break;
-                                if (fb->at(x).at(y).size() > 0)
-                                    goto notempty;
+                                for (int y = py0; y <= py1; y++) {
+                                    if (y >= int(fb->at(x).size()))
+                                        break;
+                                    if (fb->at(x).at(y).size() > 0)
+                                        goto notempty;
+                                }
                             }
                         }
                         radius = std::min(std::max(p->max_x, p->max_y), radius + 1);
@@ -1492,7 +1792,18 @@ class HeAPPlacer
             int x1 = p->cell_locs.at(ci->udata).x + radius;
             int y1 = p->cell_locs.at(ci->udata).y + radius;
 
-            if (ci->region != nullptr) {
+            BoundingBox eff_bb;
+            const bool has_constr = p->get_effective_region_bounds(ci, eff_bb);
+            if (has_constr && eff_bb.x0 <= eff_bb.x1 && eff_bb.y0 <= eff_bb.y1) {
+                x0 = std::max(x0, eff_bb.x0);
+                y0 = std::max(y0, eff_bb.y0);
+                x1 = std::min(x1, eff_bb.x1);
+                y1 = std::min(y1, eff_bb.y1);
+                if (x0 > x1)
+                    std::swap(x0, x1);
+                if (y0 > y1)
+                    std::swap(y0, y1);
+            } else if (ci->region != nullptr) {
                 auto &r = p->constraint_region_bounds[ci->region->name];
                 // Clamp search box to a region
                 x0 = std::max(x0, r.x0);
@@ -1503,6 +1814,16 @@ class HeAPPlacer
                     std::swap(x0, x1);
                 if (y0 > y1)
                     std::swap(y0, y1);
+            }
+
+            // For sparse constr_bels regions (<50% density inside the current search window), sample directly
+            // from valid region tiles inside the window. Never jump outside the window when in_win is empty.
+            if (has_constr) {
+                std::vector<std::pair<int, int>> in_win;
+                p->collect_valid_region_tiles_in_window(ci, x0, y0, x1, y1, fb, in_win);
+                const int64_t area = int64_t(x1 - x0 + 1) * int64_t(y1 - y0 + 1);
+                if (!in_win.empty() && int64_t(in_win.size()) * 2 < area)
+                    return in_win.at(ctx->rng(int(in_win.size())));
             }
 
             // Pick a random X and Y location within our search radius / search box
