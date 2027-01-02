@@ -47,7 +47,7 @@ struct XilinxCellTags
     {
         struct
         {
-            bool is_memory, is_srl;
+            bool is_memory, is_srl, is_memory32;
             bool wclk_inv;
             int input_count, output_count;
             int memory_group;

@@ -2397,6 +2397,8 @@ void XilinxImpl::assign_cell_tags()
             ct.lut.memory_group = 0; // fixme
             ct.lut.is_srl = ci->attrs.count(id_X_LUT_AS_SRL);
             ct.lut.is_memory = ci->attrs.count(id_X_LUT_AS_DRAM);
+            // a 32-deep LUT-RAM half, the type fasm.cc writes SMALL for
+            ct.lut.is_memory32 = ct.lut.is_memory && str_or_default(ci->attrs, id_X_ORIG_TYPE) == "RAMD32";
             // A LUT-RAM or SRL output also changes on the clock: those cells take the
             // timing the chipdb keeps under their attribute, with clock-to-out arcs.
             const bool lut_is_clocked = ct.lut.is_srl || ct.lut.is_memory;

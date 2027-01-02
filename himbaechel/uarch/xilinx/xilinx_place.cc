@@ -49,6 +49,11 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
     bool small_memory = false;
     if (lts.cells[(3 << 4) | BEL_5LUT] != nullptr && get_tags(lts.cells[(3 << 4) | BEL_5LUT])->lut.is_memory)
         small_memory = true;
+    // A RAM32X1S in the D 6LUT leaves the D 5LUT empty and the slice is still 32-deep: no WA7/WA8, so the X
+    // inputs of C and B are free, for instance for the data of the next RAM32X1S.
+    const bool d6_is_memory32 = tile_is_memory && get_tags(lts.cells[(3 << 4) | BEL_6LUT])->lut.is_memory32;
+    if (d6_is_memory32)
+        small_memory = true;
     NetInfo *wclk = nullptr;
     // polarity of the write clock: the half-slice clock inverter is shared with the flipflops
     bool wclk_inv = false;
